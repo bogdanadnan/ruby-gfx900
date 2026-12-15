@@ -160,3 +160,44 @@ static __device__ __forceinline__ float g9_block_sum256(float v, float * sh) {
     for (int i = 0; i < 4; ++i) v += sh[i];
     return v;
 }
+
+// ---- packed 16-bit dots (VOP3P, gfx9 on): v_pk_mad_u16 is two 8-bit products and their sums an instruction, against 1.5
+// instructions a product for the SDWA dot4 above. The weight bytes are split into even / odd pairs of 16-bit lanes once and
+// multiplied with any number of columns' pairs; the caller keeps each 16-bit half's true sum within +-32767 (activations are
+// -127 .. 127: g9 q8_1 never holds -128), so the sums are exact. LLVM does not fuse mul + add of <2 x i16> itself.
+typedef unsigned short g9_us2 __attribute__((ext_vector_type(2)));
+typedef short g9_ss2 __attribute__((ext_vector_type(2)));
+// w y + c in each half; y in a scalar register (the same for the whole wave)
+static __device__ __forceinline__ uint32_t g9_pkmad(uint32_t w, uint32_t y, uint32_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t r;
+    asm("v_pk_mad_u16 %0, %1, %2, %3" : "=v"(r) : "v"(w), "s"(y), "v"(c));
+    return r;
+#else
+    return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, w) * __builtin_bit_cast(g9_us2, y) + __builtin_bit_cast(g9_us2, c)));
+#endif
+}
+static __device__ __forceinline__ uint32_t g9_pkmul(uint32_t w, uint32_t y) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t r;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(r) : "v"(w), "s"(y));
+    return r;
+#else
+    return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, w) * __builtin_bit_cast(g9_us2, y)));
+#endif
+}
+static __device__ __forceinline__ uint32_t g9_pkadd(uint32_t a, uint32_t b) { return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, a) + __builtin_bit_cast(g9_us2, b))); }
+static __device__ __forceinline__ uint32_t g9_pklshr(uint32_t a, int n) { return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, a) >> (unsigned short) n)); }
+// bytes 0, 2 and bytes 1, 3 of w, sign-extended to 16 bits
+static __device__ __forceinline__ uint32_t g9_sx_even(uint32_t w) { return __builtin_bit_cast(uint32_t, (g9_ss2) (__builtin_bit_cast(g9_ss2, w << 8) >> (short) 8)); }
+static __device__ __forceinline__ uint32_t g9_sx_odd(uint32_t w) { return __builtin_bit_cast(uint32_t, (g9_ss2) (__builtin_bit_cast(g9_ss2, w) >> (short) 8)); }
+// the two signed halves added
+static __device__ __forceinline__ int g9_hadd16(uint32_t a) {
+#if defined(__HIP_DEVICE_COMPILE__) && G9_HAS_PERM
+    int r;
+    asm("v_add_u32_sdwa %0, sext(%1), sext(%1) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0 src1_sel:WORD_1" : "=v"(r) : "v"(a));
+    return r;
+#else
+    return (int) (int16_t) (a & 0xFFFFu) + (int) (int16_t) (a >> 16);
+#endif
+}
