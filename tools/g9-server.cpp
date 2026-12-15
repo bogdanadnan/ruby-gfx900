@@ -621,8 +621,12 @@ private:
         if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
         if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
                                         pf_steps_, (double) pf_cols_ / pf_steps_, pf_dec_ / pf_steps_, pf_pick_ / pf_steps_, pf_emit_ / pf_steps_);
+        for (int r = 0; prof_ && r < 2; ++r) if (const MtpProf & p = pf_mtp_[r]; p.n)   // ms a cycle
+            fprintf(stderr, "; %ld %s: %.1f columns, lookup %.3f, head %.2f, verify %.2f, accept + commit + emit %.2f ms", p.n,
+                    r ? "lookup runs" : "MTP cycles", (double) p.cols / p.n, p.t[0] / p.n, p.t[1] / p.n, p.t[2] / p.n, p.t[3] / p.n);
         fprintf(stderr, "\n");
         pf_steps_ = pf_cols_ = 0; pf_dec_ = pf_pick_ = pf_emit_ = 0;
+        pf_mtp_[0] = pf_mtp_[1] = MtpProf();
         publish(j, "", true);
         if (s >= 0 && s < 8) {
             g_live_[s].pf_model.store(nullptr, std::memory_order_relaxed);
@@ -939,25 +943,30 @@ private:
             const int nh = (int) S.cur.size() + 1;
             int lc = 0;
             const int len = lk_find(S, nh, nd.data(), NV - 1, lc);
+            const auto r1 = clk::now();
             if (len < LKWIDE) lc = std::min(lc, LKFIRST);
             if (len > 0 && lc >= LRMIN && m.n_past() + lc + 1 < n_ctx_) {
                 own(S);   // the pairs waiting so far to hb; this cycle's go after them
                 std::copy(nd.begin(), nd.begin() + lc, d.begin());
                 in[0] = S.y;
                 for (int k = 0; k < lc; ++k) in[k + 1] = d[k];
+                const auto r2 = clk::now();
                 m.forward_n(in.data(), lc + 1);
+                const auto r3 = verified();
                 S.keep_pairs = true;
                 struct R { bool & b; ~R() { b = false; } } r{S.keep_pairs};
                 const long acc0 = out.accepted;
                 settle(s, d, lc, -1, lc, -1);
                 const int got = (int) (out.accepted - acc0);
                 S.lk_run = got == lc;
+                if (prof_) pf_mtp_[1].add(lc + 1, MtpProf::ms(r0, r1), MtpProf::ms(r1, r2), MtpProf::ms(r2, r3), MtpProf::ms(r3, clk::now()));
                 trace(S, lc, 9, lc, 0, std::chrono::duration<double, std::milli>(clk::now() - r0).count(), got, nullptr);
                 lkc_.seen(LookupCtl::bucket(len), true, got + 1, std::chrono::duration<double, std::milli>(clk::now() - r0).count());
                 return;
             }
         }
         S.lk_run = false;
+        const auto p0 = clk::now();
         if ((int) S.pt.size() > NM) feed_pairs(s, NM);
         const int np = (int) S.pt.size();
         SpecCtl & ctl = S.ctl;
@@ -987,6 +996,7 @@ private:
                 if (lb >= 0) S.copy.match(nd.data(), lc, nh);
             }
         }
+        const auto p1 = clk::now();
         if (ng > 0 && m.n_past() + ng + 1 >= n_ctx_) ng = 0;
         const bool d0 = ng == 0 || ctl.mtp_first();
         m.mtp_vocab = ctl.draft_vocab();
@@ -1009,8 +1019,10 @@ private:
         in[0] = S.y;
         for (int k = 0; k < D; ++k) in[k + 1] = d[k];
         m.forward_n(in.data(), D + 1);
+        const auto p3 = verified();
         const long acc0 = out.accepted;
         settle(s, d, D, md0, ng, -1);
+        if (prof_) pf_mtp_[0].add(D + 1, MtpProf::ms(lt0, p1), MtpProf::ms(p0, lt0) + MtpProf::ms(p1, lt1), MtpProf::ms(lt1, p3), MtpProf::ms(p3, clk::now()));
         const double lms = std::chrono::duration<double, std::milli>(clk::now() - lt0).count();
         trace(S, ng, lb, D, std::chrono::duration<double, std::milli>(lt1 - lt0).count(), lms, (int) (out.accepted - acc0), ld);
         if (lb >= 0) lkc_.seen(lb, ng > 0, (int) (out.accepted - acc0) + 1, lms);   // dense: for the log only
@@ -1672,6 +1684,14 @@ private:
     size_t rd_fr_ = 0;                     // VRAM free before the reader was made (0 once its use has been logged)
     std::atomic<bool> rd_share_{false};    // other slots decode: it keeps to rd_cus_
     const bool prof_ = getenv("G9_SRV_PROF") != nullptr;   // step profile in the request log (syncs after decode)
+    // G9_SRV_PROF, MTP cycles: [0] the head's and lookups it confirmed, [1] lookup runs; time by part: the lookup, the head's
+    // passes (with the pairs it was behind), the verify (synced), the rest
+    struct MtpProf {
+        long n = 0, cols = 0; double t[4] = {};
+        static double ms(clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
+        void add(int c, double lookup, double head, double verify, double rest) { ++n; cols += c; t[0] += lookup; t[1] += head; t[2] += verify; t[3] += rest; }
+    } pf_mtp_[2];
+    clk::time_point verified() { if (prof_) G9_CK(hipStreamSynchronize(m_->stream())); return clk::now(); }
     int pf_steps_ = 0, pf_cols_ = 0;
     double pf_dec_ = 0, pf_pick_ = 0, pf_emit_ = 0;
     std::mutex qm_;
