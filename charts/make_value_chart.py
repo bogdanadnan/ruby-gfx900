@@ -35,8 +35,8 @@ def render_svg() -> tuple[str, int, int]:
     rows = [
         (
             "2× AMD MI25 16 GB (GPUs only)",
-            "32 GB HBM2 · ~$300 · ruby-gfx900 MTP (312 t/s edits = 104/$100)",
-            159.4,
+            "32 GB HBM2 · ~$300 · ruby-gfx900 Wave 8 (414 t/s edits = 138/$100)",
+            182.5,
             300,
             GREEN,
             "MEASURED",
@@ -124,7 +124,7 @@ def render_svg() -> tuple[str, int, int]:
     left_x = 455
     right_x = 995
     bar_max_w = right_x - left_x
-    axis_max = 60.0
+    axis_max = 70.0
 
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
@@ -135,7 +135,7 @@ def render_svg() -> tuple[str, int, int]:
     ]
 
     # Grid lines
-    for tick in range(0, 61, 10):
+    for tick in range(0, 71, 10):
         gx = left_x + (tick / axis_max) * bar_max_w
         lines.append(
             f'<line x1="{gx:.1f}" y1="{top_pad - 10}" x2="{gx:.1f}" y2="{height - bottom_pad + 6}" stroke="{GRID}" stroke-width="1"/>'
@@ -176,7 +176,7 @@ def render_svg() -> tuple[str, int, int]:
         )
 
     lines.append(
-        f'<text x="46" y="{height - 38}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 (ced33b5; full ~$600 Dell 5820 build = 26.6/$100, 97 t/s no-draft = 32.3/$100, 312 t/s edits = 104/$100).</text>'
+        f'<text x="46" y="{height - 38}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 Wave 8 (ccfbee0; full ~$600 Dell 5820 build = 30.4/$100, 101 t/s no-draft = 33.6/$100, 414 t/s edits = 138/$100).</text>'
     )
     lines.append(
         f'<text x="46" y="{height - 22}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">MI50 from G0ldd1/ruby-gfx906 2.1.1. Other GPUs/systems use published community Qwen3.5/4-35B-A3B Q4 decode ranges and approximate Dec 2026 street prices.</text>'

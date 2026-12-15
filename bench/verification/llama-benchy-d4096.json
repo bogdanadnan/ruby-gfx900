@@ -1,0 +1,92 @@
+{
+  "version": "0.4.0",
+  "timestamp": "2026-12-15 11:46:47Z",
+  "latency_mode": "generation",
+  "latency_ms": 1.3996406669321004,
+  "model": "qwen4-35b-a3b-q4",
+  "prefix_caching_enabled": false,
+  "max_concurrency": 1,
+  "benchmarks": [
+    {
+      "concurrency": 1,
+      "context_size": 4096,
+      "prompt_size": 512,
+      "response_size": 256,
+      "is_context_prefill_phase": false,
+      "pp_throughput": {
+        "mean": 1138315.2707778655,
+        "std": 105218.93149093183,
+        "values": [
+          1033096.3392869338,
+          1243534.2022687974
+        ]
+      },
+      "pp_req_throughput": {
+        "mean": 1138315.2707778655,
+        "std": 105218.93149093183,
+        "values": [
+          1033096.3392869338,
+          1243534.2022687974
+        ]
+      },
+      "tg_throughput": {
+        "mean": 135.6068811896401,
+        "std": 0.5920770863590548,
+        "values": [
+          135.01480410328105,
+          136.19895827599916
+        ]
+      },
+      "tg_req_throughput": {
+        "mean": 135.6068811896401,
+        "std": 0.5920770863590548,
+        "values": [
+          135.01480410328105,
+          136.19895827599916
+        ]
+      },
+      "peak_throughput": {
+        "mean": 136.5,
+        "std": 0.5,
+        "values": [
+          136.0,
+          137.0
+        ]
+      },
+      "peak_req_throughput": {
+        "mean": 136.5,
+        "std": 0.5,
+        "values": [
+          136.0,
+          137.0
+        ]
+      },
+      "ttfr": {
+        "mean": 5.03381199996511,
+        "std": 0.3025379992322996,
+        "values": [
+          5.3363499991974095,
+          4.73127400073281
+        ]
+      },
+      "est_ppt": {
+        "mean": 3.6341713330330094,
+        "std": 0.3025379992322996,
+        "values": [
+          3.936709332265309,
+          3.33163333380071
+        ]
+      },
+      "e2e_ttft": {
+        "mean": 4108.600526999908,
+        "std": 144.98012300009577,
+        "values": [
+          3963.620403999812,
+          4253.5806500000035
+        ]
+      },
+      "throughput_over_time": null,
+      "requests_throughput_over_time": null
+    }
+  ]
+}

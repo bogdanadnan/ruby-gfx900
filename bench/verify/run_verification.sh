@@ -37,6 +37,7 @@ echo "[3/4] Running official openai + anthropic SDK client-side verifier..."
   --runs 3 \
   --repo-dir "${REPO_ROOT}" \
   --wait-cap-watts "${WAIT_CAP_WATTS:-0}" \
+  --wait-hbm-c "${WAIT_HBM_C:-0}" \
   --out "${OUT_DIR}/sdk_verify.json" \
   2>&1 | tee "${OUT_DIR}/sdk_verify.log"
 

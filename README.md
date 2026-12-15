@@ -36,7 +36,7 @@
 
 | Cold Code Decode (`Qwen4-35B-A3B`) | Claude Code `Read → Write` Edits | Prefill (`pp4096` / `pp2048`) | Total GPU Cost & Memory |
 | :---: | :---: | :---: | :---: |
-| **159–172 tok/s** greedy<br/>*(141–155 tok/s sampled `t=1`)* | **309–315 tok/s** (`AST+edits PASS`)<br/>*(up to **320 tok/s** plain edits)* | **~960–1,000 tok/s**<br/>*(honest client `e2e_ttft`)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s · 196K host-KV)* |
+| **182–197 tok/s** greedy<br/>*(160–176 tok/s sampled `t=1`)* | **408–414 tok/s** (`AST+edits PASS`)<br/>*(up to **425 tok/s** plain edits)* | **~1,200–1,270 tok/s**<br/>*(honest client `e2e_ttft`)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s · 196K host-KV)* |
 
 ---
 
@@ -50,30 +50,30 @@ AMD dropped official ROCm support for `gfx900` (Vega 10) years ago, and `gfx900`
 
 ## Live Demo (1.0× Real-Time, Dual $120 MI25)
 
-[![304 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](charts/demo-304tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.7-wave7/demo-304tps.mp4)
+[![387 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](charts/demo-387tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.8-wave8/demo-387tps.mp4)
 
-*Real-time (`1.0×`) capture against `/v1/messages` (`qwen4-35b-a3b-q4`, Wave 7 `ced33b5`, 196K host-KV): 3,417-token numbered `Read` prompt → 2,058-token `Write` refactor (203 lines, verified) in **6.78 s (`303.7 tok/s`)**, alongside live 100 ms dual-MI25 sysfs power (`25 W → 242 W`) and temps. Click the preview or grab the [full 1080p 30fps MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.7-wave7/demo-304tps.mp4).*
+*Real-time (`1.0×`) capture against `/v1/messages` (`qwen4-35b-a3b-q4`, Wave 8 `ccfbee0`, 196K host-KV): 3,417-token numbered `Read` prompt → 2,058-token `Write` refactor (203 lines, verified) in **5.32 s (`387.1 tok/s`)**, alongside live 100 ms dual-MI25 sysfs power (`24 W → 234 W`, `461 W` combined) and temps (peak `57 °C` HBM2). Click the preview or grab the [full 1080p 30fps MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.8-wave8/demo-387tps.mp4).*
 
 ---
 
 ## Benchmarks (Dual AMD MI25, 32 GiB HBM2, 250 W Unlock)
 
-Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G9_RSPLIT=0,1`, `G9_KV_HOST=1`, Ubuntu Linux, ROCm 6.3.4 container, commit `ced33b5`.
+Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G9_RSPLIT=0,1`, `G9_KV_HOST=1`, Ubuntu Linux, ROCm 6.3.4 container, **Wave 8** commit `ccfbee0`.
 
 ![Decode Progression](charts/progression.png)
 
 | Engine / Build | Workload | Context | Decode (tok/s) | Notes |
 | :--- | :--- | :--- | ---: | :--- |
 | `llama.cpp` Vulkan (patched, pinned MTP) | Greedy code | 131K | **78.7** | Production `sync_fd` baseline |
-| `ruby-gfx900` (`--mtp 0`, no draft) | Greedy code | 32K | **97.1** | Pure HIP dual-MI25 row-split |
-| `ruby-gfx900` Wave 6 (`8cd7120`) | Greedy code | 32K / 196K | **159.2 / 155.3** | 138.1 tok/s sampled (`temp=1.0`) |
-| `ruby-gfx900` Wave 6 (`8cd7120`) | Claude Code `Read→Write` edit | 32K / 196K | **266.3 / 266.4** | `G9_LOOKUP_STRIP=1` (plain edit **270.9**) |
-| `ruby-gfx900` **Wave 7** (`ced33b5`) | Greedy code / Sampled `t=1` | 32K / 196K | **159.4 / 156.7** | **140.7** code `t=1` · **137.1** think · **128.7** @ 18K depth |
-| `ruby-gfx900` **Wave 7** (`ced33b5`) | **Claude Code `Read→Write` edit** | 32K / 196K | **311.9 / 309.4** | `NMAX=16` + `G9_HC_CS=5` + `G9_LOOKUP_STRIP=1` (`rlong` **317.2**) |
-| `ruby-gfx900` **Wave 7** (`ced33b5`) | **Plain file edit** | 32K / 196K | **320.3 / 320.0** | Up to **13.97** tokens accepted per cycle (`max_apc`) |
+| `ruby-gfx900` Wave 8 (`--mtp 0`, no draft) | Greedy code | 32K | **100.7** | Pure HIP dual-MI25 row-split (`97.1` in W7) |
+| `ruby-gfx900` Wave 6 (`8cd7120`) | Greedy code / Claude Code edit | 32K / 196K | **159.2 / 266.4** | `G9_LOOKUP_STRIP=1` |
+| `ruby-gfx900` Wave 7 (`ced33b5`) | Greedy code / Claude Code edit | 32K / 196K | **159.4 / 311.9** | `NMAX=16` + `G9_HC_CS=5` (`320.3` plain edit) |
+| `ruby-gfx900` **Wave 8** (`ccfbee0`) | **Greedy code / Sampled `t=1`** | 32K / 196K | **182.5 / 175.9** | **160.4** code `t=1` · **152.2** think · **151.7** @ 25K depth (`197.2` SDK) |
+| `ruby-gfx900` **Wave 8** (`ccfbee0`) | **Claude Code `Read→Write` edit** | 32K / 196K | **413.7 / 408.3** | `mv_gfx900` + `k_hcw` + `k_ffm` + `G9_LOOKUP_STRIP` (`rlong` **412.7**) |
+| `ruby-gfx900` **Wave 8** (`ccfbee0`) | **Plain file edit** | 32K / 196K | **424.5 / 424.7** | **5.4×** `llama.cpp` Vulkan · bit-identical SHAs vs Wave 7 |
 
-* **Prefill (`pp4096`):** `~1,000 tok/s` (`1,002.9 / 998.5`) · **Model load:** `~22.0 s` (host mmap + lossless repack)
-* **VRAM usage @ 196K host-KV:** `14.5 GiB` / card (`+32 MiB` for `NMAX=16`; fit allows up to `250K` ctx)
+* **Prefill (`pp4096` / `pp512`):** **`1,269 tok/s`** (`3.23 s`, +25.3% over Wave 7) / **`1,165 tok/s`** · **Model load:** `~22.0 s`
+* **VRAM usage @ 196K host-KV:** `14.7 GiB` / card (`13.6 GiB` / card @ 32K; fit allows up to `250K` ctx)
 
 <details>
 <summary><b>View Real-World Workload Profile &amp; ~$600 Dual-MI25 Reference Build Card</b></summary>
@@ -91,14 +91,14 @@ How two `$120–$150` 2017 MI25s stack up on **Qwen4-35B-A3B Q4** value efficien
 
 ![Local LLM Value: Tokens / Second per $100](charts/tok_per_dollar.png)
 
-* **Whole-system note:** Unified-memory systems (`*`) include CPU + RAM. Counting our entire `~$600` Dell Precision 5820 + 64 GB ECC + dual-MI25 build still gives **`26.6 tok/s per $100`** (7.6× a Mac Studio M4 Max, and still #1 on the chart).
+* **Whole-system note:** Unified-memory systems (`*`) include CPU + RAM. Counting our entire `~$600` Dell Precision 5820 + 64 GB ECC + dual-MI25 build still gives **`30.4 tok/s per $100`** (8.7× a Mac Studio M4 Max, and still #1 on the chart).
 * **No sandbagging:** NVIDIA cards use published tuned CUDA/MTP decode speeds (`~215–450 tok/s`, not unoptimized baselines), and the RTX 5090 subtitle notes both Dec 2026 street (`8.2/$100`) and `$2,000` MSRP (`22.5/$100`). Note that 24 GB cards are tight for 35B Q4 + long context without spilling, whereas 32 GB+ setups fit 196K host-KV cleanly.
 
 ---
 
 ## Independent Proof & Verification
 
-Extraordinary speed claims on 2017 GPUs deserve **zero-trust third-party proof**. Every measurement below was captured live against `g9-server` (`commit ced33b5`, 196K host-KV, dual MI25s) using **official and community-trusted tools** timing strictly on the **client wall clock**—never trusting server-reported `tok/s`. All raw JSONs, verbatim logs, and reproducible scripts are committed in [`bench/verification/`](bench/verification/) and [`docs/verification.md`](docs/verification.md).
+Extraordinary speed claims on 2017 GPUs deserve **zero-trust third-party proof**. Every measurement below was captured live against `g9-server` (**Wave 8** commit `ccfbee0`, 196K host-KV, dual MI25s) using **official and community-trusted tools** timing strictly on the **client wall clock**—never trusting server-reported `tok/s`. All raw JSONs, verbatim logs, and reproducible scripts are committed in [`bench/verification/`](bench/verification/) and [`docs/verification.md`](docs/verification.md).
 
 ![Independent Third-Party Verification](charts/verification.png)
 
@@ -106,16 +106,16 @@ Extraordinary speed claims on 2017 GPUs deserve **zero-trust third-party proof**
 
 | Claimed Metric | Verification Tool | Independent Measurement (Client Wall-Clock) | Quality / Validity Check | Raw Artifact |
 | :--- | :--- | :--- | :--- | :--- |
-| **Claude Code `Read→Write` (`309–312 tok/s`)** | Official `anthropic==2.21.0` SDK (`/v1/messages`) | **312.5 / 315.4 tok/s** (250 W R1–R2) · **297.7 ± 28.2** 3-run mean\* | `3/3 Python AST+edits PASS`, **identical SHA `2b6c1891a47bfff8`** to unnumbered edit | [`sdk_verify.json`](bench/verification/sdk_verify.json) |
-| **Plain File Edit (`~310–320 tok/s`)** | Official `anthropic==2.21.0` SDK (`/v1/messages`) | **308.6 ± 5.6 tok/s** (`313.4` peak, `937.8 tok/s` prefill) | `3/3 Python AST+edits PASS`, SHA `2b6c1891a47bfff8` | [`sdk_verify.json`](bench/verification/sdk_verify.json) |
-| **Cold Greedy Code (`~157–160 tok/s`)** | Official `openai==3.69.1` SDK (`/v1/chat/completions`) | **172.1 ± 8.1 tok/s** (`179.4` peak, 512 out, `temp=0`) | Deterministic greedy Python implementation | [`sdk_verify.json`](bench/verification/sdk_verify.json) |
-| **Cold Sampled Code (`~141 tok/s`)** | Official `openai==3.69.1` SDK (`t=1.0, p=0.95, k=20`) | **154.8 ± 3.7 tok/s** (`159.0` peak, 512 out) | Production sampling parameters | [`sdk_verify.json`](bench/verification/sdk_verify.json) |
-| **Community Prose Bench (`tg128` / `pp2048`)** | [`llama-benchy`](https://github.com/eugr/llama-benchy) `0.4.0` (`--no-cache`, 3 runs) | **134.5 ± 2.6 tok/s** (`tg128`) · **960.8 tok/s** (`pp2048` honest `e2e_ttft`) | Built-in **Coherence test PASSED** (Sherlock Holmes unseen prose) | [`llama-benchy-depth0.json`](bench/verification/llama-benchy-depth0.json) |
-| **Deep Context @ 16K–18K (`~128 tok/s`)** | `openai==3.69.1` SDK + `llama-benchy 0.4.0` (`depth=16384`) | **128.1 tok/s** (250 W R1, 18.2K prompt) · **114.6 ± 1.0 tok/s** (`llama-benchy d=16K`) | `G9_KV_HOST=1` host-RAM KV, HBM2 max `74.0 °C` | [`llama-benchy-deep.json`](bench/verification/llama-benchy-deep.json) |
-| **Speculative Parity & API Compliance** | `g9-gen --check-n`, `g9-kld` (vs `llama.cpp`), `g9-api-test` | **0 / 2,741** diffs (`max \|diff\| = 0`) · **KLD 0.0265** (PPL `5.365` vs `5.298`) | **58 / 58 PASS** (`g9-api-test`) · **45 / 45** churn+abort · **0** `dmesg` faults | [`w7-gates.txt`](bench/verification/w7-gates.txt) · [`g9-api-test.log`](bench/verification/g9-api-test.log) |
-| **Real `gfx900` Hardware & 16 GiB ReBAR** | `rocminfo`, `lspci -nn`, Linux `sysfs`, `sensors` | `2× gfx900` (`64 CUs`, `16 GiB`), `17,163,091,968 B` visible ×2, `AVFS flips=4` | Peak live temps: HBM2 `74 °C` / Junction `75 °C` / Edge `67 °C` | [`hardware_proof.txt`](bench/verification/hardware_proof.txt) |
+| **Claude Code `Read→Write` (`408–414 tok/s`)** | Official `anthropic==2.21.0` SDK (`/v1/messages`) | **409.4 ± 6.6 tok/s** (`413.5` peak, `972.9 tok/s` prefill) | `3/3 Python AST+edits PASS`, **identical SHA `2b6c1891a47bfff8`** to unnumbered edit | [`sdk_verify.json`](bench/verification/sdk_verify.json) |
+| **Plain File Edit (`~412–425 tok/s`)** | Official `anthropic==2.21.0` SDK (`/v1/messages`) | **412.0 ± 2.4 tok/s** (`414.7` peak, `1,107.2 tok/s` prefill) | `3/3 Python AST+edits PASS`, SHA `2b6c1891a47bfff8` | [`sdk_verify.json`](bench/verification/sdk_verify.json) |
+| **Cold Greedy Code (`~182–197 tok/s`)** | Official `openai==3.69.1` SDK (`/v1/chat/completions`) | **197.2 ± 7.7 tok/s** (**`203.4` peak**, 512 out, `temp=0`) | Deterministic greedy Python implementation | [`sdk_verify.json`](bench/verification/sdk_verify.json) |
+| **Cold Sampled Code (`~160–176 tok/s`)** | Official `openai==3.69.1` SDK (`t=1.0, p=0.95, k=20`) | **175.9 ± 4.0 tok/s** (`180.3` peak, 512 out) | Production sampling parameters | [`sdk_verify.json`](bench/verification/sdk_verify.json) |
+| **Community Prose Bench (`tg128` / `pp2048`)** | [`llama-benchy`](https://github.com/eugr/llama-benchy) `0.4.0` (`--no-cache`, 3 runs) | **150.7 ± 9.9 tok/s** (`tg128`) · **1,198.8 tok/s** (`pp2048` honest `e2e_ttft`) | Built-in **Coherence test PASSED** (Sherlock Holmes unseen prose) | [`llama-benchy-depth0.json`](bench/verification/llama-benchy-depth0.json) |
+| **Deep Context @ 16K–19.4K (`~142–163 tok/s`)** | `openai==3.69.1` SDK + `llama-benchy 0.4.0` (`depth=16384`) | **163.2 ± 6.7 tok/s** (19.4K prompt, `965.6/s` pp) · **141.9 ± 2.4 tok/s** (`llama-benchy d=16K`, `1,046/s` pp) | `G9_KV_HOST=1` host-RAM KV, HBM2 max `71.0 °C` | [`llama-benchy-d16384.json`](bench/verification/llama-benchy-d16384.json) |
+| **Speculative Parity & API Compliance** | `g9-gen --check-n`, `g9-kld` (vs `llama.cpp`), `g9-api-test` | **0 / 2,741** diffs (`max \|diff\| = 0`) · **KLD 0.0265** (PPL `5.365` vs `5.298`) | **58 / 58 PASS** (`g9-api-test`) · **10/10** bit-identical SHAs · **0** `dmesg` faults | [`w8-gates.txt`](bench/verification/w8-gates.txt) · [`g9-api-test.log`](bench/verification/g9-api-test.log) |
+| **Real `gfx900` Hardware & 16 GiB ReBAR** | `rocminfo`, `lspci -nn`, Linux `sysfs`, `sensors` | `2× gfx900` (`64 CUs`, `16 GiB`), `17,163,091,968 B` visible ×2, `AVFS flips=4` | Peak live SDK temps: HBM2 `71 °C` / Junction `68 °C` / Edge `63 °C` | [`hardware_proof.txt`](bench/verification/hardware_proof.txt) |
 
-<sub>*On back-to-back zero-pause stress runs, the MI25 thermal guardrail steps power down to keep passive HBM2 below 80 °C (see [`docs/verification.md`](docs/verification.md) for per-run sensor caps and why `llama-benchy` `e2e_ttft` is reported instead of `ttfr`).</sub>
+<sub>See [`docs/verification.md`](docs/verification.md) for full per-run sensor data and why `llama-benchy` `e2e_ttft` is reported instead of `ttfr`.</sub>
 
 <details>
 <summary><b>1. Verbatim Output — <code>llama-benchy 0.4.0</code> (Community OpenAI Benchmark, <code>--no-cache</code>)</b></summary>
@@ -125,15 +125,16 @@ llama-benchy (0.4.0) | Date: 2026-12-15 | Model: qwen4-35b-a3b-q4 | --no-cache -
 Running coherence test...
 Coherence test PASSED.
 
-Context Depth |   pp  |  tg  | Runs | Decode tg (tok/s)   | Peak tg     | Honest e2e_ttft | Eff. Prefill (pp/e2e_ttft)
---------------|-------|------|------|---------------------|-------------|-----------------|---------------------------
-            0 |   512 |  128 |    3 | 134.54 ± 2.57 tok/s | 135.60 t/s  |       558.5 ms  |  916.7 tok/s
-            0 |   512 |  256 |    3 | 129.31 ± 6.59 tok/s | 130.00 t/s  |       600.1 ms  |  853.1 tok/s
-            0 |  2048 |  128 |    3 | 131.04 ± 3.41 tok/s | 132.07 t/s  |     2,131.5 ms  |  960.8 tok/s
-        4,096 |   512 |  256 |    2 | 122.23 ± 3.97 tok/s | 123.00 t/s  |     5,417.1 ms  | ~850 tok/s (4.6K ctx)
-       16,384 |   512 |  256 |    2 | 114.63 ± 1.01 tok/s | 115.00 t/s  |    23,851.2 ms  | ~708 tok/s (16.9K ctx)
+Context Depth |   pp  |  tg  | Runs | Decode tg (tok/s)    | Honest e2e_ttft | Eff. Prefill ((depth+pp)/e2e_ttft)
+--------------|-------|------|------|----------------------|-----------------|-----------------------------------
+            0 |   512 |  128 |    3 | 150.72 ±  9.91 tok/s |       506.3 ms  | 1,011.3 tok/s
+            0 |   512 |  256 |    3 | 147.19 ±  9.15 tok/s |       503.2 ms  | 1,017.4 tok/s
+            0 |  2048 |  128 |    3 | 141.17 ±  7.94 tok/s |     1,708.4 ms  | 1,198.8 tok/s
+            0 |  2048 |  256 |    3 | 141.99 ±  5.42 tok/s |     1,708.7 ms  | 1,198.6 tok/s
+        4,096 |   512 |  256 |    2 | 135.61 ±  0.59 tok/s |     4,108.6 ms  | 1,121.5 tok/s (4.6K ctx)
+       16,384 |   512 |  256 |    2 | 141.90 ±  2.44 tok/s |    16,155.8 ms  | 1,045.8 tok/s (16.9K ctx)
 ```
-Full raw JSONs & logs: [`llama-benchy-depth0.json`](bench/verification/llama-benchy-depth0.json) · [`llama-benchy-deep.json`](bench/verification/llama-benchy-deep.json)
+Full raw JSONs & logs: [`llama-benchy-depth0.json`](bench/verification/llama-benchy-depth0.json) · [`llama-benchy-d4096.json`](bench/verification/llama-benchy-d4096.json) · [`llama-benchy-d16384.json`](bench/verification/llama-benchy-d16384.json)
 
 </details>
 
@@ -146,12 +147,12 @@ Target: http://127.0.0.1:10006 | Model: qwen4-35b-a3b-q4 | Runs: 3
 
 Workload                   SDK / Route                 Prompt    Out  TTFT(ms)   Prefill     Decode (tok/s)
 ------------------------------------------------------------------------------------------------------------
-cold_code_greedy           openai /v1/chat/completions      75    512     212.3   354.4/s  172.08 ± 8.07  tok/s
-cold_code_sampled          openai /v1/chat/completions      75    512     204.0   367.7/s  154.75 ± 3.71  tok/s
-reasoning_sampled          openai /v1/chat/completions      88    512     234.5   378.3/s  116.33 ± 11.04 tok/s
-claude_code_read_write     anthropic /v1/messages        3172   1600    3912.0   813.7/s  297.69 ± 28.17 tok/s  [AST+edits PASS]
-plain_file_edit            anthropic /v1/messages        1923   1600    2050.7   937.8/s  308.59 ± 5.60  tok/s  [AST+edits PASS]
-deep_ctx_16k_decode        openai /v1/chat/completions   18226    384   27107.0   690.2/s  117.04 ± 9.83  tok/s
+cold_code_greedy           openai /v1/chat/completions      75    512     186.3   403.8/s  197.20 ± 7.74  tok/s
+cold_code_sampled          openai /v1/chat/completions      75    512     175.4   427.6/s  175.91 ± 3.95  tok/s
+reasoning_sampled          openai /v1/chat/completions      88    512     189.6   464.2/s  130.97 ± 13.88 tok/s
+claude_code_read_write     anthropic /v1/messages        3172   1600    3260.6   972.9/s  409.35 ± 6.55  tok/s  [AST+edits PASS]
+plain_file_edit            anthropic /v1/messages        1923   1600    1736.8  1107.2/s  412.01 ± 2.38  tok/s  [AST+edits PASS]
+deep_ctx_16k_decode        openai /v1/chat/completions   19411    384   20101.9   965.6/s  163.15 ± 6.70  tok/s
 ```
 Per-run raw JSON with SHAs, AST checks, and live `sensors` power/thermals: [`sdk_verify.json`](bench/verification/sdk_verify.json)
 
@@ -198,7 +199,7 @@ kld:   PPL(ours) 5.3646  PPL(base) 5.2977  RMS dp 4.6717 %
 === dmesg new faults ===
 dmesg_new: 0
 ```
-Full logs: [`w7-gates.txt`](bench/verification/w7-gates.txt) · [`w7-kld.txt`](bench/verification/w7-kld.txt) · [`g9-api-test.log`](bench/verification/g9-api-test.log)
+Full logs: [`w8-gates.txt`](bench/verification/w8-gates.txt) · [`w8-kld.txt`](bench/verification/w8-kld.txt) · [`g9-api-test.log`](bench/verification/g9-api-test.log)
 
 </details>
 
@@ -221,14 +222,15 @@ Read the full methodology, thermal/power breakdown, and `llama-benchy` `e2e_ttft
 
 ### Key Additions Over Upstream `ruby-gfx906`
 
-1. **`gfx900` (Vega 10) Backend:**
+1. **`gfx900` (Vega 10) Backend (Waves 1–8):**
    * Inline GCN assembly `sdot4` emulation (`bad719e`) + `--fp-contract=off` correctness fixes
-   * Rolled K-quant / `k_ffn` / `k_hcfn` / `k_q4_hcf` loops to eliminate Vega 10 instruction-fetch stalls (`bef194a` shrinks `rs::k_ffn<*, Q6_K>` from `47.4 → 32.7 KB`, VGPR `128 → 114`, `6 → 0` register spills)
-   * Dual-GPU `rsplit` column-cut exchanges (`G9_RS_FFN_COL`, `G9_RS_KO`) reducing cross-card traffic to one exchange per layer, plus split `k_hcfn` columns across both cards for `5..16` columns (`ced33b5`, `G9_HC_CS=5`)
+   * Rolled K-quant / `k_ffn` / `k_hcfn` / `k_q4_hcf` loops + `g9_code_pf` self-prefetch & `g9_lsync` (`bef194a`, `7070798`) keeping hot kernels under the 32 KiB I-cache with 0 VGPR spills
+   * Wave 8 multi-column kernels (`mv_gfx900.hip`, `k_hcw<1..4>`, `rs::k_ffm`, `mmqk_pk.inc`): single-read 1–16 column `Q8_0`/`BF16` matvecs & wide `Q6_K` `lm_head` (`~3,900 → 1,141 µs`), fused side-by-side mixers, exact packed 16-bit MoE decode (`v_pk_mad_u16`/`v_sad_u16`) & prefill (`pp4096` `+25.3%` to `1,269 tok/s`), plus row-split MTP drafting (`61c940a`, `d8bc267`, `66d616a`, `ccfbee0`)
+   * Dual-GPU `rsplit` column-cut exchanges (`G9_RS_FFN_COL`, `G9_RS_KO`) + split `k_hcfn` columns across both cards (`G9_HC_CS=5`)
 2. **Coding-Agent Acceleration (`G9_LOOKUP_RUN`, `G9_LOOKUP_STRIP`, `NMAX=16`):**
    * `G9_LOOKUP_RUN` (`3f25b8d`): long prompt-lookup matches verify directly without invoking the MTP draft head
    * `G9_LOOKUP_STRIP` (`8cd7120`, on by default): maintains a lossless line-number-stripped shadow of prompt tokens so Claude Code's line-numbered `Read` tool outputs (`  42→  ...`) match verbatim during `Write`/`Edit` tool calls (`~1.1 ms` overhead at 2.5K tokens / `~8.7 ms` at 28K tokens)
-   * `NMAX=16` (`647d690`): widens `forward_n` verification from `8 → 16` columns (`+32 MiB` VRAM/card), pushing real Claude Code `Read→Write` edits from **266 → 312 tok/s** (**309.4 tok/s @ 196K ctx**) and plain edits to **320 tok/s** (up to **13.97** tokens accepted per cycle)
+   * `NMAX=16` (`647d690`) + Wave 8 single-read multi-column kernels: pushes real Claude Code `Read→Write` edits to **413.7 tok/s** (**408.3 tok/s @ 196K ctx**) and plain edits to **424.7 tok/s** (bit-identical greedy SHAs)
 3. **Drop-In Claude Code Compatibility (`/v1/messages`):**
    * Supports `tool_reference`, `output_config.effort` / `reasoning_effort`, `system`/`developer` roles inside `messages[]`, server-tool block handling, and lock-free `GET /slots` telemetry
 

@@ -3,11 +3,11 @@ Target: http://127.0.0.1:10006 | Model: qwen4-35b-a3b-q4 | Runs: 3
 
 Workload                   SDK / Route                 Prompt    Out  TTFT(ms)   Prefill     Decode (tok/s)
 ------------------------------------------------------------------------------------------------------------
-cold_code_greedy           openai /v1/chat/completions      75    512     212.3   354.4/s  172.08 ± 8.07  tok/s
-cold_code_sampled          openai /v1/chat/completions      75    512     204.0   367.7/s  154.75 ± 3.71  tok/s
-reasoning_sampled          openai /v1/chat/completions      88    512     234.5   378.3/s  116.33 ± 11.04 tok/s
-claude_code_read_write     anthropic /v1/messages        3172   1600    3912.0   813.7/s  297.69 ± 28.17 tok/s  [AST+edits PASS]
-plain_file_edit            anthropic /v1/messages        1923   1600    2050.7   937.8/s  308.59 ± 5.60  tok/s  [AST+edits PASS]
-deep_ctx_16k_decode        openai /v1/chat/completions   18226    384   27107.0   690.2/s  117.04 ± 9.83  tok/s
+cold_code_greedy           openai /v1/chat/completions      75    512     186.3   403.8/s  197.20 ± 7.74  tok/s
+cold_code_sampled          openai /v1/chat/completions      75    512     175.4   427.6/s  175.91 ± 3.95  tok/s
+reasoning_sampled          openai /v1/chat/completions      88    512     189.6   464.2/s  130.97 ± 13.88 tok/s
+claude_code_read_write     anthropic /v1/messages        3172   1600    3260.6   972.9/s  409.35 ± 6.55  tok/s  [AST+edits PASS]
+plain_file_edit            anthropic /v1/messages        1923   1600    1736.8  1107.2/s  412.01 ± 2.38  tok/s  [AST+edits PASS]
+deep_ctx_16k_decode        openai /v1/chat/completions   19411    384   20101.9   965.6/s  163.15 ± 6.70  tok/s
 
-Saved full JSON report to /tmp/verify-out/sdk_verify_250w.json
+Saved full JSON report to /home/bryan/src/g9r/w8int/verify/sdk_verify.json

@@ -48,6 +48,8 @@ def main() -> int:
     sdk = json.loads((VDIR / "sdk_verify.json").read_text(encoding="utf-8"))
     b_d0 = load_benchy_rows(VDIR / "llama-benchy-depth0.json")
     b_deep = load_benchy_rows(VDIR / "llama-benchy-deep.json")
+    b_deep.update(load_benchy_rows(VDIR / "llama-benchy-d4096.json"))
+    b_deep.update(load_benchy_rows(VDIR / "llama-benchy-d16384.json"))
 
     w = sdk["workloads"]
 
@@ -129,7 +131,7 @@ def main() -> int:
         ))
 
     # Honest prefill from llama-benchy e2e_ttft (ms)
-    pp_str = "961 tok/s (pp2048 e2e TTFT)"
+    pp_str = "1,199 tok/s (pp2048 e2e TTFT)"
     if b_pp2k and b_pp2k.get("e2e_ttft", {}).get("mean", 0) > 0:
         e2e_ms = float(b_pp2k["e2e_ttft"]["mean"])
         pp_toks = int(b_pp2k["prompt_size"])
@@ -138,10 +140,10 @@ def main() -> int:
 
     W, H = 1440, 770
     max_val = max(v + s for _, _, v, s, _ in bars)
-    axis_max = max(400, int(math.ceil((max_val + 40) / 50.0) * 50))
+    axis_max = max(450, int(math.ceil((max_val + 45) / 50.0) * 50))
 
     bar_x = 372
-    bar_w = 570
+    bar_w = 535
     row_y0 = 128
     row_h = 66
 
@@ -150,8 +152,8 @@ def main() -> int:
         f'<title>ruby-gfx900 Independent Third-Party Verification</title>',
         f'<rect width="{W}" height="{H}" rx="18" fill="#0d1117"/>',
         f'<rect x="14" y="14" width="{W-28}" height="{H-28}" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>',
-        f'<text x="44" y="64" font-size="29" font-weight="700" fill="#f0f6fc">ruby-gfx900 (Wave 7) — Independent Third-Party Verification</text>',
-        f'<text x="44" y="92" font-size="15.5" fill="#8b949e">Client-side wall-clock streaming (zero server-timing trust) · 2× AMD MI25 (gfx900, 196K host-KV) · commit ced33b5</text>',
+        f'<text x="44" y="64" font-size="29" font-weight="700" fill="#f0f6fc">ruby-gfx900 (Wave 8) — Independent Third-Party Verification</text>',
+        f'<text x="44" y="92" font-size="15.5" fill="#8b949e">Client-side wall-clock streaming (zero server-timing trust) · 2× AMD MI25 (gfx900, 196K host-KV) · commit ccfbee0</text>',
     ]
 
     # Grid lines

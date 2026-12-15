@@ -299,23 +299,37 @@ def load_deep_context(target_chars: int = 58000, repo_dir: Optional[str] = None)
     return joined[:target_chars]
 
 
-def wait_for_power_cap(min_watts: int, max_wait_s: int = 90) -> Dict[str, Any]:
-    """Wait until Linux amdgpu hwmon power1_cap reaches at least min_watts (fair thermal baseline)."""
-    if min_watts <= 0:
+def wait_for_thermal_baseline(min_watts: int, max_hbm_c: int = 0, max_wait_s: int = 180) -> Dict[str, Any]:
+    """Wait until Linux amdgpu hwmon power1_cap >= min_watts and HBM2 mem temp <= max_hbm_c."""
+    if min_watts <= 0 and max_hbm_c <= 0:
         return read_gpu_sensors()
     target_uw = min_watts * 1_000_000
+    target_mc = max_hbm_c * 1_000
     caps = sorted(Path("/sys/class/drm").glob("card*/device/hwmon/hwmon*/power1_cap"))
-    if not caps:
+    mems = sorted(Path("/sys/class/drm").glob("card*/device/hwmon/hwmon*/temp3_input"))
+    if not caps and not mems:
         return read_gpu_sensors()
     deadline = time.monotonic() + max_wait_s
     while time.monotonic() < deadline:
-        vals = []
-        for p in caps:
-            try:
-                vals.append(int(p.read_text().strip()))
-            except Exception:
-                pass
-        if vals and min(vals) >= target_uw:
+        cap_ok = True
+        if min_watts > 0 and caps:
+            vals = []
+            for p in caps:
+                try:
+                    vals.append(int(p.read_text().strip()))
+                except Exception:
+                    pass
+            cap_ok = bool(vals) and min(vals) >= target_uw
+        mem_ok = True
+        if max_hbm_c > 0 and mems:
+            mvals = []
+            for p in mems:
+                try:
+                    mvals.append(int(p.read_text().strip()))
+                except Exception:
+                    pass
+            mem_ok = bool(mvals) and max(mvals) <= target_mc
+        if cap_ok and mem_ok:
             break
         time.sleep(3)
     return read_gpu_sensors()
@@ -521,6 +535,8 @@ def main() -> int:
     ap.add_argument("--repo-dir", default="")
     ap.add_argument("--wait-cap-watts", type=int, default=0,
                     help="Wait between workloads until GPU power1_cap >= N watts (e.g. 250)")
+    ap.add_argument("--wait-hbm-c", type=int, default=0,
+                    help="Wait before each run until HBM2 mem temp (temp3_input) <= N °C (e.g. 52)")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -695,10 +711,12 @@ def main() -> int:
     print("-" * 108, flush=True)
 
     for key, desc, fn in workloads:
-        sensors_before = wait_for_power_cap(args.wait_cap_watts)
+        sensors_before = wait_for_thermal_baseline(args.wait_cap_watts, args.wait_hbm_c)
         runs = []
         edit_checks = []
         for i in range(1, args.runs + 1):
+            if i > 1 and args.wait_hbm_c > 0:
+                wait_for_thermal_baseline(args.wait_cap_watts, args.wait_hbm_c)
             r = fn(i)
             full_text = r.pop("_full_text", "")
             if key in ("claude_code_read_write", "plain_file_edit"):

@@ -1,18 +1,18 @@
-# 312 tok/s Claude Code Edits (and 160 tok/s Cold Decode) on Qwen4-35B at 196K Context Using Two $120 2017 AMD MI25s
+# 414 tok/s Claude Code Edits (and 182–197 tok/s Cold Decode) on Qwen4-35B at 196K Context Using Two $120 2017 AMD MI25s
 
 Two used **AMD Instinct MI25** GPUs cost roughly **$240–$300** on eBay. Together they give you **32 GiB of HBM2** at **968 GB/s aggregate bandwidth**—more VRAM and comparable memory bandwidth to modern $2,000+ consumer cards, inside a $250 surplus Dell Precision 5820 workstation.
 
 The catch is everything else: AMD dropped official ROCm support for Vega 10 (`gfx900`) years ago, the silicon has no hardware `v_dot4` (`dp4a`) and no matrix cores (`MFMA`), the cards ship as passive datacenter heatsinks, and flashing them to Radeon Pro WX 9100 caps power at 170 W.
 
-Over the past week, we unlocked the hardware, pushed `llama.cpp` Vulkan as far as it would go (~79 tok/s), and then ported [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) (MIT) to `gfx900`. Here is how two 2017 cards ended up running **Qwen4-35B-A3B (`UD-Q4_K_XL`)** at **196K context** with **159–160 tok/s** greedy code (**140.7 tok/s** sampled `t=1`) and **309–312 tok/s** on real Claude Code `Read → Write` file edits (**320 tok/s** plain edits)—**4.0× faster** than `llama.cpp` Vulkan, with **0/2,741** verification diffs, **KLD 0.0265**, and **45/45** churn+abort stress tests passing at 196K context.
+Over the past week, we unlocked the hardware, pushed `llama.cpp` Vulkan as far as it would go (~79 tok/s), and then ported [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) (MIT) to `gfx900`. Here is how two 2017 cards ended up running **Qwen4-35B-A3B (`UD-Q4_K_XL`)** at **196K context** with **182–197 tok/s** greedy code (**160–176 tok/s** sampled `t=1`), **~1,270 tok/s** prefill, and **408–414 tok/s** on real Claude Code `Read → Write` file edits (**425 tok/s** plain edits)—**5.3–5.4× faster** than `llama.cpp` Vulkan, with **0/2,741** verification diffs, **KLD 0.0265**, and **58/58** API checks passing at 196K context.
 
 ![Decode Progression](../charts/progression.png)
 
-### Live 1.0× Real-Time Capture (303.7 tok/s + Dual-MI25 Sysfs Telemetry)
+### Live 1.0× Real-Time Capture (387.1 tok/s + Dual-MI25 Sysfs Telemetry)
 
-[![304 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](../charts/demo-304tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.7-wave7/demo-304tps.mp4)
+[![387 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](../charts/demo-387tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.8-wave8/demo-387tps.mp4)
 
-*Real-time (`1.0×`) `/v1/messages` capture: 3,417-token numbered `Read` prompt → 2,058-token `Write` edit in **6.78 s (`303.7 tok/s`)** with live 100 ms sysfs power/temps ([full 1080p MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.7-wave7/demo-304tps.mp4)).*
+*Real-time (`1.0×`) `/v1/messages` capture: 3,417-token numbered `Read` prompt → 2,058-token `Write` edit in **5.32 s (`387.1 tok/s`)** with live 100 ms sysfs power (`24 W → 234 W`, `461 W` combined) and temps ([full 1080p MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.8-wave8/demo-387tps.mp4)).*
 
 ---
 
@@ -35,7 +35,7 @@ Stock `llama.cpp` HIP on `gfx900`, meanwhile, was actually *slower* than Vulkan 
 
 ---
 
-## 3. Porting `ruby-gfx906` to `gfx900` (Waves 1 → 7)
+## 3. Porting `ruby-gfx906` to `gfx900` (Waves 1 → 8)
 
 [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) already proved how fast custom HIP kernels can be on `gfx906` (MI50 / MI60 / Radeon VII). Porting it to `gfx900` meant working around everything Vega 10 lacks compared to Vega 20:
 
@@ -43,17 +43,21 @@ Stock `llama.cpp` HIP on `gfx900`, meanwhile, was actually *slower* than Vulkan 
 * **Instruction-fetch stalls on unrolled K-quant loops:** Rolling the inner loops in `k_ffn`, `k_hcfn`, and `k_q4_hcf` shrank hot kernel footprints and immediately freed decode throughput.
 * **One cross-card exchange per layer:** Cutting `attn_output` / `ssm_out` (`G9_RS_KO`) and routed expert `down` projections (`G9_RS_FFN_COL`) by columns eliminated redundant PCIe all-reduces across the two cards.
 * **Narrow MTP `eh_proj` matvecs (`0d3d6fd`):** During speculative decode, the MTP head runs `eh_proj` on `≤ 8` columns. Routing those through matvecs instead of the prefill GEMM cut draft step time from `1.18 ms → 0.98 ms`.
-* **196K context via pinned host KV (`G9_KV_HOST=1`):** Both cards sit at **14.5 GiB / 16 GiB VRAM** with KV spilled to pinned host DDR4 (~5.6 GiB GTT at 196K ctx; fit allows up to 250K), barely denting decode speed (`159.4 → 156.7 tok/s` from 32K to 196K).
+* **196K context via pinned host KV (`G9_KV_HOST=1`):** Both cards sit at **14.7 GiB / 16 GiB VRAM** with KV spilled to pinned host DDR4 (~5.6 GiB GTT at 196K ctx; fit allows up to 250K), barely denting decode speed (`182.5 → 175.9 tok/s` from 32K to 196K).
 * **Wave 7 (`bef194a`, `647d690`, `ced33b5`) — breaking 300+ tok/s on edits:**
   * Rolled `rs::k_ffn<*, Q6_K>` down-proj under Vega 10's 32 KiB I-cache (`47.4 → 32.7 KB`, VGPR `128 → 114`, **6 → 0 register spills**).
   * Widened speculative verification (`NMAX 8 → 16`, only +32 MiB VRAM/card), gating wide runs on contiguous matches `≥ 24` tokens so long lookup spans verify up to **13.97 tokens per cycle**.
   * Split `k_hcfn` columns across both cards from `5..16` columns (`G9_HC_CS=5`, bit-identical `8+8` split at `nt=16`).
+* **Wave 8 (`7070798`..`ccfbee0`) — breaking 400+ tok/s on edits & 1,270 tok/s prefill:**
+  * **Single-read 1–16 column `Q8_0`/`BF16` matvecs & wide `Q6_K` `lm_head` (`mv_gfx900.hip`, `66d616a`):** Reads weights once across all active verification columns, cutting 16-column `lm_head` time from `~3,900 → 1,141 µs` and merging 5 attention matrices (`364 → 94 µs`) with 0 VGPR spills.
+  * **Fused side-by-side mixers & multi-column packed MoE (`7070798`, `61c940a`, `d8bc267`):** `k_hcw<1..4>` runs mixer norms and the down-projection side by side; `rs::k_ffm` reads each expert once across multiple verification columns using exact packed 16-bit `v_pk_mad_u16`/`v_sad_u16`; `g9_code_pf` + `g9_lsync` keep memory loads in flight across LDS barriers and prefetch kernel code.
+  * **Packed 16-bit MoE prefill & row-split MTP (`ccfbee0`):** `mmqk_pk.inc` doubles MoE prefill MAC throughput on Vega 10 (`pp4096`: `1,012 → 1,269 tok/s`, **+25.3%**), paired with vectorized FP16 depthwise conv, long-sum P2P exchange, and row-split MTP drafting.
 
-Just porting the engine—**with speculative decoding completely turned off (`--mtp 0`)**—jumped decode from `78.7` (Vulkan *with* MTP) to **97.1 tok/s** pure HIP. Turning `--mtp auto` back on pushed greedy code to **159–160 tok/s** (**140.7 tok/s** sampled `t=1`) and widened lookup edits past **310–320 tok/s**.
+Just porting the engine—**with speculative decoding completely turned off (`--mtp 0`)**—jumped decode from `78.7` (Vulkan *with* MTP) to **100.7 tok/s** pure HIP. Turning `--mtp auto` back on pushed greedy code to **182–197 tok/s** (**160–176 tok/s** sampled `t=1`) and widened lookup edits past **408–425 tok/s**.
 
 ---
 
-## 4. The Surprise Win: Why Claude Code Edits Hit 309–320 tok/s
+## 4. The Surprise Win: Why Claude Code Edits Hit 408–425 tok/s
 
 When you use a local LLM inside **Claude Code**, a huge fraction of output tokens are file edits (`Write` / `Edit` tool calls) rewriting code that was *just* placed in the prompt by the `Read` tool.
 
@@ -71,7 +75,7 @@ Commit `8cd7120` (`G9_LOOKUP_STRIP`, enabled by default) + Wave 7's `NMAX=16` (`
 2. Combined with `G9_LOOKUP_RUN` (`3f25b8d`) and `NMAX=16`, long contiguous lookup matches verify up to 16 tokens in a single pass without invoking the MTP head.
 3. Verification is still 100% exact against the base model—zero quality loss, identical greedy output SHAs.
 
-On real Claude Code `Read → Write` workloads, decode jumped from **216 → 266 tok/s** in Wave 6 and to **311.9 tok/s** (32K) / **309.4 tok/s** (196K host-KV) in Wave 7—with **317.2 tok/s** on long numbered edits and **320.3 tok/s** on plain unnumbered edits.
+On real Claude Code `Read → Write` workloads, decode jumped from **216 → 266 tok/s** in Wave 6, **311.9 tok/s** in Wave 7, and **413.7 tok/s** (32K) / **408.3 tok/s** (196K host-KV) in Wave 8—with **412.7 tok/s** on 28K-token numbered edits and **424.7 tok/s** on plain unnumbered edits.
 
 ![Workload Profile](../charts/workloads.png)
 
@@ -79,12 +83,12 @@ On real Claude Code `Read → Write` workloads, decode jumped from **216 → 266
 
 ## 5. Correctness Gates (No Broken Quants)
 
-Speed numbers without parity checks are meaningless, so Wave 7 (`ced33b5`) had to pass:
+Speed numbers without parity checks are meaningless, so Wave 8 (`ccfbee0`) had to pass:
 * **`g9-gen --check-n --mtp 1 --ctx 8192`:** `0 / 2,741` columns differ (`max |diff| = 0`) for both `G9_HC_CS=5` and `G9_HC_CS=0`
-* **Decode KLD (4×512):** `0.0265 ± 0.0032` (`94.90%` same top-1, PPL `5.365` vs `5.298` reference)
-* **45-request churn + midstream-abort stress test @ 196K ctx:** 37 completed + 8 midstream aborts, **0 greedy SHA mismatches**, **0 `rsplit` timeouts**, **0 new `dmesg` GPU faults**, `max_apc = 13.97`, temps held at 70 / 80 / 78 °C
+* **Decode KLD (4×512):** `0.0265 ± 0.0032` (`94.90%` same top-1, PPL `5.365` vs `5.298` reference — bit-identical to Wave 7)
+* **Greedy SHA parity:** 10/10 server workloads and 6/6 official Anthropic SDK edit runs match Wave 7 bit-for-bit (`0` new `dmesg` GPU faults)
 * **API compliance (`g9-api-test`):** `58 / 58` checks passing on `/v1/messages` (including `tool_reference`, `output_config.effort`, and `system`/`developer` roles)
-* **Independent third-party verification:** Full client-side wall-clock measurements using `llama-benchy`, official `openai` & `anthropic` Python SDKs, and ROCm/sysfs hardware snapshots are documented in [`docs/verification.md`](verification.md) with raw logs and JSONs committed under [`bench/verification/`](../bench/verification/).
+* **Independent third-party verification:** Full client-side wall-clock measurements using `llama-benchy 0.4.0` (`150.7 tok/s` prose, `1,199 tok/s` honest `pp2048`), official `openai` & `anthropic` Python SDKs (`197.2 tok/s` cold greedy code / `203.4` peak, `409.4–412.0 tok/s` edits w/ 6/6 AST+edits PASS, `163.2 tok/s` @ 19.4K prompt), and ROCm/sysfs hardware snapshots are documented in [`docs/verification.md`](verification.md) with raw logs and JSONs committed under [`bench/verification/`](../bench/verification/).
 
 ---
 
