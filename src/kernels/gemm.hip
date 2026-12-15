@@ -451,6 +451,83 @@ __global__ void __launch_bounds__(256) k_h2f4(const __half * __restrict__ x, int
     // (not a __builtin_bit_cast of v.y to __half2: this clang reads v.x for it)
     ((G9_GAS g9_f4 *) (y + (int64_t) blockIdx.y * ldy))[i] = __builtin_convertvector(((const G9_GAS g9_h4 *) (x + (int64_t) blockIdx.y * ldx))[i], g9_f4);
 }
+// fp16 GEMM for a long K and a narrow N (the hc mixers' down: 260 x 8192) in one launch: block (n tile, t tile, chunk) sums kc k-steps for 96
+// rows x 64 tokens into part[chunk][t][N] (fp16). rocBLAS: one fp32 GEMM, or a launch a chunk with fewer blocks than CUs. Products and sums
+// are v_pk_fma_f16, a thread 3 row pairs x 4 tokens; every 256 steps the fp16 sums go to fp32 ones. W [K][N] (N even), x [nt][K].
+typedef uint32_t hk_u2 __attribute__((ext_vector_type(2), aligned(4)));
+typedef uint32_t hk_u4 __attribute__((ext_vector_type(4), aligned(4)));
+static __device__ __forceinline__ uint32_t hk_fma_lo(uint32_t w, uint32_t x, uint32_t a) {   // both halves: a += w * x.lo
+    asm("v_pk_fma_f16 %0, %1, %2, %0 op_sel:[0,0,0] op_sel_hi:[1,0,1]" : "+v"(a) : "v"(w), "v"(x));
+    return a;
+}
+static __device__ __forceinline__ uint32_t hk_fma_hi(uint32_t w, uint32_t x, uint32_t a) {
+    asm("v_pk_fma_f16 %0, %1, %2, %0 op_sel:[0,1,0] op_sel_hi:[1,1,1]" : "+v"(a) : "v"(w), "v"(x));
+    return a;
+}
+static __device__ __forceinline__ float hk_f(uint32_t h) { __half_raw r; r.x = (uint16_t) h; return __half2float(__half(r)); }
+__global__ void __launch_bounds__(256) k_gemm_hk(const __half * __restrict__ W, const __half * __restrict__ x, int N, int K, int nt, int kc, __half * __restrict__ part) {
+    constexpr int KU = 32, RN = 3, RT = 4;   // k steps a tile
+    __shared__ uint32_t ws[KU][48], xs[KU / 2][64];
+    const int tid = threadIdx.x, n0 = blockIdx.x * 96, t0 = blockIdx.y * 64, k0 = blockIdx.z * kc, a = tid % 16, b = tid / 16;
+    float sum[2 * RN][RT] = {};
+    uint32_t acc[RN][RT] = {};
+    hk_u2 rw[3]; hk_u4 rx;
+    auto fetch = [&](int k) {
+#pragma unroll
+        for (int u = 0; u < 3; ++u) {   // 32 rows of 24 pairs of words
+            const int i = tid + 256 * u, kk = i / 24, q = i % 24, n = n0 + 4 * q;
+            rw[u] = n + 4 <= N ? *(const hk_u2 *) (W + (int64_t) (k + kk) * N + n) : (hk_u2) {n + 2 <= N ? *(const uint32_t *) (W + (int64_t) (k + kk) * N + n) : 0u, 0u};
+        }
+        const int t = t0 + tid / 4;   // 64 tokens x 4 quads of words (8 k steps each)
+        rx = t < nt ? *(const hk_u4 *) (x + (int64_t) t * K + k + 8 * (tid % 4)) : (hk_u4) {0, 0, 0, 0};
+    };
+    fetch(k0);
+    for (int k = 0; k < kc; k += KU) {
+#pragma unroll
+        for (int u = 0; u < 3; ++u) { const int i = tid + 256 * u, kk = i / 24, q = i % 24; ws[kk][2 * q] = rw[u].x; ws[kk][2 * q + 1] = rw[u].y; }
+        { const int t = tid / 4, q = 4 * (tid % 4); xs[q][t] = rx.x; xs[q + 1][t] = rx.y; xs[q + 2][t] = rx.z; xs[q + 3][t] = rx.w; }
+        __syncthreads();
+        if (k + KU < kc) fetch(k0 + k + KU);
+#pragma unroll
+        for (int h = 0; h < KU / 2; ++h) {
+            uint32_t w0[RN], w1[RN], xv[RT];
+#pragma unroll
+            for (int i = 0; i < RN; ++i) { w0[i] = ws[2 * h][a + 16 * i]; w1[i] = ws[2 * h + 1][a + 16 * i]; }
+#pragma unroll
+            for (int j = 0; j < RT; ++j) xv[j] = xs[h][b + 16 * j];
+#pragma unroll
+            for (int i = 0; i < RN; ++i)
+#pragma unroll
+                for (int j = 0; j < RT; ++j) acc[i][j] = hk_fma_hi(w1[i], xv[j], hk_fma_lo(w0[i], xv[j], acc[i][j]));
+        }
+        if (((k + KU) & 255) == 0 || k + KU >= kc) {
+#pragma unroll
+            for (int i = 0; i < RN; ++i)
+#pragma unroll
+                for (int j = 0; j < RT; ++j) { sum[2 * i][j] += hk_f(acc[i][j]); sum[2 * i + 1][j] += hk_f(acc[i][j] >> 16); acc[i][j] = 0; }
+        }
+        __syncthreads();
+    }
+    __half * o = part + (int64_t) blockIdx.z * nt * N;
+#pragma unroll
+    for (int j = 0; j < RT; ++j) {
+        const int t = t0 + b + 16 * j;
+        if (t >= nt) continue;
+#pragma unroll
+        for (int i = 0; i < RN; ++i) {
+            const int n = n0 + 2 * (a + 16 * i);
+            if (n < N) *(uint32_t *) (o + (int64_t) t * N + n) = __builtin_bit_cast(uint32_t, __floats2half2_rn(sum[2 * i][j], sum[2 * i + 1][j]));
+        }
+    }
+}
+// y = the sum of nc fp16 partials ps halves apart (the fp16 GEMMs of a long K, G9_GEMM_KC), added in order in fp32
+__global__ void __launch_bounds__(256) k_h2f_sum(const __half * __restrict__ x, int64_t ps, int nc, float * __restrict__ y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    float a = __half2float(x[i]);
+    for (int c = 1; c < nc; ++c) a += __half2float(x[c * ps + i]);
+    y[i] = a;
+}
 struct SplitOut { float * y[4]; int64_t c0[5]; int n; };   // output j: columns c0[j] .. c0[j + 1] - 1 (ld = its width)
 __global__ void k_h2f_split(const __half * __restrict__ x, int64_t N, SplitOut so, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
@@ -1216,6 +1293,7 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     rocblas_handle h;
     G9_RB(rocblas_create_handle(&h));
     G9_RB(rocblas_set_stream(h, s));
+    G9_RB(rocblas_set_atomics_mode(h, rocblas_atomics_not_allowed));   // the same bits every run (and on both cards of a split)
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
@@ -1327,6 +1405,27 @@ static bool gemm_i8on() {
     }();
     return v;
 }
+// G9_GEMM_F16: the matmuls' products and sums in fp16 (v_pk_fma_f16: two a lane and clock) instead of fp32 (v_mad_mix: one), for
+// K <= the value. 1: every K, 0: off. On by default on gfx900 only, the one measured (the others mostly run the int8 path).
+#ifdef G9_GFX900
+static constexpr long GEMM_F16 = 4096, GEMM_KC = 1024;
+#else
+static constexpr long GEMM_F16 = 0, GEMM_KC = 0;
+#endif
+static bool gemm_f16(int64_t K) {
+    static const long v = getenv("G9_GEMM_F16") ? atol(getenv("G9_GEMM_F16")) : GEMM_F16;
+    return v == 1 || K <= v;
+}
+// G9_GEMM_KC: a matmul too long for that: fp16 GEMMs of this many k each, their outputs added in fp32 (0: one fp32 GEMM)
+static int64_t gemm_kc() {
+    static const long v = getenv("G9_GEMM_KC") ? atol(getenv("G9_GEMM_KC")) : GEMM_KC;
+    return v;
+}
+// G9_GEMM_HK=0: those through rocBLAS, a call a chunk, not k_gemm_hk
+static bool gemm_hk(int64_t N, int64_t kc) {
+    static const bool v = !getenv("G9_GEMM_HK") || atoi(getenv("G9_GEMM_HK")) != 0;
+    return v && N % 2 == 0 && N <= 1024 && kc % 32 == 0;
+}
 bool Gemm::int8_path(const DevMat & W) { return gemm_i8on() && W.L.K % 128 == 0 && dq8_supported(W.L.type); }
 
 void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt) {
@@ -1390,10 +1489,27 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         G9_RB(rocblas_gemm_ex(h, opA, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) K, &a, wp, rocblas_datatype_f16_r, lda,
             xh_.p, rocblas_datatype_f16_r, (rocblas_int) K, &b, out[0], rocblas_datatype_f32_r, (rocblas_int) N, out[0], rocblas_datatype_f32_r,
             (rocblas_int) N, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+    else if (const int64_t kc = gemm_kc(); kc > 0 && !gemm_f16(K) && K > kc && K % kc == 0 && nw == 1 && !notrans) {
+        const uint16_t ah = 0x3C00, bh = 0;
+        const int nc = (int) (K / kc);
+        const int64_t ps = (int64_t) nt * N;
+        grow(oh_, (size_t) nc * ps * 2, st_);
+        if (gemm_hk(N, kc)) k_gemm_hk<<<dim3((unsigned) ((N + 95) / 96), (unsigned) ((nt + 63) / 64), (unsigned) nc), 256, 0, st_>>>((const __half *) wp, xh_.as<__half>(), (int) N, (int) K, nt, (int) kc, oh_.as<__half>());
+        else for (int c = 0; c < nc; ++c) {
+            void * o = oh_.as<__half>() + c * ps;
+            G9_RB(rocblas_gemm_ex(h, opA, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) kc, &ah, (const __half *) wp + c * kc * N,
+                rocblas_datatype_f16_r, lda, xh_.as<__half>() + c * kc, rocblas_datatype_f16_r, (rocblas_int) K, &bh, o, rocblas_datatype_f16_r,
+                (rocblas_int) N, o, rocblas_datatype_f16_r, (rocblas_int) N, rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0));
+        }
+        k_h2f_sum<<<(unsigned) ((ps + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), ps, nc, out[0], ps);
+    }
     else {
-        G9_RB(rocblas_gemm_ex(h, opA, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) K, &a, wp, rocblas_datatype_f16_r, lda,
-            xh_.p, rocblas_datatype_f16_r, (rocblas_int) K, &b, oh_.p, rocblas_datatype_f16_r, (rocblas_int) N, oh_.p, rocblas_datatype_f16_r,
-            (rocblas_int) N, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+        const uint16_t ah = 0x3C00, bh = 0;   // 1, 0 in fp16: rocBLAS reads alpha and beta in the compute type
+        const bool f16c = gemm_f16(K);
+        const void * pa = f16c ? (const void *) &ah : &a, * pb = f16c ? (const void *) &bh : &b;
+        G9_RB(rocblas_gemm_ex(h, opA, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) K, pa, wp, rocblas_datatype_f16_r, lda,
+            xh_.p, rocblas_datatype_f16_r, (rocblas_int) K, pb, oh_.p, rocblas_datatype_f16_r, (rocblas_int) N, oh_.p, rocblas_datatype_f16_r,
+            (rocblas_int) N, f16c ? rocblas_datatype_f16_r : rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
         const int64_t no = (int64_t) nt * N;
         bool f4 = pf_fast() && nt <= 65535;
         for (int j = 0; j < nw; ++j) f4 = f4 && W[j]->L.N % 4 == 0;
