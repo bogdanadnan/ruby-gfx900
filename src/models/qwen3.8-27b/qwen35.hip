@@ -1173,7 +1173,8 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
 // post: step 5 of k_gdn_head_n (gated rms norm + q8_1) for block (h, tk); SV threads
 template <int SV>
 __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ so, const float * __restrict__ z,
-        const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, int H, float eps, int64_t zst = 0) {   // zst: floats between z rows (0: H SV)
+        const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, int H, float eps, int64_t zst = 0,   // zst: floats between z rows (0: H SV)
+        float * __restrict__ yf = nullptr, int lpb = 0) {   // yf: the q8_1 values unpacked too, for ssm_out's mv9 launch (Mv9Buf::yf, lpb lines a block; null: not wanted)
     const CodePf<18> cpf_(threadIdx.x, blockIdx.y == 0);
     __shared__ float red[SV / 64];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, HS = H * SV;
@@ -1200,7 +1201,13 @@ __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ s
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
     block_q8_1 * bq = yq + i / 32;
     bq->qs[i % 32] = q;
-    if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+    const __half2 ds = make_half2(d, d * sum);
+    if (i % 32 == 0) bq->ds = ds;
+    if (yf) {
+        float * o = yf + (size_t) ((h * SV + t) / 32) * lpb * 16;
+        o[16 + 32 * tk + t % 32] = (float) (int) q;
+        if (t % 32 == 0) o[tk] = __half2float(ds.x);
+    }
 }
 
 // commit (ruby): advance every recurrent layer's state by the first a tokens of the last forward_n, recomputing the
@@ -2873,6 +2880,29 @@ void Qwen35::norm_q8(const float * add, const float * w, int nt) {
 #ifdef G9_GFX900
 static int mv9_mask() { static const int m = getenv("G9_MV9") ? atoi(getenv("G9_MV9")) : 15; return m; }
 // one matrix a launch: from 3 columns (fewer row groups than compute units) or 5 on; below, mv_q8 is as fast (the activations unpacked: 3 us)
+// G9_OUT_YF (default 1; 0: off): the kernels that make the rows ssm_out and attn_output read also write them unpacked (Mv9Buf::yf), so
+// mv9 skips its k_mv9_y launch
+static bool out_yf_on() { static const bool on = !getenv("G9_OUT_YF") || atoi(getenv("G9_OUT_YF")) != 0; return on; }
+// k_quantize_q8_1 (mv.hip) of nt rows of K, and the same values unpacked
+__global__ void __launch_bounds__(256) k_quant_yf(const float * __restrict__ x, block_q8_1 * __restrict__ y, float * __restrict__ yf, int K, int nt) {
+    const int lpb = mv9_lpb(nt), n = K * nt;
+    const int i = blockIdx.x * 256 + threadIdx.x, t = i / K, b = i % K / 32, k = i % 32;
+    if (i >= n) return;
+    const float xi = x[i];
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    const __half2 ds = make_half2(d, d * sum);
+    block_q8_1 * r = y + (size_t) t * (K / 32) + b;
+    float * l = yf + (size_t) b * lpb * 16;
+    r->qs[k] = q; l[16 + 32 * t + k] = (float) (int) q;
+    if (k == 0) { r->ds = ds; l[t] = __half2float(ds.x); }
+}
 static bool mv9_q8_on(const DevMat & W, int nt) { return (mv9_mask() & 1) && nt >= (W.L.n_rg < 64 ? 3 : 5) && nt <= MV9_COLS && mv9_ok_q8(W); }
 
 // the lm head's ROW rows -> lm9_pack's layout, in place (the same size)
@@ -3097,6 +3127,14 @@ void Qwen35::out_attn(int il, int nt) {
     const int K = c_.n_head * c_.head_dim;
     if (!rs_) { mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt); return; }
     if (rs_kcut(M(L(il, "attn_output.weight")), K)) {
+#ifdef G9_GFX900
+        if (const DevMat & Wo = M(L(il, "attn_output.weight")); out_yf_on() && nt <= mv_cols_ && mv9_q8_on(Wo, nt)) {
+            m9_.alloc();
+            k_quant_yf<<<(unsigned) (K * nt + 255) / 256, 256, 0, st_>>>(ao_.as<float>(), (block_q8_1 *) q8_.p, m9_.yf.as<float>(), K, nt);
+            m9_.pre = Mv9Buf::tag(q8_.p, K, nt);
+            q8_src_ = ao_.as<float>();
+        }
+#endif
         mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt);
         if (!rs_h16(M(L(il, "attn_output.weight")), gemm_ && nt > mv_cols_)) { rs_ksum(nt); return; }
         part(POTHER);
@@ -3562,7 +3600,13 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
         k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
-        k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, zp, Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, H, c.eps, zst);
+        float * yf = nullptr;
+#ifdef G9_GFX900
+        const DevMat & Wo = M(L(il, "ssm_out.weight"));
+        if (out_yf_on() && Wo.L.K == H * SV && mv9_q8_on(Wo, nt)) { m9_.alloc(); yf = m9_.yf.as<float>(); m9_.pre = Mv9Buf::tag(q8b_.p, H * SV, nt); }
+#endif
+        k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, zp, Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, H, c.eps, zst,
+                                                         yf, 1 + 2 * nt);
     } else {
     auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
     for (int o = 0; o < nt; o += slots ? C : nt) {   // verify_batch: a launch a slot on its own state and columns
