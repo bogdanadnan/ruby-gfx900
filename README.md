@@ -85,6 +85,17 @@ Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G
 
 ---
 
+## Value Comparison: `tok/s` per `$100`
+
+How two `$120–$150` 2017 MI25s stack up on **Qwen4-35B-A3B Q4** value efficiency against 10 popular local LLM GPUs and unified-memory systems (comparing each platform's best tuned code/chat decode speed divided by approximate Dec 2026 street price; both **GPUs-only `$300`** and **complete `$600` Dell 5820 tower** are shown so whole-system comparisons vs. Mac Studio / Strix Halo stay apples-to-apples):
+
+![Local LLM Value: Tokens / Second per $100](charts/tok_per_dollar.png)
+
+* **Why we show both `$300` (GPUs) and `$600` (full tower):** Unified-memory boxes (`*`) include CPU + RAM, so comparing them against a complete dual-MI25 workstation (`26.6 tok/s per $100`) keeps the math honest—and even the complete tower still edges out single-GPU cards at street prices.
+* **No sandbagging:** NVIDIA cards use published tuned CUDA/MTP decode speeds (`~215–450 tok/s`, not unoptimized baselines), and the RTX 5090 subtitle notes both Dec 2026 street (`8.2/$100`) and `$2,000` MSRP (`22.5/$100`). Note that 24 GB cards are tight for 35B Q4 + long context without spilling, whereas 32 GB+ setups fit 196K host-KV cleanly.
+
+---
+
 ## Independent Proof & Verification
 
 Extraordinary speed claims on 2017 GPUs deserve **zero-trust third-party proof**. Every measurement below was captured live against `g9-server` (`commit ced33b5`, 196K host-KV, dual MI25s) using **official and community-trusted tools** timing strictly on the **client wall clock**—never trusting server-reported `tok/s`. All raw JSONs, verbatim logs, and reproducible scripts are committed in [`bench/verification/`](bench/verification/) and [`docs/verification.md`](docs/verification.md).
