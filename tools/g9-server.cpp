@@ -368,6 +368,7 @@ struct GenEngine {
 static int draft_vocab = 0;
 static bool spec_on = true;   // MtpSettings::spec: off when the depth is a head file's
 static float mtp_gap = 0;
+static bool joint_on = false;  // the gap is a Qwen4 head file's: DraftStop in its place (spec_ctl.h)
 // --dflash FILE (or G9_DFLASH), default off: a DFlash2 drafter GGUF for Qwen4-35B-A3B on one card (or --cards): up to 7 drafts
 // a pass beside the MTP head's; the verify is the same, so the text is too. Needs --mtp on.
 static std::string dflash_path;
@@ -564,6 +565,7 @@ private:
         DflCtl dc;                                // DFlash2: drafts to verify
         bool keep_pairs = false;                  // settle: append the cycle's pairs to hb
         bool lk_run = false;                      // the last cycle took a long lookup's drafts, all of them
+        DraftStop stop;                           // a head file's: how far to draft
         SpecCtl ctl;                              // MTP: depth and lookup drafts (spec_ctl.h)
         LookupIndex ix;                           // cur's tokens, for the long lookups
         LookupTrail trail;                        // Qwen4: the copy this reply is making
@@ -833,6 +835,7 @@ private:
             fprintf(stderr, "g9-server: lookup, match length %d: head %ld cycles %.0f tok/s, lookup %ld cycles %.0f tok/s\n", b,
                     lkc_.arm[b][0].n, 1e3 * lkc_.arm[b][0].rate(), lkc_.arm[b][1].n, 1e3 * lkc_.arm[b][1].rate());
         S.ctl.init(mtp_d_, m.cfg().qwen4 && spec_on, draft_vocab);
+        S.stop.init(joint_on);
         S.ctl.toks(T.begin(), T.end());
         if (FILE * f = spec_trace()) {
             fprintf(f, "T"); for (int32_t t : T) fprintf(f, " %d", t);
@@ -959,13 +962,14 @@ private:
         const int np = (int) S.pt.size();
         SpecCtl & ctl = S.ctl;
         // gap g (as g9-gen): adaptive depth, draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
+        // (a head file's gap: DraftStop). 0: leave draft k out, 1: it is the last, 2: go on
         const float gap = mtp_gap;
-        int32_t tk2[2]; float tv2[2], ld[Qwen35::NMAX] = {};   // ld: each head draft's lead
+        float ld[Qwen35::NMAX] = {};   // each head draft's lead
         auto draft = [&](const float * lg, int k) {
-            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
-            m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
-            ld[k] = tv2[0] - tv2[1];
-            return ld[k] >= gap;
+            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return 2; }
+            int32_t t[2]; float v[2];
+            m.topk_rows(lg, 0, 1, 2, t, v, m.mtp_nlog()); d[k] = t[0]; ld[k] = v[0] - v[1];
+            return S.stop.on ? S.stop.see(k, ld[k]) : ld[k] >= gap ? 2 : 1;
         };
         // lookup drafts over cur then y (spec_ctl.h; G9_NGRAM): fixed tokens like the MTP head's, so the accept rules
         // below are unchanged (greedy: plain decode's text; sampled: draft k kept with p(draft), else a draw without it)
@@ -987,17 +991,18 @@ private:
         const bool d0 = ng == 0 || ctl.mtp_first();
         m.mtp_vocab = ctl.draft_vocab();
         const float * lgd = m.mtp(S.ph, S.pt.data(), np, m.n_past() - np + 1, d0);
-        bool more = d0 ? draft(lgd, 0) : false;
+        int more = d0 ? draft(lgd, 0) : 0;
         const int32_t md0 = d0 ? d[0] : -1;
         ng = ctl.take(ng, nd.data(), md0);
         if (lb >= 0 && nd[0] != md0) lb = -1;   // the head disagrees: no offer
         if (lb >= 0 && dense) ng = cpc_.pick(S.copy, lc, Dmax);
         else if (lb >= 0 && lkc_.pick(lb)) { ng = lc; S.lk_run = true; }
         if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
-        int dd = ng > 0 ? ng : 1;
-        for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more; ++k, ++dd) {
+        int dd = ng > 0 ? ng : more > 0;
+        for (int k = 1; ng == 0 && k < std::min(Dmax, ctl.mtp_depth()) && more == 2; ++k) {
             lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
             more = draft(lgd, k);
+            dd += more > 0;
         }
         const int D = dd;   // drafts this cycle
         const auto lt1 = clk::now();
@@ -2509,6 +2514,8 @@ int main(int argc, char ** argv) {
             MtpSettings ms{};
             fprintf(stderr, "g9-server: %s\n",
                     mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), mtp_d, gap_arg, vocab_arg, false, true, ms).c_str());
+            joint_on = mc.qwen.qwen4 && !hd.path.empty() && hd.gap > 0 && gap_arg < 0 && !getenv("G9_MTP_GAP") && DraftStop::joint();
+            if (joint_on) fprintf(stderr, "g9-server: drafts: as long as they are likely all right (G9_MTP_JOINT=0: the head file's gap)\n");
             mtp_d = ms.depth; mtp_gap = ms.gap; draft_vocab = ms.vocab; spec_on = ms.spec; mtp_file = mtp_d > 0 ? hd.path : "";
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && n_slots > 1 && getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST")))

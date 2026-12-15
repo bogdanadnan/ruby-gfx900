@@ -202,11 +202,13 @@ int main(int argc, char ** argv) {
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it
     MtpSettings ms{};
+    bool joint = false;   // the gap is a Qwen4 head file's
     try {   // the MTP head (built-in, --mtp-file, or a matching mtp-*.gguf next to the model) and its draft settings
         const MtpHead hd = resolve_mtp_head(argv[1], f, mc.qwen, mtp_file);
         const bool batchy = check_n || batch || depth || pp || !image.empty();   // runs that take --mtp literally
         fprintf(stderr, "g9-gen: %s\n", mtp_settings(hd, mc.qwen.has_mtp || !hd.path.empty(), batchy && mtp_d < 0 ? 0 : mtp_d,
                                                       mtp_gap, draft_vocab, true, sp.temp <= 0, ms).c_str());
+        joint = mc.qwen.qwen4 && !hd.path.empty() && hd.gap > 0 && mtp_gap < 0 && !getenv("G9_MTP_GAP");
         mtp_d = ms.depth; mtp_file = mtp_d > 0 ? hd.path : "";
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     try {
@@ -487,12 +489,16 @@ int main(int argc, char ** argv) {
         const bool prof = getenv("G9_MTP_PROF") != nullptr;
         m.mtp_vocab = ms.vocab;   // reduced draft vocab (first N ids); --draft-vocab, G9_MTP_VOCAB or the head file
         // gap g (--mtp-gap, G9_MTP_GAP or the head file): adaptive depth - draft k + 1 only while draft k's top-1 logit leads its top-2 by >= g
+        // (a Qwen4 head file's gap: DraftStop in its place, as g9-server)
         const float gap = ms.gap;
+        DraftStop stop;
+        stop.init(joint);
         int32_t tk2[2]; float tv2[2]; long dsum = 0;
-        auto draft = [&](const float * lg, int k) {   // top-1 into d[k]; true when deeper drafting is warranted
-            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return true; }
+        auto draft = [&](const float * lg, int k) {   // top-1 into d[k]. 0: leave it out, 1: it is the last, 2: go on
+            if (gap <= 0) { m.topk_rows(lg, 0, 1, 1, &d[k], &vs[0], m.mtp_nlog()); return 2; }
             m.topk_rows(lg, 0, 1, 2, tk2, tv2, m.mtp_nlog()); d[k] = tk2[0];
-            return tv2[0] - tv2[1] >= gap;
+            const float lead = tv2[0] - tv2[1];
+            return stop.on ? stop.see(k, lead) : lead >= gap ? 2 : 1;
         };
         hipEvent_t pe[4] = {}; double pms[7] = {}; bool p3 = false;
         if (prof) { for (auto & e : pe) G9_CK(hipEventCreate(&e)); G9_CK(hipEventCreate(&m.prof_lm)); }
@@ -515,17 +521,17 @@ int main(int argc, char ** argv) {
             pbeg();
             const float * lgd = m.mtp(ph, pt.data(), np, m.n_past() - np + 1, d0);
             pmid();
-            bool more = d0 ? draft(lgd, 0) : false;
+            int more = d0 ? draft(lgd, 0) : 0;
             pend(0);
             const int32_t md0 = d0 ? d[0] : -1;
             ng = ctl.take(ng, nd.data(), md0);
             if (ng > 0) std::copy(nd.begin(), nd.begin() + ng, d.begin());
-            int dd = ng > 0 ? ng : 1;   // drafts this cycle
-            for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more; ++k) {
+            int dd = ng > 0 ? ng : more > 0;   // drafts this cycle
+            for (int k = 1; ng == 0 && k < ctl.mtp_depth() && more == 2; ++k) {
                 pbeg();
                 lgd = m.mtp(m.mtp_h(), &d[k - 1], 1, m.n_past() + k, true);
                 pmid();
-                more = draft(lgd, k); ++dd;
+                more = draft(lgd, k); dd += more > 0;
                 pend(0);
             }
             dsum += dd;

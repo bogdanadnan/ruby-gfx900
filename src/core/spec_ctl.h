@@ -26,6 +26,7 @@
 // chat 140.3 -> 140.8, chat with thinking 144.0 -> 143.5, code 165.2 -> 166.7, file edit 170.1 -> 203.4, tool calls
 // 171.1 -> 183.6, proofreading 170.3 -> 216.4; every output byte-identical to plain decode.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -98,6 +99,27 @@ struct SpecCtl {
             }
         }
         if (ng > 0) { ++n_ng; n_ng_dr += ng; n_ng_acc += acc; gng += ((float) acc / ng - gng) * (1.0f / 8.0f); }
+    }
+};
+
+// How far to draft with a Qwen4 head file that records a gap (the 12-07 head), in place of that gap (G9_MTP_JOINT, default
+// on; 0: the gap). A draft whose best logit leads the next by `lead` is right with probability 1 / (1 + exp(a - b lead)) (a
+// logistic fit over the head's chain at 7,000 places of 24 texts, the lead capped), and it only counts when the ones before
+// it are right too: the product is the chance that checking it gains a token. Below G9_MTP_PDROP it is not worth its column
+// and is left out; below G9_MTP_PMIN it is checked, but another draft after it is not worth the head's pass.
+struct DraftStop {
+    bool on = false;
+    float a = 0.83f, b = 0.50f, cap = 10, pmin = 0.5f, pdrop = 0.3f, pj = 1;
+    void init(bool def) {
+        on = def && joint();
+        pmin = SpecCtl::envf("G9_MTP_PMIN", pmin); pdrop = SpecCtl::envf("G9_MTP_PDROP", pdrop);
+    }
+    static bool joint() { return SpecCtl::envi("G9_MTP_JOINT", 1) != 0; }
+    // the next draft of this cycle (k: 0 first): 0 leave it out and stop, 1 check it and stop, 2 go on
+    int see(int k, float lead) {
+        if (k == 0) pj = 1;
+        pj /= 1 + std::exp(a - b * std::min(lead, cap));
+        return pj < pdrop ? 0 : pj < pmin ? 1 : 2;
     }
 };
 

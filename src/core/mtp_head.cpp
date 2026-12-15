@@ -88,7 +88,11 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
     if (c.qwen4) h.def_depth = 2;
     // the 12-07 head's recorded depth 3 was picked when a 5-column pass cost a second launch over the dense matrices
     // (mv.hip mv_wide); with one launch depth 4 is faster: a replayed agent session 187 -> 193 tok/s, 5 texts 192 -> 201
-    if (c.qwen4 && h.depth == 3 && (!getenv("G9_MV_NC6") || atoi(getenv("G9_MV_NC6")) != 0)) { h.depth = 4; h.depth_up = true; }
+    // up to 6 where drafting stops by the chance that all of a cycle's drafts hold (spec_ctl.h DraftStop; G9_MTP_JOINT=0: 4)
+    if (c.qwen4 && h.depth == 3 && (!getenv("G9_MV_NC6") || atoi(getenv("G9_MV_NC6")) != 0)) {
+        h.depth = h.gap > 0 && (!getenv("G9_MTP_JOINT") || atoi(getenv("G9_MTP_JOINT")) != 0) ? 6 : 4;
+        h.depth_up = true;
+    }
     return h;
 }
 
