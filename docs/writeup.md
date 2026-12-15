@@ -96,6 +96,6 @@ No paywalls, no "pro" tier. If this saved you from buying a $2,000 GPU—or if y
 2. **Milestone 2 ($1,800) — AMD Radeon RX 7900 XTX (`gfx1100`, 24 GiB):** Brings Ruby's MoE + MTP + `G9_LOOKUP_STRIP` acceleration to consumer RDNA3.
 3. **Milestone 3 ($4,500) — AMD Instinct MI210 (`gfx90a`, 64 GiB HBM2e):** Single-card 64 GiB / dual-card 128 GiB CDNA2 for 125B+ models.
 
-* **Hardware Fund:** Ko-fi / GitHub Sponsors links coming soon — follow [Discussions](https://github.com/vega-bench/ruby-gfx900/discussions).
+* **Hardware Fund:** [Ko-fi (`ko-fi.com/vegabench`)](https://ko-fi.com/vegabench)
 * **Have a spare MI100 / 7900 XTX / MI210 sitting idle?** Lend it for 30 days (we cover return shipping) or donate it, and that architecture jumps straight to the front of the queue via [GitHub Discussions](https://github.com/vega-bench/ruby-gfx900/discussions).
 * *Available for GPU kernel optimization (HIP/Vulkan/CUDA) & local inference consulting via [GitHub Discussions](https://github.com/vega-bench/ruby-gfx900/discussions).*
