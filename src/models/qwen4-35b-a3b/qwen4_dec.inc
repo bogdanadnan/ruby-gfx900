@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu
 // grid size, never reset: each launch waits for the next multiple of its grid; one shared counter hung: after a 48-block
 // launch it was off a multiple of 60, so a 60-block launch waited for arrivals that never came), then blocks b < E / 64 run hcup's block b. hcup's weights
 // are loaded before the hcdown part. Every value is computed with the two kernels' own operations in their order.
-__device__ unsigned long long g9_hcf_arrive[64];   // indexed by gridDim.x (at most 60)
+__device__ unsigned long long g9_hcf_arrive[65];   // indexed by gridDim.x (at most 60; a 64-block grid would need [64])
 #ifndef G9_HCF_ROLL
 #if defined(__gfx900__)
 #define G9_HCF_ROLL 1   // gfx900: rolled dot loops (cold straight-line code is bound by instruction fetch there)

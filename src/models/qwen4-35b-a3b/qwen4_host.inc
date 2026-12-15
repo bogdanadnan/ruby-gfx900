@@ -30,12 +30,20 @@ static int q4_hc_fn() {
     return fn;
 }
 
+// set around an attention / GDN layer's mixer (q4_body): the layer's first matvecs are an mv9 launch on its output, so k_hcw / k_hcx also
+// write the q8_1 values unpacked (Mv9Buf::yf), and mv9 skips its k_mv9_y launch. G9_HC_YF=0: off
+static thread_local bool g_q4_yf = false;
+static bool q4_yf_on() { static const bool on = !getenv("G9_HC_YF") || atoi(getenv("G9_HC_YF")) != 0; return on; }
+
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
     const std::string dn = p + (inject ? "down_inject.weight" : "down.weight");
     const DevMat & Wd = M(dn), & Wu = M(p + "up.weight");
     const int NL = (int) Wd.L.N;   // rank (+ hc inject rows)
+#ifdef G9_GFX900
+    m9_.pre = 0;   // q8_ is written below
+#endif
     static const bool slow = getenv("G9_HC_SLOW") != nullptr;   // A/B: the 8-launch mixer
     if (!slow && q4_hc_fuse() && nt <= mv_cols_ && E == Q4_E && c.hc == Q4_HC && RK == Q4_RK && NL == RK + (inject ? c.hc : 0) &&
         Wd.L.type == GGML_TYPE_Q8_0 && Wu.L.type == GGML_TYPE_Q8_0 && !Wd.L.row && !Wu.L.row && Wd.L.K == HW && Wd.L.nsb_full == HW / 64 &&
@@ -63,23 +71,38 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 4 : 0;
         }();
         // the launch for n columns from c0, X: the column split (off: {}); G9_HCF_TS (debug): times since each block's start
-        auto run_w = [&](int n, int c0, const HcCs & X) {
+        // hx: k_hcx (64 blocks, 4 .. 8 columns)
+        auto run_w = [&](int n, int c0, const HcCs & X, bool hx = false) {
             HcwArgs A{};
             A.Wd = Wd.mat(0); A.Wu = Wu.mat(0); A.rg = Wd.L.rg_bytes; A.rgu = Wu.L.rg_bytes;
             A.R = R + (size_t) c0 * Q4_HC * E; A.bo = bo ? bo + (size_t) c0 * E : nullptr; A.inj = io + (size_t) c0 * Q4_HC; A.inj_new = inn + (size_t) c0 * Q4_HC;
             A.w = nw; A.part = hl; A.ps = (int64_t) n * NL; A.NL = NL; A.scb = sc; A.eps = c.eps; A.xo = xo + (size_t) c0 * E; A.qo = qo + (size_t) c0 * (E / 32);
+            A.yr = (uint32_t *) hgate_.p;
+#ifdef G9_GFX900
+            if (g_q4_yf) {
+                m9_.alloc();
+                A.yf = m9_.yf.as<float>(); A.lpb = mv9_lpb(nt); A.t0 = c0;
+                m9_.pre = Mv9Buf::tag(q8_.p, E, nt);
+            }
+#endif
             static const bool ton = getenv("G9_HCF_TS") != nullptr;
             static const long tev = ton && atoi(getenv("G9_HCF_TS")) > 1 ? atoi(getenv("G9_HCF_TS")) : 8000;
-            static unsigned long long * tb[16][2][5] = {};
-            static long tn[16][2][5] = {};
+            static unsigned long long * tb[16][3][9] = {};
+            static long tn[16][3][9] = {};
             const bool tsn = ton && ts_dev_ < 16;
-            auto & tbp = tb[ts_dev_ & 15][X.on ? 1 : 0][n];
-            auto & tnp = tn[ts_dev_ & 15][X.on ? 1 : 0][n];
+            auto & tbp = tb[ts_dev_ & 15][hx ? 2 : X.on ? 1 : 0][n];
+            auto & tnp = tn[ts_dev_ & 15][hx ? 2 : X.on ? 1 : 0][n];
             if (tsn) {
                 if (!tbp) { G9_CK(hipMalloc((void **) &tbp, 64 * 16 * 8)); G9_CK(hipMemsetAsync(tbp, 0, 64 * 16 * 8, st_)); }
                 A.ts = tbp;
             }
-            switch (n) {
+            if (hx) switch (n) {
+                case 4: k_hcx<4><<<64, 512, 0, st_>>>(A, X); break;
+                case 5: k_hcx<5><<<64, 512, 0, st_>>>(A, X); break;
+                case 6: k_hcx<6><<<64, 512, 0, st_>>>(A, X); break;
+                case 7: k_hcx<7><<<64, 512, 0, st_>>>(A, X); break;
+                default: k_hcx<8><<<64, 512, 0, st_>>>(A, X);
+            } else switch (n) {
                 case 1: k_hcw<1><<<60, 512, 0, st_>>>(A, X); break;
                 case 2: k_hcw<2><<<60, 512, 0, st_>>>(A, X); break;
                 case 3: k_hcw<3><<<60, 512, 0, st_>>>(A, X); break;
@@ -92,12 +115,14 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 G9_CK(hipMemsetAsync(tbp, 0, sizeof hh, st_));
                 int khz = 0; G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ts_dev_));
                 const double us = 1e3 / khz;
-                static const char * nm[16] = {"yl", "down", "arrive", "grid", "lo", "end", "swap", "", "u.norm", "u.yu", "u.dots", "", "", "", "", ""};
+                static const char * nmw[16] = {"yl", "down", "arrive", "grid", "lo", "end", "swap", "", "u.norm", "u.yu", "u.dots", "", "", "", "", ""},
+                                  * nmx[16] = {"yl", "down", "arrive", "grid2", "lo", "end", "swap", "", "u.norm", "u.grid1", "u.yu", "u.dots", "", "", "", ""};
+                const char ** nm = hx ? nmx : nmw;
                 std::string l;
                 for (int k = 0; k < 15; ++k) {
                     if (!*nm[k]) continue;
                     double mx = 0, sm = 0, mn = 1e30; int nb = 0;
-                    for (int bb = 0; bb < 60; ++bb) {
+                    for (int bb = 0; bb < 64; ++bb) {
                         if (!hh[bb * 16 + 15] || !hh[bb * 16 + k]) continue;
                         const double v = hh[bb * 16 + k] * us / hh[bb * 16 + 15]; mx = std::max(mx, v); mn = std::min(mn, v); sm += v; ++nb;
                     }
@@ -172,6 +197,14 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     X.R = R; X.bo = bo; X.inj = io; X.xo = xo; X.qo = qo; X.inj_new = inn;
                     X.mine = CM.rb[r][r]; X.other = CM.rb[r][r ^ 1]; X.fm = CM.rf[r][r]; X.fo = CM.rf[r][r ^ 1];
                     X.err = CM.derr[r]; X.lim = CM.limit[r];
+                }
+                // G9_HC_X=0: k_hcfn for 5 .. 8 columns a card. Both cards take the same kernel: k_hcx cuts the swap by blocks of 4 columns
+                static const bool hx = !getenv("G9_HC_X") || atoi(getenv("G9_HC_X")) != 0;
+                if (hx && hcw >= 4 && X.on && nt > 8) {
+                    run_w(nr, c0, X, true);
+                    hinj_p_ ^= 1;
+                    q8_src_ = xn_.as<float>();
+                    return;
                 }
                 if (nr <= hcw && nr <= 4 && X.np <= 7) {
                     run_w(nr, c0, X);
@@ -489,7 +522,10 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
             if (mode == 2 && gemm_) gemm_->begin();
         }
         part(POTHER);
+        // GDN: the merged qkv + z matvec is an mv9 from 5 columns on; attention: attn_mv9 at any width
+        g_q4_yf = q4_yf_on() && mode != 2 && nt <= NMAX && (c.is_recr[il] ? nt >= 5 : idx_on_);
         hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
+        g_q4_yf = false;
         dfl_tap(il, nt);
         part(PMIX);
         if (c.is_recr[il]) {

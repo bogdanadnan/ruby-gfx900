@@ -48,6 +48,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
     const int bx = b % 5, by = b / 5, s = by / m, p = by % m;
     uint32_t wv[NI][17];
     const uint8_t * base = Wd + (size_t) bx * rg_bytes;
+    const int wl = bx == 4 ? lane & 3 : lane;   // the 5th row group: 4 inject rows, the rest padding (not read: their sums are not kept)
     const bool nb = b < NT * Q4_HC;   // a norm block (column ht, stream hs)
     const int hs = b % Q4_HC, ht = b / Q4_HC;
     float4 * x4 = (float4 *) (R + ((int64_t) ht * Q4_HC + hs) * Q4_E) + 2 * tid; const float4 * w4 = (const float4 *) (w + (int64_t) hs * Q4_E) + 2 * tid;
@@ -63,7 +64,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
 #pragma unroll
     for (int i = 0; i < NI; ++i) {   // no branch around a load with G9_HCF_XF, as k_q4_hcf
         const int js = p * 4 + wave + i * 4 * m;
-        if (G9_HCF_XF || js < NSB) q8v4_load(base + (size_t) (s * NSB + (js < NSB ? js : NSB - 1)) * 17 * 256, lane, wv[i]);
+        if (G9_HCF_XF || js < NSB) q8v4_load(base + (size_t) (s * NSB + (js < NSB ? js : NSB - 1)) * 17 * 256, wl, wv[i]);
     }
     g9_code_pf_done(cpf);
     if (nb) {
@@ -298,7 +299,25 @@ struct HcwArgs {
     float * R; const float * bo, * inj; float * inj_new; const float * w;
     float * part; int64_t ps; int NL; float * scb; float eps; float * xo; block_q8_1 * qo;
     unsigned long long * ts;   // G9_HCF_TS (debug): per-block times since the block's start, null: off
+    float * yf; int lpb, t0;   // the block input's q8_1 values unpacked for the layer's mv9 launch (hcw_out), null: not wanted; the first column's number
+    uint32_t * yr;             // k_hcx: the normed rows, [column][stream][64 blocks][HXW]
 };
+// q8_1_store_f, and with yf the same values unpacked for mv9's scalar loads (Mv9Buf::yf, column t of lpb = 2 nt + 1 lines a block)
+static __device__ __forceinline__ void hcw_out(float v, block_q8_1 * __restrict__ row, int k, float * __restrict__ yf, int lpb, int t) {
+    const float amax = q4_max32(fabsf(v));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    const int sum = q4_sum32(q);
+    const __half2 ds = make_half2(d, d * sum);
+    block_q8_1 * b = row + k / 32;
+    b->qs[k % 32] = q;
+    if (k % 32 == 0) b->ds = ds;
+    if (yf) {
+        float * o = yf + (size_t) (k / 32) * lpb * 16;
+        o[16 + 32 * t + k % 32] = (float) (int) q;
+        if (k % 32 == 0) o[t] = q8_h2f(__builtin_bit_cast(uint32_t, ds) & 0xFFFFu);
+    }
+}
 constexpr int HY = 18;   // words of a q8_1 block here: 16 pairs (bytes 0, 2 | 1, 3 of each word as 16-bit halves), its scale (float), 1 spare
 // 4 consecutive values y of each lane, lanes 8 k .. 8 k + 7 hold q8_1 block k of row: q8_1_store8's d and q
 static __device__ __forceinline__ void hcw_q8(const float (&y)[4], uint32_t * row, int lane) {
@@ -318,7 +337,7 @@ static __device__ __forceinline__ void hcw_q8(const float (&y)[4], uint32_t * ro
 }
 // q8v4_dot for NT columns: one superblock (2 blocks, one a trip), y: column 0's two blocks, st: words a column. See fm_q8
 // for the sums (two products a 16-bit half, from 0x8000, widened by v_sad_u16)
-template <int NT>
+template <int NT, int BW = HY>
 static __device__ __forceinline__ void hcw_dot(const uint32_t (&w)[17], const uint32_t * y, int st, uint32_t bias, float (&acc)[NT]) {
     uint32_t v[8];
 #pragma unroll
@@ -331,7 +350,7 @@ static __device__ __forceinline__ void hcw_dot(const uint32_t (&w)[17], const ui
         for (int k = 0; k < 8; ++k) { e[k] = g9_sx_even(v[k]); o[k] = g9_sx_odd(v[k]); }
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            const uint32_t * yt = y + t * st + bk * HY;
+            const uint32_t * yt = y + t * st + bk * BW;
             uint32_t yy[16];
 #pragma unroll
             for (int k = 0; k < 8; ++k) { const uint2 q = ((const uint2 *) yt)[k]; yy[2 * k] = q.x; yy[2 * k + 1] = q.y; }
@@ -476,8 +495,9 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcw(const HcwArgs A, 
         uint32_t wv[NI][17];
         {
             const uint8_t * base = A.Wd + (size_t) bx * A.rg + (size_t) (s * NSB + p * 4 + sw) * 17 * 256;
+            const int wl = bx == 4 ? lane & 3 : lane;   // the 5th row group: 4 inject rows, the rest padding (not read: their sums are not kept)
 #pragma unroll
-            for (int i = 0; i < NI; ++i) if (i < ni) q8v4_load(base + (size_t) (i * 4 * m) * 17 * 256, lane, wv[i]);
+            for (int i = 0; i < NI; ++i) if (i < ni) q8v4_load(base + (size_t) (i * 4 * m) * 17 * 256, wl, wv[i]);
         }
         g9_code_pf_done(cpf);
         g9_lsync();   // 2
@@ -556,7 +576,7 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcw(const HcwArgs A, 
             for (int k = 0; k < Q4_HC; ++k) a += gs[sw][k][lane];
             a *= 1.0f / (float) Q4_HC;
             A.xo[(int64_t) sw * Q4_E + c] = a;
-            q8_1_store_f(a, A.qo + (int64_t) sw * (Q4_E / 32), c);
+            hcw_out(a, A.qo + (int64_t) sw * (Q4_E / 32), c, A.yf, A.lpb, A.t0 + sw);
             if (X.on) X.mine[(X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + sw * 64 + lane] = __float_as_int(a);
         }
         HW_TS(5)
@@ -577,7 +597,7 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcw(const HcwArgs A, 
         for (int t = sw; t < X.np; t += 8) {
             const float a = __int_as_float(X.other[o + t * 64 + lane]);
             X.xo[(int64_t) (X.p0 + t) * Q4_E + c] = a;
-            q8_1_store_f(a, X.qo + (int64_t) (X.p0 + t) * (Q4_E / 32), c);
+            hcw_out(a, X.qo + (int64_t) (X.p0 + t) * (Q4_E / 32), c, A.yf, A.lpb, X.p0 + t);
         }
         if (b == 0 && tid < X.np * Q4_HC) X.inj_new[X.p0 * Q4_HC + tid] = __int_as_float(X.other[o + X.np * 64 + tid]);
         if (sw < 4) { HW_TS(6) }
@@ -595,4 +615,274 @@ peer:
         }
     }
 #undef HW_TS
+}
+
+// ---------------------------------------------------------------- k_hcx: the hc mixer of 4 .. 8 columns a card, 64 blocks (G9_HC_X)
+// For 9 .. 16 columns cut between the cards (HcCs). k_hcfn did these with 60 blocks of 4 waves, SDWA dots, the up half of all columns on
+// 32 blocks and three grid barriers. Here, with k_hcw's two groups of waves a block and its packed dots:
+//   waves 4 .. 7 norm one (column, stream) on blocks 0 .. 4 NT - 1 and apply one of the other card's injects on blocks 32 .. 63 |
+//   grid barrier | waves 0 .. 3 the down dots of all columns on blocks 0 .. 59, while waves 4 .. 7 load the up weights | grid barrier |
+//   every block the partial sums and the up dots of half of the columns (blocks b and b + 32: the same 64 channels, so their weights
+//   are read from HBM once and from L2 once) | swap with the other card's block of the same index.
+// The vector cache returns loads in order: the first down superblocks are asked for before the first barrier, the rest after the normed
+// rows. All 64 compute units must hold a block at once: its own arrival counter (never shared with the 60-block kernels: a
+// counter off a multiple of the grid hangs), and every wait has the row split's deadline. Same operations in the same order as k_hcfn.
+__device__ unsigned long long g9_hcx_arrive;
+constexpr int HXW = 20;   // words of a q8_1 block here: hcw_q8's 16 and the scale, 3 spare (whole float4s)
+static __device__ __forceinline__ void hcx_bar(const HcCs & X) {   // the calling thread only: arrive, wait for the launch's other 63
+    const unsigned long long a = atomicAdd(&g9_hcx_arrive, 1ull), target = (a / 64 + 1) * 64, t0 = wall_clock64();
+    while (__hip_atomic_load(&g9_hcx_arrive, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < target) {
+        __builtin_amdgcn_s_sleep(1);
+        if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
+    }
+}
+constexpr int HCX_KB = 14;
+template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, const HcCs X) {
+    static_assert(NT >= 4 && NT <= 8, "k_hcx: 4 .. 8 columns");
+    constexpr int m = 3, ks = 12, NSB = Q4_E / 64, NI = 3, K = (NT + 1) / 2, YD = 24 * HXW, YU = Q4_RK / 32 * HY;
+    const int tid = threadIdx.x, lane = tid % 64, sw = __builtin_amdgcn_readfirstlane(tid / 64), b = blockIdx.x;
+    const uint32_t cpf = g9_code_pf<HCX_KB>(b * 512 + tid);
+    const unsigned long long ts0 = A.ts ? wall_clock64() : 0;
+#define HX_TS(k) if (A.ts && tid % 256 == 0) A.ts[b * 16 + (k)] += wall_clock64() - ts0;
+    const bool dn = b < 60;                        // a down block: row group bx, stream s, third p of its superblocks
+    const int db = dn ? b : 59, bx = db % 5, by = db / 5, s = by / m, p = by % m, ni = p < 2 ? 3 : 2;
+    const int ub = b % 32, uh = b / 32, c = ub * 64 + lane, c0 = uh * K, nc = uh ? NT - K : K;   // up: the block's 64 channels, its columns
+    const int nrm = b < NT * Q4_HC ? 1 : 0, pr = b - 32;                                       // own (column, stream) b; the other card's
+    const bool peer = pr >= 0 && pr < X.np * Q4_HC && A.bo;
+    __shared__ __align__(16) uint32_t yl[NT][YD], yu[K][YU];
+    __shared__ float red[NT][4][64], gs[K][Q4_HC][64], sh[4], ijn[K][Q4_HC];
+    uint32_t bias;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("v_mov_b32 %0, 0x80008000" : "=v"(bias));
+#else
+    bias = 0x80008000u;
+#endif
+    // the normed rows of the streams a down block needs: every thread some float4s of them
+    static_assert(NT * YD / 4 <= 1024, "k_hcx: two float4s a thread");
+    auto st_load = [&](uint4 (&v)[2]) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int k0 = tid + 512 * h, k = k0 < NT * YD / 4 ? k0 : tid, t = k / (YD / 4), r = k % (YD / 4), bk = r / (HXW / 4), i = bk / 8,
+                      j = 8 * (3 * i + p) + bk % 8;   // block j of the stream
+            v[h] = ((const uint4 *) (A.yr + (size_t) ((t * Q4_HC + s) * 64 + (j < 64 ? j : 63)) * HXW))[r % (HXW / 4)];
+        }
+    };
+    auto st_put = [&](const uint4 (&v)[2]) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) { const int k = tid + 512 * h; if (k < NT * YD / 4) ((uint4 *) yl[k / (YD / 4)])[k % (YD / 4)] = v[h]; }
+    };
+    if (sw >= 4) {
+        // ================ the norms and the other card's injects, then the up weights and dots
+        const int u = tid - 256, us = sw - 4;
+        {
+            const int n0 = peer ? pr : nrm ? b : 0, ht = n0 / Q4_HC, hs = n0 % Q4_HC;
+            float * R = peer ? X.R + (size_t) X.p0 * Q4_HC * Q4_E : A.R;
+            const float * bo = peer ? X.bo + (size_t) X.p0 * Q4_E : A.bo ? A.bo : A.R, * ij = peer ? X.inj + X.p0 * Q4_HC : A.inj;
+            float4 * x4 = (float4 *) (R + ((int64_t) ht * Q4_HC + hs) * Q4_E) + 2 * u;
+            const float4 * w4 = (const float4 *) (A.w + (int64_t) hs * Q4_E) + 2 * u, * b4 = (const float4 *) (bo + (int64_t) ht * Q4_E) + 2 * u;
+            const float4 xa = x4[0], xb = x4[1], ba = b4[0], bb = b4[1], wa = w4[0], wb = w4[1];
+            const float injs = ij[ht * Q4_HC + hs];
+            g9_lsync();   // 1: the loads the first barrier waits for are out, the down weights may follow
+            if (nrm || peer) {
+                float v[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                const float bv[8] = {ba.x, ba.y, ba.z, ba.w, bb.x, bb.y, bb.z, bb.w}, wv8[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+                if (A.bo) {
+                    const float wi = 2.0f * (1.0f / (1.0f + expf(-injs)));
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) v[k] += bv[k] * wi;
+                    x4[0] = make_float4(v[0], v[1], v[2], v[3]); x4[1] = make_float4(v[4], v[5], v[6], v[7]);
+                }
+                if (nrm) {
+                    float ss = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
+                    ss = g9_sum64(ss);   // g9_block_sum256 on waves 4 .. 7
+                    if (lane == 0) sh[us] = ss;
+                    g9_lsync();
+                    ss = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) ss += sh[i];
+                    const float sc = rsqrtf(ss / Q4_E + A.eps);
+                    if (u == 0) A.scb[b] = sc;
+                    float amax = 0.0f, y[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) { y[k] = sc * v[k] * wv8[k]; amax = fmaxf(amax, fabsf(y[k])); }
+                    amax = fmaxf(amax, g9_dppf<0xB1>(amax)); amax = fmaxf(amax, g9_dppf<0x4E>(amax));   // a q8_1 block: 4 lanes
+                    const float d = amax / 127.0f;
+                    uint32_t q[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) q[k] = (uint32_t) (amax == 0.0f ? 0 : (int) roundf(y[k] / d)) & 0xFFFFu;
+                    uint4 * o = (uint4 *) (A.yr + (size_t) (b * 64 + u / 4) * HXW);
+                    o[u % 4] = make_uint4(q[0] | q[2] << 16, q[1] | q[3] << 16, q[4] | q[6] << 16, q[5] | q[7] << 16);
+                    if (u % 4 == 0) o[4] = make_uint4(__float_as_uint(q8_h2f(__builtin_bit_cast(uint32_t, make_half2(d, d)) & 0xFFFFu)), 0u, 0u, 0u);
+                }
+            }
+        }
+        __threadfence();
+        g9_lsync();   // 2: stored
+        HX_TS(8)
+        if (tid == 256) hcx_bar(X);
+        g9_lsync();   // 3: the first grid barrier
+        __builtin_amdgcn_buffer_wbinvl1();
+        HX_TS(9)
+        float xn[K];
+        {
+            float x[K], sc[K];
+            uint4 sv[2];
+#pragma unroll
+            for (int q = 0; q < K; ++q) { const int t = c0 + q < NT ? c0 + q : 0; x[q] = A.R[((int64_t) t * Q4_HC + us) * Q4_E + c]; sc[q] = A.scb[t * Q4_HC + us]; }
+            const float wc = A.w[(int64_t) us * Q4_E + c];
+            st_load(sv);
+#pragma unroll
+            for (int q = 0; q < K; ++q) xn[q] = sc[q] * x[q] * wc;
+            st_put(sv);
+        }
+        g9_lsync();   // 4: yl
+        uint32_t wu[Q4_RK / 64][17];
+        {   // plain loads: the other block of the same channels finds them in L2
+            const uint8_t * bu = A.Wu + (size_t) (us * (Q4_E / 64) + ub) * A.rgu;
+#pragma unroll
+            for (int j = 0; j < Q4_RK / 64; ++j) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const q4u4 v = ((const Q4G q4u4 *) (bu + (size_t) j * 17 * 256 + q * 1024))[lane];
+                    wu[j][4 * q] = v.x; wu[j][4 * q + 1] = v.y; wu[j][4 * q + 2] = v.z; wu[j][4 * q + 3] = v.w;
+                }
+                wu[j][16] = ((const Q4G uint32_t *) (bu + (size_t) j * 17 * 256 + 4096))[lane];
+            }
+        }
+        g9_lsync();   // 5: red
+        g9_lsync();   // 6: the partials are in memory
+        g9_lsync();   // 7: the second grid barrier
+        g9_lsync();   // 8: yu
+        HX_TS(10)
+        {
+            float g[K];
+#pragma unroll
+            for (int q = 0; q < K; ++q) g[q] = 0.0f;
+#pragma unroll 1
+            for (int j = 0; j < Q4_RK / 64; ++j) {
+                hcw_dot<K>(wu[0], yu[0] + j * 2 * HY, YU, bias, g);
+#pragma unroll
+                for (int q = 0; q + 1 < Q4_RK / 64; ++q)
+#pragma unroll
+                    for (int i = 0; i < 17; ++i) wu[q][i] = wu[q + 1][i];
+            }
+#pragma unroll
+            for (int q = 0; q < K; ++q) gs[q][us][lane] = xn[q] * (1.0f / (1.0f + expf(-g[q])));
+        }
+        g9_lsync();   // 9: gs
+        HX_TS(11)
+    } else {
+        // ================ the down half, then the up's input and the sums over the streams
+        g9_lsync();   // 1
+        const int wl = dn && bx < 4 ? lane : lane & 3;   // the 5th row group holds 4 rows (blocks past 59: not used)
+        uint32_t wv[NI][17];
+        const uint8_t * base = A.Wd + (size_t) bx * A.rg + (size_t) (s * NSB + p * 4 + sw) * 17 * 256;
+        q8v4_load(base, wl, wv[0]);
+        if (nrm) g9_lsync();   // the norm's sum
+        g9_code_pf_done(cpf);
+        g9_lsync();   // 2
+        g9_lsync();   // 3
+        __builtin_amdgcn_buffer_wbinvl1();
+        uint4 sv[2];
+        st_load(sv);
+#pragma unroll
+        for (int i = 1; i < NI; ++i) q8v4_load(base + (size_t) ((i < ni ? i : ni - 1) * 4 * m) * 17 * 256, i < ni ? wl : lane & 3, wv[i]);
+        st_put(sv);
+        g9_lsync();   // 4
+        HX_TS(0)
+        if (dn) {
+            float acc[NT];
+#pragma unroll
+            for (int q = 0; q < NT; ++q) acc[q] = 0.0f;
+#pragma unroll 1
+            for (int i = 0; i < ni; ++i) {
+                hcw_dot<NT, HXW>(wv[0], yl[0] + (i * 8 + sw * 2) * HXW, YD, bias, acc);
+#pragma unroll
+                for (int q = 0; q + 1 < NI; ++q)
+#pragma unroll
+                    for (int k = 0; k < 17; ++k) wv[q][k] = wv[q + 1][k];
+            }
+#pragma unroll
+            for (int q = 0; q < NT; ++q) red[q][sw][lane] = acc[q];
+        }
+        g9_lsync();   // 5
+        HX_TS(1)
+        {
+            const int row = bx * 64 + lane;
+            if (dn && row < A.NL)
+#pragma unroll
+                for (int t = sw; t < NT; t += 4) A.part[by * A.ps + (int64_t) t * A.NL + row] = ((red[t][0][lane] + red[t][1][lane]) + red[t][2][lane]) + red[t][3][lane];
+        }
+        __threadfence();
+        g9_lsync();   // 6
+        HX_TS(2)
+        if (A.ts && tid == 0) A.ts[b * 16 + 15] += 1;
+        if (tid == 0) hcx_bar(X);
+        g9_lsync();   // 7
+        HX_TS(3)
+        __builtin_amdgcn_buffer_wbinvl1();   // the partials were written by other CUs
+        if (sw < nc) {   // column c0 + sw: the 12 partials' sum, silu, q8_1; the new inject
+            const int t = c0 + sw;
+            const float * q0 = A.part + (int64_t) t * A.NL;
+            float4 pv[ks];
+            float pi[ks];
+#pragma unroll
+            for (int q = 0; q < ks; ++q) pv[q] = ((const float4 *) (q0 + q * A.ps))[lane];
+            if (ub == 0 && lane < Q4_HC)
+#pragma unroll
+                for (int q = 0; q < ks; ++q) pi[q] = q0[q * A.ps + Q4_RK + lane];
+            float a[4] = {0.0f, 0.0f, 0.0f, 0.0f}, y[4];
+#pragma unroll
+            for (int q = 0; q < ks; ++q) { a[0] += pv[q].x; a[1] += pv[q].y; a[2] += pv[q].z; a[3] += pv[q].w; }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) { const float v = a[k] * (1.0f / (float) Q4_HC); y[k] = v / (1.0f + expf(-v)); }
+            hcw_q8(y, yu[sw], lane);
+            if (ub == 0 && lane < Q4_HC) {
+                float e = 0.0f;
+#pragma unroll
+                for (int q = 0; q < ks; ++q) e += pi[q];
+                e *= 1.0f / (float) Q4_HC;
+                A.inj_new[t * Q4_HC + lane] = e; ijn[sw][lane] = e;
+            }
+        }
+        g9_lsync();   // 8
+        HX_TS(4)
+        g9_lsync();   // 9
+        if (sw < nc) {
+            const int t = c0 + sw;
+            float a = 0.0f;
+#pragma unroll
+            for (int k = 0; k < Q4_HC; ++k) a += gs[sw][k][lane];
+            a *= 1.0f / (float) Q4_HC;
+            A.xo[(int64_t) t * Q4_E + c] = a;
+            hcw_out(a, A.qo + (int64_t) t * (Q4_E / 32), c, A.yf, A.lpb, A.t0 + t);
+            X.mine[(X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + sw * 64 + lane] = __float_as_int(a);
+        }
+        HX_TS(5)
+    }
+    {   // the swap: this block's columns against the other card's block b (its half of X.np columns)
+        const int o = (X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP, Kp = (X.np + 1) / 2, p1 = uh * Kp, np = uh ? X.np - Kp : Kp;
+        if (ub == 0 && tid < nc * Q4_HC) X.mine[o + 512 + tid] = __float_as_int(ijn[tid / Q4_HC][tid % Q4_HC]);
+        __threadfence_system(); __syncthreads();
+        if (tid == 0) {
+            __hip_atomic_store(X.fm + (b * 2 + (X.seq & 1)) * HC_FS, X.seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            const unsigned long long t0 = wall_clock64();
+            while (__hip_atomic_load(X.fo + (b * 2 + (X.seq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - X.seq < 0) {
+                __builtin_amdgcn_s_sleep(1);
+                if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
+            }
+        }
+        __syncthreads(); __threadfence_system();
+        if (sw < np) {
+            const int t = X.p0 + p1 + sw;
+            const float a = __int_as_float(X.other[o + sw * 64 + lane]);
+            X.xo[(int64_t) t * Q4_E + c] = a;
+            hcw_out(a, X.qo + (int64_t) t * (Q4_E / 32), c, A.yf, A.lpb, t);
+        }
+        if (ub == 0 && tid < np * Q4_HC) X.inj_new[(X.p0 + p1) * Q4_HC + tid] = __int_as_float(X.other[o + 512 + tid]);
+        if (sw < 4) { HX_TS(6) }
+    }
+#undef HX_TS
 }
