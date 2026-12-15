@@ -29,6 +29,32 @@
 #include <vector>
 
 namespace g9 {
+
+// A kernel's own code read into L2 as data at its start. Vega 10 has no instruction prefetch: a layer's weights push the kernel's
+// code out of L2 before the next layer runs it, and each 64-byte line then comes from HBM when the wave gets there, one after
+// the other. LN: lines from the kernel's start (not past its end). The values go unused; the destructor only ties the load's
+// wait to the end of the scope. G9_CODE_PF=0 (compile time): off.
+#ifndef G9_CODE_PF
+#define G9_CODE_PF 1
+#endif
+template <int LN> struct CodePf {
+    uint32_t v = 0;
+    __device__ __forceinline__ CodePf(unsigned lane, bool on) {
+#if G9_CODE_PF && defined(__HIP_DEVICE_COMPILE__)
+        if (on) {
+            uint64_t pc;
+            asm volatile("s_getpc_b64 %0" : "=s"(pc));
+            v = ((const __attribute__((address_space(1))) uint32_t *) (pc & ~63ull))[(size_t) (lane % LN) * 16];
+        }
+#endif
+    }
+    __device__ __forceinline__ ~CodePf() {
+#if G9_CODE_PF && defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : : "v"(v));
+#endif
+    }
+};
+
 static void kvh_report();   // qwen4_qsa.inc
 
 struct block_q8_1 { __half2 ds; int8_t qs[32]; };   // ggml q8_1 (36 bytes)
@@ -913,6 +939,8 @@ __global__ void __launch_bounds__(256) k_gdn_pf_pre3(int nt, const block_q8_1 * 
         const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin, const float * __restrict__ cw, int KC, int key_dim,
         float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps,
         float * __restrict__ sout) {
+    const CodePf<344> cpf_(threadIdx.x, blockIdx.x == 0);
+    const CodePf<344> cpf1_(threadIdx.x + 256, blockIdx.x == 0);
     static_assert(SV == 128, "pre3: two 64-element halves a vector");
     const int t = threadIdx.x, wv = t / 64, ln = t % 64, tk0 = blockIdx.x * TQ, part = blockIdx.y;
     const int ntq = min(TQ, nt - tk0);
@@ -1080,6 +1108,7 @@ template <int SV, int TB, int TC, bool DPP>   // DPP: row16_sum for the two 16-l
 __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict__ S, const float * __restrict__ qs,
         const float * __restrict__ ks, const float * __restrict__ vs, const float * __restrict__ gs, float * __restrict__ so,
         int Hk, int H, float scale, bool save = true) {   // save false: S stays (a draft check; k_gdn_commit advances it)
+    const CodePf<40> cpf_(threadIdx.x, blockIdx.y < 2);
     constexpr int LPC = 16, RPL = SV / LPC, CPP = TB / LPC, NKQ = TC * SV / TB;
     static_assert(TC * SV % TB == 0 && TC * CPP <= TB && 2 * TC <= TB && LPC == 16, "scan_c staging");
     __shared__ float lk[TC][SV], lq[TC][SV], lv[TC][CPP], lg[TC][2];
@@ -1145,6 +1174,7 @@ __global__ void __launch_bounds__(TB) k_gdn_pf_scan_c(int nt, float * __restrict
 template <int SV>
 __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ so, const float * __restrict__ z,
         const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, int H, float eps, int64_t zst = 0) {   // zst: floats between z rows (0: H SV)
+    const CodePf<18> cpf_(threadIdx.x, blockIdx.y == 0);
     __shared__ float red[SV / 64];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, HS = H * SV;
     const int i = tk * HS + h * SV + t;
@@ -1180,6 +1210,7 @@ struct GdnCommitL { float * S; float * conv; const float * qkv; const float * ks
 template <int SV>
 __global__ void __launch_bounds__(512) k_gdn_commit(const GdnCommitL * __restrict__ Ls, int a, int conv_dim, int KC, int key_dim,
                                                     int64_t half, int pin, int pout, int Hk, int H, int64_t qst) {
+    const CodePf<70> cpf_(threadIdx.x, blockIdx.y == 0);
     constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
     const GdnCommitL Lr = Ls[blockIdx.y];
     const int t = threadIdx.x, h = blockIdx.x, hk = h % Hk, lc = t % LPC;
@@ -1295,6 +1326,7 @@ __global__ void k_attn_prep(const float * __restrict__ qg, const float * __restr
                             const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
                             uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, int n_head, int n_head_kv, int hd, float eps,
                             RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * __restrict__ pp = nullptr) {
+    const CodePf<80> cpf_(threadIdx.x, blockIdx.y == 0);
     attn_prep_body(qg, kin, vin, qn, kn, qout, gate, kc, vc, n_head, n_head_kv, hd, eps, rp, p0, p1, p2, p3, q8, pp);
 }
 
@@ -1990,6 +2022,7 @@ static __device__ __forceinline__ void attn_combine_body(const float * __restric
 template <int QB, int GW>
 __global__ void __launch_bounds__(QB * GW * 64) k_attn_combine(const float * __restrict__ part, const float * __restrict__ gate,
                                float * __restrict__ out, int nch, int n_head) {
+    const CodePf<44> cpf_(threadIdx.x, blockIdx.y == 0);
     attn_combine_body<QB, GW>(part, gate, out, nch, n_head, blockIdx.x, blockIdx.y);
 }
 
@@ -3233,7 +3266,8 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
 void Qwen35::layer_moe(int il, int nt) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, F = c.expert_ff, K = c.n_expert_used, NE = c.n_expert, nz = nt * K;
-    const bool rs = rs_ && il < c.n_layer;   // row split: this card's half of the routed experts' rows
+    // row split: this card's half of the routed experts' rows (the trunk's; the MTP block's when G9_RS_MTP cut them)
+    const bool rs = rs_ && (il < c.n_layer || (!c.gate_up_merged && M(L(il, "ffn_gate_exps.weight")).L.N == F / 2));
     if (rs && nt <= mv_cols_) {
         if (!q4_moe_rs(il, nt)) throw std::runtime_error("row split: these expert types are not supported");
         return;
@@ -3325,9 +3359,10 @@ void Qwen35::layer_moe(int il, int nt) {
         static const bool loop = getenv("G9_MOE_LOOP") != nullptr;
         static const bool mmq = !getenv("G9_MOE_MMQ") || atoi(getenv("G9_MOE_MMQ")) != 0;
         int step[3];
-        bool items = !loop, mm[3];
+        bool items = !loop, mm[3], pk[3];   // pk: gfx900's packed K-quant kernels (mmqk_pk.inc)
         for (int j = 0; j < 3; ++j) {
-            const int nc = mmq ? mv_mmq_cols(*Wm[j]) : 0;
+            const int ng = mmq ? mv_mmq_cols(*Wm[j]) : 0, np = ng > 0 ? mmqk_pk_cols(*Wm[j]) : 0, nc = np > 0 ? np : ng;
+            pk[j] = np > 0;
             mm[j] = nc > 0;
             step[j] = nc > 0 ? nc : mv_q8_items_nt(*Wm[j]);
             items = items && step[j] > 0;
@@ -3336,7 +3371,16 @@ void Qwen35::layer_moe(int il, int nt) {
         // are built on the device (k_moe_group) and the kernels launched for the most rows / items a chunk can have: no ids
         // readback and stream sync a layer, so the host keeps queueing (a layer split's two cards run different chunks at once)
         static const int mdev_env = getenv("G9_MOE_DEV") ? (atoi(getenv("G9_MOE_DEV")) != 0) : -1;
-        const bool mdev = !rs && (mdev_env >= 0 ? mdev_env != 0 : split_ != 0);   // row split: both cards need the same row order, k_moe_group's is its own
+        // row split: the cards' rows meet only when the SwiGLU halves or the output halves are joined; with the down cut by columns
+        // (fcol) each card sums its own rows into whole outputs, so k_moe_group's own (atomic) row order is fine
+        const bool mdev = (!rs || fcol) && (mdev_env >= 0 ? mdev_env != 0 : split_ != 0 || fcol);
+        auto mmq_it = [&](int j, const int * it, int n, const void * y, int64_t ys, float * out, int64_t os) {
+            if (pk[j]) mmqk_pk_items(*Wm[j], it, n, y, ys, out, os, st_);
+            else mv_mmq_items(*Wm[j], it, n, y, ys, out, os, st_);
+        };
+        auto rows = [&](const int * tok, int n, const int * cnt) {
+            k_moe_rows<<<n, 256, 0, st_>>>((const uint32_t *) q8_.p, tok, K, nwe, (uint32_t *) myq_.p, cnt);
+        };
         if (mdev && items && mm[0] && (mrg || mm[1]) && mm[2] && NE <= 512) {
             const int ne = std::min(NE, nz), nrmax = std::min(mrows_max_, nz + 7 * ne);
             int * d = mrow_.as<int>();
@@ -3348,12 +3392,13 @@ void Qwen35::layer_moe(int il, int nt) {
                 mi.imax[j] = mi.m[j] ? std::min(nrmax / 8, (nrmax + step[j] - 1) / step[j] + ne) : 0;
             }
             k_moe_group<<<1, 1024, 0, st_>>>(ids, nz, K, NE, mi, rtok, srw, cn);
-            k_moe_rows<<<nrmax, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p, cn);
-            mv_mmq_items(Wg, mi.it[0], mi.imax[0], myq_.p, E / QK8, gp, GS, st_);
-            if (!mrg) mv_mmq_items(Wu, mi.it[1], mi.imax[1], myq_.p, E / QK8, up, GS, st_);
+            rows(rtok, nrmax, cn);
+            mmq_it(0, mi.it[0], mi.imax[0], myq_.p, E / QK8, gp, GS);
+            if (!mrg) mmq_it(1, mi.it[1], mi.imax[1], myq_.p, E / QK8, up, GS);
             k_swiglu_q8<<<dim3((Fr + 255) / 256, nrmax), 256, 0, st_>>>(gp, up, Fr, GS, hql, cn);
             hjoin(nrmax);
-            mv_mmq_items(Wd, mi.it[2], mi.imax[2], mhq_.p, F / QK8, mdn_.as<float>(), Er, st_);
+            if (fcol) mmq_it(2, mi.it[2], mi.imax[2], hql, Fr / QK8, mdn_.as<float>(), Er);
+            else mmq_it(2, mi.it[2], mi.imax[2], mhq_.p, F / QK8, mdn_.as<float>(), Er);
             srow = srw;
         } else {
         mids_h_.resize(nz);
@@ -3387,11 +3432,11 @@ void Qwen35::layer_moe(int il, int nt) {
         int * d = mrow_.as<int>();
         G9_CK(hipMemcpyAsync(d, mrow_h_.data(), mrow_h_.size() * 4, hipMemcpyHostToDevice, st_));
         const int * rtok = d, * srw = d + mrows_max_, * dit = srw + nz;
-        k_moe_rows<<<nr, 256, 0, st_>>>((const uint32_t *) q8_.p, rtok, K, nwe, (uint32_t *) myq_.p);
+        rows(rtok, nr, nullptr);
         auto run = [&](int j, const void * y, int64_t ys, float * out, int64_t os) {
             const DevMat & W = *Wm[j];
             const int * it = dit + (size_t) j * 2 * mrows_max_;
-            if (items && mm[j]) mv_mmq_items(W, it, n_it[j], y, ys, out, os, st_);
+            if (items && mm[j]) mmq_it(j, it, n_it[j], y, ys, out, os);
             else if (items) mv_q8_items(W, it, n_it[j], y, ys, out, os, st_);
             else
                 for (int e = 0; e < NE; ++e)

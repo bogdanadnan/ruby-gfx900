@@ -16,6 +16,7 @@ constexpr size_t TS_FLOATS = (size_t) 1 << 18;  // floats a launch (1 MiB); long
 
 __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
         int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+    const CodePf<10> cpf_(threadIdx.x, blockIdx.x == 0);
     const int gt = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256, n4 = n / 4;
     for (int i = gt; i < n4; i += gn) ((float4 *) mine)[i] = ((const float4 *) x)[i];
     if (gt < n - 4 * n4) mine[4 * n4 + gt] = x[4 * n4 + gt];
@@ -40,6 +41,53 @@ __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * 
     if (gt < n - 4 * n4) x[4 * n4 + gt] += other[4 * n4 + gt];
 }
 
+// a long sum (a prefill chunk's outputs), writes and reads at the same time: k_ts_sum's blocks all write, then all read, which uses
+// one PCIe direction at a time. Here a block's waves 0 and 1 copy 4 KiB pieces of x out, each with its own flag, while waves 2
+// and 3 add the other card's pieces as their flags arrive (and once this card's wave has copied the piece: `done`).
+constexpr int TSL_PC = 1024;                     // floats a piece
+constexpr size_t TSL_FLOATS = (size_t) 1 << 21;  // floats a launch (8 MiB)
+__global__ void __launch_bounds__(256) k_ts_suml(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
+        int np, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+    __shared__ int done_[2];
+    volatile int * done = done_;
+    const int w = threadIdx.x >> 6, lane = threadIdx.x & 63, pr = w & 1, P = gridDim.x * 2;
+    if (threadIdx.x < 2) done[threadIdx.x] = 0;
+    __syncthreads();
+    int k = 0;
+    for (int b = blockIdx.x * 2 + pr; b < np; b += P) {
+        ++k;
+        float4 * xb = (float4 *) (x + (size_t) b * TSL_PC) + lane;
+        float4 v[4];
+        if (w < 2) {
+            float4 * o = (float4 *) (mine + (size_t) b * TSL_PC) + lane;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = xb[i * 64];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) o[i * 64] = v[i];
+            __threadfence_system();
+            if (lane == 0) { *(volatile int *) (f_mine + (size_t) b * TS_FS) = seq; done[pr] = k; }
+        } else {
+            if (lane == 0) {
+                const volatile int * fo = f_other + (size_t) b * TS_FS;
+                const unsigned long long t0 = wall_clock64();
+                while (done[pr] < k || *fo - seq < 0) {
+                    __builtin_amdgcn_s_sleep(1);
+                    if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
+                }
+            }
+            __threadfence_system();
+            const float4 * o = (const float4 *) (other + (size_t) b * TSL_PC) + lane;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = o[i * 64];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 a = xb[i * 64];
+                xb[i * 64] = make_float4(a.x + v[i].x, a.y + v[i].y, a.z + v[i].z, a.w + v[i].w);
+            }
+        }
+    }
+}
+
 // the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags
 struct TsComm {
     int dev[2] = {0, 1};
@@ -57,6 +105,12 @@ struct TsComm {
     uint32_t seq2[2] = {0, 0};
     float * stg[2] = {};      // join through the copy engine: per rank [its packed half][the other half], TS_FLOATS each
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * TS_NB * TS_FS;
+    // long sums (k_ts_suml): per rank 2 slots of TSL_FLOATS and of a flag a piece; their own sequence. G9_TS_LONG: blocks of the kernel (0: off)
+    static constexpr size_t LF_INTS = TSL_FLOATS / TSL_PC * TS_FS;
+    float * lbuf[2] = {}, * lb[2][2] = {};
+    int * lflg[2] = {}, * lf[2][2] = {};
+    uint32_t seq3[2] = {0, 0};
+    static int lblk() { static const int v = getenv("G9_TS_LONG") ? atoi(getenv("G9_TS_LONG")) : 16; return v; }
 
     TsComm(int a, int b) {
         dev[0] = a; dev[1] = b;
@@ -65,6 +119,11 @@ struct TsComm {
             G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
             G9_CK(hipHostMalloc((void **) &rflg[r], RS_FLAGS * 4, fl));
             memset(rflg[r], 0, RS_FLAGS * 4);
+            if (lblk() > 0) {
+                G9_CK(hipHostMalloc((void **) &lbuf[r], 2 * TSL_FLOATS * 4, fl));
+                G9_CK(hipHostMalloc((void **) &lflg[r], 2 * LF_INTS * 4, fl));
+                memset(lflg[r], 0, 2 * LF_INTS * 4);
+            }
         }
         for (int r = 0; r < 2; ++r) G9_CK(hipHostMalloc((void **) &buf[r], 2 * TS_FLOATS * 4, fl));
         G9_CK(hipHostMalloc((void **) &flags, FLAG_INTS * 4, fl));
@@ -77,6 +136,9 @@ struct TsComm {
             for (int q = 0; q < 2; ++q) {
                 G9_CK(hipHostGetDevicePointer((void **) &rb[r][q], rbuf[q], 0));
                 G9_CK(hipHostGetDevicePointer((void **) &rf[r][q], rflg[q], 0));
+                if (!lbuf[q]) continue;
+                G9_CK(hipHostGetDevicePointer((void **) &lb[r][q], lbuf[q], 0));
+                G9_CK(hipHostGetDevicePointer((void **) &lf[r][q], lflg[q], 0));
             }
             G9_CK(hipHostGetDevicePointer((void **) &dflags[r], flags, 0));
             G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
@@ -90,12 +152,23 @@ struct TsComm {
     ~TsComm() {
         for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
         for (int r = 0; r < 2; ++r) { if (rbuf[r]) (void) hipHostFree(rbuf[r]); if (rflg[r]) (void) hipHostFree(rflg[r]); }
+        for (int r = 0; r < 2; ++r) { if (lbuf[r]) (void) hipHostFree(lbuf[r]); if (lflg[r]) (void) hipHostFree(lflg[r]); }
         for (int r = 0; r < 2; ++r) if (stg[r]) (void) hipFree(stg[r]);
         if (flags) (void) hipHostFree(flags);
         if (err) (void) hipHostFree(err);
     }
     // rank r's half of x[0, n) plus the other's, in place, on stream s of rank r's card
     void sum(int r, float * x, size_t n, hipStream_t s) {
+        if (lbuf[0] && n >= TS_FLOATS / 2 && n % TSL_PC == 0) {
+            for (size_t o = 0; o < n; o += TSL_FLOATS) {
+                const size_t m = std::min(TSL_FLOATS, n - o);
+                const uint32_t q = ++seq3[r];
+                const size_t bo = (q & 1) * TSL_FLOATS, fo = (q & 1) * LF_INTS;
+                k_ts_suml<<<(unsigned) lblk(), 256, 0, s>>>(x + o, lb[r][r] + bo, lb[r][r ^ 1] + bo, (int) (m / TSL_PC), lf[r][r] + fo, lf[r][r ^ 1] + fo,
+                                                            (int) q, derr[r], limit[r]);
+            }
+            return;
+        }
         for (size_t o = 0; o < n; o += TS_FLOATS) {
             const int m = (int) std::min(TS_FLOATS, n - o);
             const uint32_t q = ++seq[r];
@@ -184,6 +257,13 @@ static bool rs_fcol(const QwenConfig & c) {
     static const int e = getenv("G9_RS_FFN_COL") ? atoi(getenv("G9_RS_FFN_COL")) : -1;
     return e < 0 ? (c.moe && c.qwen4) : e != 0;
 }
+// G9_RS_MTP: a Q8_0 MTP head's routed experts and attn_output are cut as the trunk's (k_ffn<Q8_0, Q8_0>, rs_ksum), so a draft
+// step reads half of them a card and each card holds half. Default on for qwen4 MoE; it changes the drafts' sum order only
+// (the verify does not read them). Other types (the model file's own MTP block) stay whole on each card. 0: whole.
+static bool rs_mtp(const QwenConfig & c) {
+    static const int e = getenv("G9_RS_MTP") ? atoi(getenv("G9_RS_MTP")) : -1;
+    return c.moe && c.qwen4 && rs_fcol(c) && rs_ko(c) && e != 0;
+}
 static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     TensorSlice s;
     auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
@@ -191,7 +271,7 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     else if (t.name.rfind("blk.", 0) != 0) return {};
     else if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) s = ts_slice(c, t);   // the MTP block's too
     else if (!c.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) s = {1, t.ne[1]};   // Qwen3.8-27B, its MTP block's too
-    else if (std::stoi(t.name.substr(4)) >= c.n_layer) return {};
+    else if (std::stoi(t.name.substr(4)) >= c.n_layer && !(rs_mtp(c) && t.type == GGML_TYPE_Q8_0)) return {};
     else if (has(".attn_output.weight") || has(".ssm_out.weight")) { if (!rs_ko(c)) return {}; s = ts_slice(c, t); }   // whole rows of heads, or G9_RS_KO
     else if (has(".ffn_down_exps.weight") && rs_fcol(c)) s = {0, t.ne[0]};   // G9_RS_FFN_COL: columns
     else if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) s = {1, t.ne[1]};

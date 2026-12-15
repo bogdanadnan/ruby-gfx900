@@ -20,6 +20,10 @@ bool dq8_v3(const V4Layout & L);   // superblock types: the V3 per-16 GEMM (int8
 // ldo (trans only): fp16 values between k rows (0: N), for matrices concatenated along N
 void dq_f16(const DevMat & W, int64_t mat, void * out, bool trans, hipStream_t s, int64_t ldo = 0);   // out: fp16
 void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s);
+// mv_mmq_items for K-quant experts in packed 16-bit arithmetic (mmqk_pk.inc): the same outputs bit for bit. Items of up to
+// mmqk_pk_cols(W) rows, a multiple of 8; 0: W is not for them (gfx900 only, G9_MMQK_PK=0: off)
+int mmqk_pk_cols(const DevMat & W);
+void mmqk_pk_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
 
 // a stream on the first n CUs (n <= 0: all). HIP gives a stream with a CU mask a hardware queue of its own; plain streams
 // share 4, and a stream behind another one's kernels in the same queue waits for them.

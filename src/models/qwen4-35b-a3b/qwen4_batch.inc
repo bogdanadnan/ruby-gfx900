@@ -25,6 +25,7 @@ __global__ void k_attn_prep_b(AttnBTab tab, const float * __restrict__ qg, const
 template <int G>
 __global__ void __launch_bounds__(256) k_attn_split_b(AttnBTab tab, const float * __restrict__ q, float * __restrict__ part,
         int64_t qs, int64_t ps, int n_head_kv, float scale, int n_head) {
+    const CodePf<156> cpf_(threadIdx.x, blockIdx.y == 0 && blockIdx.z == 0);
     const int b = blockIdx.z, ch = blockIdx.y;
     const AttnBCol & c = tab.c[b];
     if (ch >= c.nch) return;
@@ -33,6 +34,7 @@ __global__ void __launch_bounds__(256) k_attn_split_b(AttnBTab tab, const float 
 
 __global__ void __launch_bounds__(1024) k_attn_combine_b(AttnBTab tab, const float * __restrict__ part, const float * __restrict__ gate,
         float * __restrict__ out, int64_t qs, int64_t ps, int n_head) {
+    const CodePf<44> cpf_(threadIdx.x, blockIdx.y == 0 && blockIdx.z == 0);
     const int b = blockIdx.z;
     attn_combine_body<1, 16>(part + b * ps, gate + b * qs, out + b * qs, tab.c[b].nch, n_head, blockIdx.x, blockIdx.y);
 }

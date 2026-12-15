@@ -335,6 +335,41 @@ __global__ void __launch_bounds__(256) k_dq_f(const uint8_t * __restrict__ mat, 
     put32(out, p, n, s, y, trans);
 }
 
+// k_dq<Q8_0> of a v4 matrix, transposed, in the layout's own shape: a wave takes one 64-row group and two superblocks (64 weights
+// a row each), reads their 17 words a row with coalesced loads and stores each k's 64 values as one 128-byte run
+#define G9_GAS __attribute__((address_space(1)))
+typedef uint32_t g9_u2 __attribute__((ext_vector_type(2)));
+typedef uint32_t g9_u4 __attribute__((ext_vector_type(4)));
+typedef float g9_f4 __attribute__((ext_vector_type(4)));
+typedef _Float16 g9_h4 __attribute__((ext_vector_type(4)));
+__global__ void __launch_bounds__(64) k_dq_q8v4(const uint8_t * __restrict__ mat, size_t rg_bytes, int nsb, int N, int64_t ldo, __half * __restrict__ out) {
+    const unsigned lane = threadIdx.x & 63u;
+    const int r0 = blockIdx.x * 64;
+    if (r0 + (int) lane >= N) return;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int sb = blockIdx.y * 2 + u;
+        if (sb >= nsb) return;
+        const uint8_t * b = mat + (size_t) blockIdx.x * rg_bytes + (size_t) sb * 17 * 256;
+        uint32_t w[17];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const g9_u4 v = ((const G9_GAS g9_u4 *) (b + q * 1024))[lane];
+            w[4 * q] = v.x; w[4 * q + 1] = v.y; w[4 * q + 2] = v.z; w[4 * q + 3] = v.w;
+        }
+        w[16] = ((const G9_GAS uint32_t *) (b + 4096))[lane];
+        __half_raw h0, h1; h0.x = (uint16_t) w[0]; h1.x = (uint16_t) (w[8] >> 16);
+        const float d[2] = {__half2float(__half(h0)), __half2float(__half(h1))};
+        __half * o = out + (int64_t) (sb * 64) * ldo + r0;
+#pragma unroll
+        for (int j = 0; j < 64; ++j) {
+            const int B = j < 32 ? 2 + j : 4 + j;   // block 1 starts at byte 34
+            const float y = (float) (int8_t) (w[B / 4] >> (8 * (B % 4))) * d[j / 32];
+            ((G9_GAS uint16_t *) (o + (int64_t) j * ldo))[lane] = __builtin_bit_cast(uint16_t, __float2half(y));
+        }
+    }
+}
+
 bool dq_supported(ggml_type t) {
     switch (t) {
         case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
@@ -343,6 +378,12 @@ bool dq_supported(ggml_type t) {
         case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ1_S: case GGML_TYPE_IQ1_M: return true;
         default: return false;
     }
+}
+
+// G9_PF_FAST=0: the general prefill conversions (k_dq, k_f2h, k_h2f, k_h2f_split) instead of k_dq_q8v4 / k_f2h4 / k_h2f4; the same numbers
+static bool pf_fast() {
+    static const bool v = !getenv("G9_PF_FAST") || atoi(getenv("G9_PF_FAST")) != 0;
+    return v;
 }
 
 void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st, int64_t ldo) {
@@ -354,6 +395,10 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
     const dim3 gr((unsigned) ((n + 255) / 256));
     const uint8_t * mat = W.mat(m);
     const int tr = trans ? 1 : 0;
+    if (pf_fast() && trans && L.type == GGML_TYPE_Q8_0 && !L.row && L.g == 2 && L.W == 17 && L.rem == 0 && L.n_rg <= 65535) {
+        k_dq_q8v4<<<dim3((unsigned) L.n_rg, (unsigned) ((L.nsb_full + 1) / 2)), 64, 0, st>>>(mat, L.rg_bytes, (int) L.nsb_full, (int) L.N, p.ldo, out);
+        return;
+    }
     static const bool tiled = getenv("G9_DQ_UNTILED") == nullptr;
     // Q3_K: the tiled kernel's results differ from ggml (cause not found yet; the untiled kernel is exact) -> untiled
     if (tiled && trans && L.row && L.K % 256 == 0 && L.type != GGML_TYPE_F32 && L.type != GGML_TYPE_F16 && L.type != GGML_TYPE_BF16 &&
@@ -391,6 +436,20 @@ __global__ void k_f2h(const float * __restrict__ x, int64_t ldx, __half * __rest
 __global__ void k_h2f(const __half * __restrict__ x, int64_t N, float * __restrict__ y, int64_t ldo, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
     if (i < n) y[(i / N) * ldo + i % N] = __half2float(x[i]);
+}
+// nt rows of n values, n % 4 == 0: 4 values a thread, a block's row is blockIdx.y (no division a value)
+__global__ void __launch_bounds__(256) k_f2h4(const float * __restrict__ x, int64_t ldx, __half * __restrict__ y, int64_t ldy, int n) {
+    const unsigned i = blockIdx.x * 256u + threadIdx.x;
+    if ((int) i >= n / 4) return;
+    const g9_f4 v = ((const G9_GAS g9_f4 *) (x + (int64_t) blockIdx.y * ldx))[i];
+    const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    ((G9_GAS g9_u2 *) (y + (int64_t) blockIdx.y * ldy))[i] = (g9_u2) {__builtin_bit_cast(uint32_t, a), __builtin_bit_cast(uint32_t, b)};
+}
+__global__ void __launch_bounds__(256) k_h2f4(const __half * __restrict__ x, int64_t ldx, float * __restrict__ y, int64_t ldy, int n) {
+    const unsigned i = blockIdx.x * 256u + threadIdx.x;
+    if ((int) i >= n / 4) return;
+    // (not a __builtin_bit_cast of v.y to __half2: this clang reads v.x for it)
+    ((G9_GAS g9_f4 *) (y + (int64_t) blockIdx.y * ldy))[i] = __builtin_convertvector(((const G9_GAS g9_h4 *) (x + (int64_t) blockIdx.y * ldx))[i], g9_f4);
 }
 struct SplitOut { float * y[4]; int64_t c0[5]; int n; };   // output j: columns c0[j] .. c0[j + 1] - 1 (ld = its width)
 __global__ void k_h2f_split(const __half * __restrict__ x, int64_t N, SplitOut so, int64_t n) {
@@ -1132,6 +1191,8 @@ void dq8(const DevMat & W, int8_t * wq, float * ws, float * wm, int sp, hipStrea
     }
 }
 
+#include "mmqk_pk.inc"
+
 void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s) {
     k_f2h<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(x, n, (__half *) y, n, n);
 }
@@ -1303,7 +1364,8 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
     const int64_t nx = (int64_t) nt * K;
-    k_f2h<<<(unsigned) ((nx + 255) / 256), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, nx);
+    if (pf_fast() && K % 4 == 0 && nt <= 65535) k_f2h4<<<dim3((unsigned) ((K + 1023) / 1024), (unsigned) nt), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, (int) K);
+    else k_f2h<<<(unsigned) ((nx + 255) / 256), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, nx);
     const int i = pos_++;
     cur_.push_back(g);
     const void * wp;
@@ -1333,7 +1395,16 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
             xh_.p, rocblas_datatype_f16_r, (rocblas_int) K, &b, oh_.p, rocblas_datatype_f16_r, (rocblas_int) N, oh_.p, rocblas_datatype_f16_r,
             (rocblas_int) N, rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
         const int64_t no = (int64_t) nt * N;
-        if (nw == 1) k_h2f<<<(unsigned) ((no + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), N, out[0], N, no);
+        bool f4 = pf_fast() && nt <= 65535;
+        for (int j = 0; j < nw; ++j) f4 = f4 && W[j]->L.N % 4 == 0;
+        if (f4) {
+            int64_t c = 0;
+            for (int j = 0; j < nw; ++j) {
+                const int64_t Nj = W[j]->L.N;
+                k_h2f4<<<dim3((unsigned) ((Nj + 1023) / 1024), (unsigned) nt), 256, 0, st_>>>(oh_.as<__half>() + c, N, out[j], Nj, (int) Nj);
+                c += Nj;
+            }
+        } else if (nw == 1) k_h2f<<<(unsigned) ((no + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), N, out[0], N, no);
         else {
             SplitOut so{};
             so.n = nw; so.c0[0] = 0;

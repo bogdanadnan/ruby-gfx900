@@ -29,6 +29,7 @@
 // (text: all four M-RoPE components equal). Grid (heads, tokens), block DI (= 128).
 __global__ void __launch_bounds__(128) k_idx_q(const float * __restrict__ qr, const float * __restrict__ qn, float * __restrict__ qo,
                                                int nh, float eps, RopeP rp, int p0, const int * img_pos) {
+    const CodePf<54> cpf_(threadIdx.x, blockIdx.y == 0);
     constexpr int DI = 128;
     __shared__ float sh[DI + 8];
     const int h = blockIdx.x, tk = blockIdx.y, t = threadIdx.x;
@@ -62,6 +63,7 @@ __global__ void __launch_bounds__(128) k_idx_q(const float * __restrict__ qr, co
 template <int NH>
 __global__ void __launch_bounds__(256) k_qsa_score(const float * __restrict__ qi, const __half * __restrict__ ip, float * __restrict__ sc,
                                                    int64_t ldsc, int nq, int t0, int P, float scale) {
+    const CodePf<104> cpf_(threadIdx.x, blockIdx.x < 2);
     constexpr int DI = 128;
     __shared__ float qs[QSA_QT][NH * DI];
     const int qb = blockIdx.y * QSA_QT, j = blockIdx.x * 256 + threadIdx.x;
@@ -116,6 +118,7 @@ __device__ __forceinline__ int qsa_scan(bool f, int * wsum, int * tot) {
 // the highest-id ties. sel[q]: KB block ids ascending, then [KB] = picks, [KB + 1] = the tail block, [KB + 2] = tail cells.
 __global__ void __launch_bounds__(1024) k_qsa_topk(const float * __restrict__ sc, int64_t ldsc, int t0, int P, int KB,
                                                    int * __restrict__ sel, int ldsel) {
+    const CodePf<62> cpf_(threadIdx.x, blockIdx.x == 0);
     __shared__ int hist[2048], wsum[16], sh_d, sh_above;
     const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
     const int tok = t0 + q, nv = (tok + 1) / P;
@@ -183,6 +186,7 @@ template <int G, bool Q8>
 __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
         const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, int hcb, int Wb,
         float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
+    const CodePf<140> cpf_(threadIdx.x, blockIdx.y < 2 && blockIdx.z == 0);
     constexpr int HD = 256, RB = Q8 ? 16 + HD : 2 * HD;
     __shared__ float qs[G][HD], sc[G][32], ml[G][2];
     __shared__ int prow[32];
@@ -313,6 +317,7 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
 __global__ void __launch_bounds__(1024) k_kvh_prep(const int * __restrict__ sel, int ldsel, int KB, int nq, int * __restrict__ map,
         int * __restrict__ rev, int * __restrict__ stamp, int * __restrict__ need, int step, int hcb, int S, int * __restrict__ st,
         int * __restrict__ miss, int MM) {
+    const CodePf<26> cpf_(threadIdx.x, true);
     __shared__ int nm, nd, wsum[16];
     const int t = threadIdx.x;
     if (t == 0) { nm = 0; nd = 0; }
