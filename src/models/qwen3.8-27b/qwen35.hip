@@ -3582,6 +3582,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     mvm({{L(il, "attn_qkv.weight"), qkv_.as<float>()}, {L(il, "attn_gate.weight"), z_.as<float>()}}, xn_.as<float>(), E, nt);
+    if (q8_src_ != xn_.as<float>()) { quantize_q8_1(xn_.as<float>(), q8_.p, E, nt, st_); q8_src_ = xn_.as<float>(); }   // q4_body_pf's xn_ comes without it
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
     const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
                ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;

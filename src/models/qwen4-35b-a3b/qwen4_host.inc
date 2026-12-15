@@ -501,6 +501,8 @@ void Qwen35::qsa_index(int il, int nt, int pbase) {
     // the selection itself: q4_attn (qwen4_qsa.inc)
 }
 
+#include "qwen4_hcpf.inc"
+
 void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     const QwenConfig & c = c_;
     const int HW = c.hcw();
@@ -508,6 +510,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     if (pbase + nt > lim && !qsa_dense_ && !qsa_on_)
         throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (phase 2, not drafted; G9_QSA_DENSE=1 runs dense)");
     q4_record_pool_positions(pbase, nt);
+    if (mode == 2 && hcp_on(nt)) { q4_body_pf(nt, pos4, pbase); return; }
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
     part(-nt);

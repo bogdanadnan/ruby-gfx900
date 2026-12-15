@@ -528,6 +528,13 @@ __global__ void __launch_bounds__(256) k_h2f_sum(const __half * __restrict__ x, 
     for (int c = 1; c < nc; ++c) a += __half2float(x[c * ps + i]);
     y[i] = a;
 }
+__global__ void __launch_bounds__(256) k_h2h_sum(const __half * __restrict__ x, int64_t ps, int nc, __half * __restrict__ y, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    float a = __half2float(x[i]);
+    for (int c = 1; c < nc; ++c) a += __half2float(x[c * ps + i]);
+    y[i] = __float2half(a);
+}
 struct SplitOut { float * y[4]; int64_t c0[5]; int n; };   // output j: columns c0[j] .. c0[j + 1] - 1 (ld = its width)
 __global__ void k_h2f_split(const __half * __restrict__ x, int64_t N, SplitOut so, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
@@ -1375,6 +1382,23 @@ void Gemm::prefetch(int i) {
     slot_mat_[s] = g; slot_pos_[s] = i;
 }
 
+const void * Gemm::take(const Grp & g, bool trans, int & slot) {
+    const int i = pos_++;
+    cur_.push_back(g);
+    slot = -1;
+    if (pipe_ && trans && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {   // prefetched
+        slot = i & 1;
+        G9_CK(hipStreamWaitEvent(st_, ev_dq_[slot], 0));
+        prefetch(i + 1);
+        return slot_[slot].p;
+    }
+    // off the schedule (first chunk, or a different order): dequantise here into slot 0, no more prefetch this chunk
+    if (!off_) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
+    grow(slot_[0], g.bytes(), st_);
+    dq_group(g, slot_[0].p, trans, st_);
+    return slot_[0].p;
+}
+
 void Gemm::begin() {
     if (!cur_.empty()) sched_ = cur_;   // the order the last chunk ran its matmuls in
     cur_.clear(); pos_ = 0; off_ = false;
@@ -1465,21 +1489,8 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     const int64_t nx = (int64_t) nt * K;
     if (pf_fast() && K % 4 == 0 && nt <= 65535) k_f2h4<<<dim3((unsigned) ((K + 1023) / 1024), (unsigned) nt), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, (int) K);
     else k_f2h<<<(unsigned) ((nx + 255) / 256), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, nx);
-    const int i = pos_++;
-    cur_.push_back(g);
-    const void * wp;
     int slot = -1;
-    if (pipe_ && !notrans && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {   // prefetched
-        slot = i & 1;
-        G9_CK(hipStreamWaitEvent(st_, ev_dq_[slot], 0));
-        wp = slot_[slot].p;
-        prefetch(i + 1);
-    } else {   // off the schedule (first chunk, or a different order): dequantise here into slot 0, no more prefetch this chunk
-        if (!off_) { off_ = true; G9_CK(hipStreamSynchronize(sdq_)); slot_pos_[0] = slot_pos_[1] = -1; }
-        grow(slot_[0], (size_t) N * K * 2, st_);
-        dq_group(g, slot_[0].p, !notrans, st_);
-        wp = slot_[0].p;
-    }
+    const void * wp = take(g, !notrans, slot);
     if (prof_) G9_CK(hipEventRecord(e1, st_));
     const float a = 1.0f, b = 0.0f;
     const rocblas_operation opA = notrans ? rocblas_operation_transpose : rocblas_operation_none;
@@ -1538,6 +1549,31 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     }
 }
 
+
+void Gemm::run_h(const DevMat & W, const void * x, void * out, int nt) {
+    Grp g; g.n = 1; g.w[0] = &W;
+    const int64_t N = W.L.N, K = W.L.K, ps = (int64_t) nt * N;
+    int slot = -1;
+    const __half * wp = (const __half *) take(g, true, slot), * xh = (const __half *) x;
+    const uint16_t ah = 0x3C00, bh = 0;
+    const float a = 1.0f, b = 0.0f;
+    const int64_t kc = gemm_kc();
+    const bool f16c = gemm_f16(K), ch = !f16c && kc > 0 && K > kc && K % kc == 0;
+    const int nc = ch ? (int) (K / kc) : 1;
+    const int64_t kk = K / nc;
+    if (ch) grow(oh_, (size_t) nc * ps * 2, st_);
+    if (ch && gemm_hk(N, kc)) k_gemm_hk<<<dim3((unsigned) ((N + 95) / 96), (unsigned) ((nt + 63) / 64), (unsigned) nc), 256, 0, st_>>>(wp, xh, (int) N, (int) K, nt, (int) kc, oh_.as<__half>());
+    else for (int c = 0; c < nc; ++c) {
+        void * o = ch ? oh_.as<__half>() + c * ps : (__half *) out;
+        const bool h16 = f16c || ch;
+        G9_RB(rocblas_gemm_ex((rocblas_handle) h_, rocblas_operation_none, rocblas_operation_none, (rocblas_int) N, nt, (rocblas_int) kk,
+            h16 ? (const void *) &ah : &a, wp + c * kk * N, rocblas_datatype_f16_r, (rocblas_int) N, xh + c * kk, rocblas_datatype_f16_r, (rocblas_int) K,
+            h16 ? (const void *) &bh : &b, o, rocblas_datatype_f16_r, (rocblas_int) N, o, rocblas_datatype_f16_r, (rocblas_int) N,
+            h16 ? rocblas_datatype_f16_r : rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
+    }
+    if (ch) k_h2h_sum<<<(unsigned) ((ps + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), ps, nc, (__half *) out, ps);
+    G9_CK(hipEventRecord(ev_mm_[slot >= 0 ? slot : 0], st_));
+}
 
 void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt) {
     const int64_t N = g.N(), K = g.w[0]->L.K;

@@ -38,6 +38,8 @@ public:
     // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
     // [nt][N_j] (ld N_j). All types must be dq_supported.
     void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
+    // W (the fp16 path's) on fp16 rows: out[nt][N] = x[nt][K] . W^T, both packed
+    void run_h(const DevMat & W, const void * x, void * out, int nt);
     // a new chunk: the matmuls will (probably) come in the order of the last chunk; weights of matmul i + 1 are
     // dequantised on a second stream while matmul i runs (G9_GEMM_SYNC=1: off). A different order falls back.
     void begin();
@@ -65,6 +67,7 @@ private:
         bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
     void prefetch(int i);
+    const void * take(const Grp & g, bool trans, int & slot);   // the next matmul's fp16 weights: prefetched (slot) or dequantised here (-1)
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
     hipStream_t st_, sdq_ = nullptr;

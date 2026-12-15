@@ -113,6 +113,67 @@ template <bool H> __global__ void __launch_bounds__(256) k_ts_suml(float * __res
     }
 }
 
+// k_ts_suml between two ranges that do not overlap: this card's np pieces of src go out while the other card's nq pieces come in to dst
+// (ADD: added to it). H: as fp16; without ADD the sender then keeps the rounded values too, the same rows on both cards
+template <bool H, bool ADD> __global__ void __launch_bounds__(256) k_ts_xch(float * __restrict__ src, int np, float * __restrict__ dst, int nq,
+        float * __restrict__ mine, const float * __restrict__ other, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+    const int w = threadIdx.x >> 6, lane = threadIdx.x & 63, P = gridDim.x * 2;
+    const int n = w < 2 ? np : nq;
+    for (int b = blockIdx.x * 2 + (w & 1); b < n; b += P) {
+        float4 * xb = (float4 *) ((w < 2 ? src : dst) + (size_t) b * TSL_PC) + lane;
+        float4 v[4];
+        if (w < 2) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = xb[i * 64];
+            if constexpr (H) {
+                uint4 * o = (uint4 *) (mine + (size_t) b * (TSL_PC / 2)) + lane;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) o[i * 64] = make_uint4(ts_h2(v[2 * i].x, v[2 * i].y), ts_h2(v[2 * i].z, v[2 * i].w),
+                                                                   ts_h2(v[2 * i + 1].x, v[2 * i + 1].y), ts_h2(v[2 * i + 1].z, v[2 * i + 1].w));
+                if constexpr (!ADD)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) xb[i * 64] = make_float4(ts_r(v[i].x), ts_r(v[i].y), ts_r(v[i].z), ts_r(v[i].w));
+            } else {
+                float4 * o = (float4 *) (mine + (size_t) b * TSL_PC) + lane;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o[i * 64] = v[i];
+            }
+            __threadfence_system();
+            if (lane == 0) *(volatile int *) (f_mine + (size_t) b * TS_FS) = seq;
+        } else {
+            if (lane == 0) {
+                const volatile int * fo = f_other + (size_t) b * TS_FS;
+                const unsigned long long t0 = wall_clock64();
+                while (*fo - seq < 0) {
+                    __builtin_amdgcn_s_sleep(1);
+                    if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
+                }
+            }
+            __threadfence_system();
+            if constexpr (H) {
+                const uint4 * o = (const uint4 *) (other + (size_t) b * (TSL_PC / 2)) + lane;
+                uint4 u[2];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) u[i] = o[i * 64];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    v[2 * i] = make_float4(ts_hf(u[i].x), ts_hf(u[i].x >> 16), ts_hf(u[i].y), ts_hf(u[i].y >> 16));
+                    v[2 * i + 1] = make_float4(ts_hf(u[i].z), ts_hf(u[i].z >> 16), ts_hf(u[i].w), ts_hf(u[i].w >> 16));
+                }
+            } else {
+                const float4 * o = (const float4 *) (other + (size_t) b * TSL_PC) + lane;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] = o[i * 64];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if constexpr (ADD) { const float4 a = xb[i * 64]; v[i] = make_float4(a.x + v[i].x, a.y + v[i].y, a.z + v[i].z, a.w + v[i].w); }
+                xb[i * 64] = v[i];
+            }
+        }
+    }
+}
+
 // the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags
 struct TsComm {
     int dev[2] = {0, 1};
@@ -191,8 +252,25 @@ struct TsComm {
         if (err) (void) hipHostFree(err);
     }
     // rank r's half of x[0, n) plus the other's, in place, on stream s of rank r's card
+    size_t spo[2] = {}, spt[2] = {};   // a sum of spt[r] floats (0: none): rank r wants its own spo[r] of them only, rank 0's first (q4_body_pf)
+    // rank r's ns floats at src -> the other card, the other's nd floats -> dst (add: added to it). Multiples of TSL_PC
+    void xch(int r, float * src, size_t ns, float * dst, size_t nd, hipStream_t s, bool half, bool add) {
+        for (size_t o = 0; o < std::max(ns, nd); o += TSL_FLOATS) {
+            const uint32_t q = ++seq3[r];
+            const size_t bo = (q & 1) * TSL_FLOATS, fo = (q & 1) * LF_INTS;
+            auto np = [&](size_t n) { return o < n ? (int) (std::min(TSL_FLOATS, n - o) / TSL_PC) : 0; };
+            auto * kern = half ? (add ? k_ts_xch<true, true> : k_ts_xch<true, false>) : (add ? k_ts_xch<false, true> : k_ts_xch<false, false>);
+            kern<<<(unsigned) lblk(), 256, 0, s>>>(src + o, np(ns), dst + o, np(nd), lb[r][r] + bo, lb[r][r ^ 1] + bo, lf[r][r] + fo, lf[r][r ^ 1] + fo,
+                                                   (int) q, derr[r], limit[r]);
+        }
+    }
     // half: cross as fp16 (long sums only)
     void sum(int r, float * x, size_t n, hipStream_t s, bool half = false) {
+        if (spt[r] && n == spt[r]) {
+            const size_t own = spo[r], oth = n - own;
+            xch(r, x + (r ? 0 : own), oth, x + (r ? oth : 0), own, s, half, true);
+            return;
+        }
         if (lbuf[0] && n >= TS_FLOATS / 2 && n % TSL_PC == 0) {
             for (size_t o = 0; o < n; o += TSL_FLOATS) {
                 const size_t m = std::min(TSL_FLOATS, n - o);

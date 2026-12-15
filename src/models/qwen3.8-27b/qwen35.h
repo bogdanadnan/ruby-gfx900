@@ -388,6 +388,8 @@ private:
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
     void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
                                                                  // h -> hbuf_, the final mixer's output -> xn_
+    bool hcp_on(int nt);                                         // qwen4_hcpf.inc: a prefill chunk's mixers split by tokens over the two cards
+    void q4_body_pf(int nt, const int pos4[4], int pbase);       // q4_body's mode 2 with them
     // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
     // (the previous block's combine, fused into the mixer's norm on the decode path)
     void hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo = nullptr);
