@@ -1,14 +1,17 @@
 blank_issues_enabled: false
 contact_links:
   - name: Troubleshooting
-    url: https://github.com/G0ldd1/ruby-gfx906/blob/main/docs/troubleshooting.md
+    url: https://github.com/vega-bench/ruby-gfx900/blob/gfx900-mi25/docs/troubleshooting.md
     about: GPU not found, out of memory, model won't load, server unreachable, slow speed. Check here first.
+  - name: MI25 250 W Unlock & Bring-Up Kit
+    url: https://github.com/vega-bench/ruby-gfx900/blob/gfx900-mi25/mi25-kit/README.md
+    about: 16 GiB ReBAR, vega10_avfs_keep kernel module, 250 W PowerPlay table, and thermal guardrails.
   - name: FAQ
-    url: https://github.com/G0ldd1/ruby-gfx906/blob/main/docs/faq.md
+    url: https://github.com/vega-bench/ruby-gfx900/blob/gfx900-mi25/docs/faq.md
     about: Which file to download, other GPUs, several GPUs, RAM offload, fine-tunes, apps.
-  - name: Questions and results from your card
-    url: https://github.com/G0ldd1/ruby-gfx906/discussions
-    about: Setup help, questions, and speeds from your own card go in Discussions.
+  - name: Questions, GPU loans & benchmark results
+    url: https://github.com/vega-bench/ruby-gfx900/discussions
+    about: Setup help, questions, 30-day GPU loans, and speeds from your own Vega 10 card go in Discussions.
   - name: Security problem
-    url: https://github.com/G0ldd1/ruby-gfx906/security/advisories/new
+    url: https://github.com/vega-bench/ruby-gfx900/security/advisories/new
     about: Report security problems privately, not in a public issue.

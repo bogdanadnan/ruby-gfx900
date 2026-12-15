@@ -21,6 +21,7 @@ CMakeCache.txt
 prof/
 *.out
 *.log
+!bench/verification/*.log
 
 # editors / OS
 .vscode/

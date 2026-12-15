@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Report security problems privately through
-[GitHub's private vulnerability reporting](https://github.com/G0ldd1/ruby-gfx906/security/advisories/new),
+[GitHub's private vulnerability reporting](https://github.com/vega-bench/ruby-gfx900/security/advisories/new),
 not in a public issue. Include the Ruby commit, the command you ran and how to reproduce it.
 
 ## Running the server safely
@@ -24,4 +24,4 @@ not in a public issue. Include the Ruby commit, the command you ran and how to r
 
 ## Supported versions
 
-Only the latest release and `main` get fixes.
+Only the latest release and `gfx900-mi25` get fixes.

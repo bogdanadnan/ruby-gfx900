@@ -74,38 +74,94 @@ def svg(W, H, body, title):
 
 
 def banner(t):
-    W, H = 1280, 320
-    logo, lh = place(t["logo"], 0, 0, 470)
-    lx, ly = (W - 470) / 2, 54
-    logo, lh = place(t["logo"], lx, ly, 470)
-    b = [f'<rect width="{W}" height="{H}" rx="16" fill="{t["bg"]}"/>',
-         traces(W, H, t["trace"], 7, keep_out=(lx - 60, 20, lx + 530, H - 20)), logo,
-         f'<text x="{W / 2}" y="{ly + lh + 44}" font-size="24" text-anchor="middle" fill="{t["ink2"]}">'
-         f'Fast LLM inference for AMD gfx906 GPUs</text>']
-    return svg(W, H, "".join(b), "Ruby: fast LLM inference for AMD gfx906 GPUs")
+    W, H = 1280, 340
+    lw = 430
+    lx, ly = (W - lw - 134) / 2, 42
+    logo, lh = place(t["logo"], lx, ly, lw)
+    # Crisp gfx900 pill right next to the ruby wordmark
+    px, py = lx + lw + 14, ly + lh * 0.42
+    pill = (
+        f'<rect x="{px:.1f}" y="{py:.1f}" width="120" height="44" rx="10" '
+        f'fill="{t["accent"]}" fill-opacity="0.16" stroke="{t["accent"]}" stroke-width="2"/>'
+        f'<text x="{px + 60:.1f}" y="{py + 29:.1f}" font-size="22" font-weight="700" '
+        f'text-anchor="middle" fill="{t["accent"]}" letter-spacing="0.5">gfx900</text>'
+    )
+    chips = [
+        "159 tok/s Cold Decode",
+        "312 tok/s Claude Code Edits",
+        "~1,000 tok/s Prefill",
+        "196K Ctx · 2× MI25 (32 GiB HBM2)",
+    ]
+    cw = [28 + 9.0 * len(c) for c in chips]
+    gap = 12
+    cx = (W - sum(cw) - gap * (len(chips) - 1)) / 2
+    cy = ly + lh + 64
+    ch = []
+    for c, w in zip(chips, cw):
+        ch.append(
+            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="{w:.1f}" height="34" rx="17" '
+            f'fill="{t["card"]}" stroke="{t["line"]}" stroke-width="1.5"/>'
+            f'<text x="{cx + w / 2:.1f}" y="{cy + 22:.1f}" font-size="14.5" font-weight="500" '
+            f'text-anchor="middle" fill="{t["ink2"]}">{c}</text>'
+        )
+        cx += w + gap
+    b = [
+        f'<rect width="{W}" height="{H}" rx="16" fill="{t["bg"]}"/>',
+        traces(W, H, t["trace"], 7, keep_out=(lx - 60, 16, lx + lw + 180, H - 16)),
+        logo,
+        pill,
+        f'<text x="{W / 2}" y="{ly + lh + 38:.1f}" font-size="22" font-weight="500" '
+        f'text-anchor="middle" fill="{t["ink"]}">'
+        f'Fast HIP LLM Inference for AMD Vega 10 (Instinct MI25 · WX 9100 · Vega 56/64)</text>',
+        "".join(ch),
+    ]
+    return svg(W, H, "".join(b), "ruby-gfx900: Fast HIP LLM inference for AMD Vega 10 (MI25 / gfx900)")
 
 
 def social():
     t = THEMES["dark"]
     W, H = 1280, 640
-    lw = 640
-    lx = (W - lw) / 2
-    logo, lh = place(t["logo"], lx, 140, lw)
-    chips = ["MTP speculative decoding", "int8 prefill GEMMs", "OpenAI-compatible server", "KLD-gated quality"]
-    cw = [26 + 10.2 * len(c) for c in chips]
+    lw = 540
+    lx = (W - lw - 156) / 2
+    ly = 132
+    logo, lh = place(t["logo"], lx, ly, lw)
+    px, py = lx + lw + 18, ly + lh * 0.42
+    pill = (
+        f'<rect x="{px:.1f}" y="{py:.1f}" width="142" height="54" rx="12" '
+        f'fill="{t["accent"]}" fill-opacity="0.18" stroke="{t["accent"]}" stroke-width="2.5"/>'
+        f'<text x="{px + 71:.1f}" y="{py + 36:.1f}" font-size="27" font-weight="700" '
+        f'text-anchor="middle" fill="{t["accent"]}" letter-spacing="0.5">gfx900</text>'
+    )
+    chips = [
+        "159 tok/s Cold Decode",
+        "312 tok/s Claude Code Edits",
+        "196K Context (Host-KV)",
+        "2× $120 MI25 · 32 GiB HBM2",
+    ]
+    cw = [30 + 9.6 * len(c) for c in chips]
     gap = 14
     cx = (W - sum(cw) - gap * (len(chips) - 1)) / 2
-    cy = 140 + lh + 104
+    cy = ly + lh + 114
     ch = []
     for c, w in zip(chips, cw):
-        ch.append(f'<rect x="{cx:.1f}" y="{cy}" width="{w:.1f}" height="40" rx="20" fill="{t["card"]}" stroke="{t["line"]}"/>'
-                  f'<text x="{cx + w / 2:.1f}" y="{cy + 26}" font-size="18" text-anchor="middle" fill="{t["ink2"]}">{c}</text>')
+        ch.append(
+            f'<rect x="{cx:.1f}" y="{cy:.1f}" width="{w:.1f}" height="42" rx="21" '
+            f'fill="{t["card"]}" stroke="{t["line"]}" stroke-width="1.5"/>'
+            f'<text x="{cx + w / 2:.1f}" y="{cy + 27:.1f}" font-size="16.5" font-weight="500" '
+            f'text-anchor="middle" fill="{t["ink2"]}">{c}</text>'
+        )
         cx += w + gap
-    b = [f'<rect width="{W}" height="{H}" fill="{t["bg"]}"/>',
-         traces(W, H, t["trace"], 11, n=40, keep_out=(lx - 80, 100, lx + lw + 80, cy + 60)), logo,
-         f'<text x="{W / 2}" y="{140 + lh + 62}" font-size="32" text-anchor="middle" fill="{t["ink"]}">'
-         f'Fast LLM inference for AMD gfx906 GPUs (Instinct MI50)</text>', "".join(ch)]
-    return svg(W, H, "".join(b), "Ruby: fast LLM inference for AMD gfx906 GPUs")
+    b = [
+        f'<rect width="{W}" height="{H}" fill="{t["bg"]}"/>',
+        traces(W, H, t["trace"], 11, n=40, keep_out=(lx - 80, 95, lx + lw + 220, cy + 65)),
+        logo,
+        pill,
+        f'<text x="{W / 2}" y="{ly + lh + 64:.1f}" font-size="30" font-weight="600" '
+        f'text-anchor="middle" fill="{t["ink"]}">'
+        f'Fast HIP LLM Inference for AMD Vega 10 (Instinct MI25)</text>',
+        "".join(ch),
+    ]
+    return svg(W, H, "".join(b), "ruby-gfx900: Fast HIP LLM inference for AMD Vega 10 (MI25 / gfx900)")
 
 
 def arrow(x1, y1, x2, y2, c):
@@ -129,33 +185,33 @@ def architecture(t):
     W, H = 1200, 640
     a = t["muted"]
     o = [f'<rect width="{W}" height="{H}" rx="12" fill="{t["bg"]}"/>',
-         f'<text x="32" y="44" font-size="20" font-weight="600" fill="{t["ink"]}">How Ruby runs a model</text>',
-         f'<text x="32" y="68" font-size="14" fill="{t["muted"]}">Qwen3.8-27B shown: 64 layers (48 Gated DeltaNet + 16 attention) plus one MTP layer</text>']
+         f'<text x="32" y="44" font-size="20" font-weight="600" fill="{t["ink"]}">How ruby-gfx900 runs a model</text>',
+         f'<text x="32" y="68" font-size="14" fill="{t["muted"]}">Qwen4-35B-A3B on dual AMD MI25 (32 GiB HBM2, G9_RSPLIT=0,1, G9_KV_HOST=1 up to 196K+ ctx)</text>']
     # band labels
-    for y, lab in ((96, "LOAD"), (268, "RUN ON THE GPU (gfx906)"), (500, "SERVE")):
+    for y, lab in ((96, "LOAD"), (268, "RUN ON DUAL VEGA 10 GPUs (gfx900)"), (500, "SERVE")):
         o.append(f'<text x="32" y="{y}" font-size="12" font-weight="600" letter-spacing="1.5" fill="{t["accent"]}">{lab}</text>')
     # load row
-    o.append(box(32, 108, 250, 110, "GGUF file", ["Any llama.cpp quant", "(IQ, K and legacy types,", "f16 / bf16 / f32)"], t))
+    o.append(box(32, 108, 250, 110, "GGUF file", ["Any llama.cpp quant", "(UD-Q4_K_XL, IQ, K-quants,", "f16 / bf16 / f32)"], t))
     o.append(box(342, 108, 400, 110, "Loader + lossless repacker",
-                 ["Weights rewritten into GPU-friendly layouts", "(v4, ROW, R4), bit-exact with the GGUF;",
-                  "llama.cpp's dequantisers are the oracle"], t))
-    o.append(box(802, 108, 366, 110, "Layout table", ["Picks v4, ROW or R4 per matrix", "from measured kernel speeds;", "prefill chunks sized to fit VRAM"], t))
+                 ["Weights repacked to GPU-friendly layouts", "(v4, ROW, R4), bit-exact with GGUF (~22 s);",
+                  "host mmap n-gram table + pinned host KV"], t))
+    o.append(box(802, 108, 366, 110, "Dual-GPU row-split", ["Cuts heads &amp; routed experts across 2 cards", "Column-cut FFN/KO: 1 exchange per layer;", "14.5 GiB/card @ 196K ctx (250K fit)"], t))
     o.append(arrow(282, 163, 342, 163, a) + arrow(742, 163, 802, 163, a))
     # run row
-    o.append(box(32, 280, 360, 150, "Decode", ["Native-quant matvecs, weights read once", "Fused GDN head, add + norm + q8",
-                                               "Split-K attention, f16 or q8_0 KV", "GPU top-K sampling"], t, accent=True))
-    o.append(box(420, 280, 360, 150, "Prefill", ["int8 dot4 tile GEMMs (q8_1 activations)", "Dequant overlapped on a second stream",
-                                                "GDN scan split, GEMM attention", "1024-token chunks"], t, accent=True))
-    o.append(box(808, 280, 360, 150, "MTP speculative decoding", ["Draft head proposes the next token(s)",
-                                                                  "One multi-token verify pass", "GDN state replayed for accepted tokens",
-                                                                  "Lossless: same output distribution"], t, accent=True))
+    o.append(box(32, 280, 360, 150, "Decode (gfx900)", ["Inline GCN sdot4 emulation + rolled K-quant", "Under 32 KiB I-cache (0 VGPR spills)",
+                                               "Split-K attention + host-RAM KV (196K)", "GPU top-K sampling (~159 tok/s cold)"], t, accent=True))
+    o.append(box(420, 280, 360, 150, "Prefill (~1,000 tok/s)", ["int8 tile GEMMs (q8_1 activations)", "Dequant overlapped on a second stream",
+                                                "GDN scan split + GEMM attention", "1024-token chunks (~4.1 s for pp4096)"], t, accent=True))
+    o.append(box(808, 280, 360, 150, "MTP + Lookup (NMAX=16)", ["MTP head (eh_proj matvecs) + prompt lookup",
+                                                                  "G9_LOOKUP_STRIP matches numbered Read lines", "Split k_hcfn across cards (5..16 cols)",
+                                                                  "Lossless: 0/2,741 --check-n diffs (312 t/s)"], t, accent=True))
     o.append(arrow(585, 218, 585, 280, a))
     # serve row
-    o.append(box(32, 512, 520, 96, "Text and image side (vendored llama.cpp, CPU)", ["Tokenizer, chat templates, sampler settings", "Image encoder (mmproj): its rows go to our prefill"], t))
-    o.append(box(600, 512, 568, 96, "g9-server: OpenAI-compatible HTTP",
-                 ["Tool calls, thinking, streaming", "Prefix reuse + recurrent-state checkpoints between turns"], t))
+    o.append(box(32, 512, 520, 96, "Text &amp; vision side (vendored llama.cpp, CPU)", ["Tokenizer, chat templates, sampler settings, mmproj vision", "Line-number-stripped prompt shadow built on HTTP thread (~1.1 ms)"], t))
+    o.append(box(600, 512, 568, 96, "g9-server: OpenAI + Anthropic HTTP",
+                 ["/v1/chat/completions &amp; /v1/messages (drop-in Claude Code)", "Tool calls, thinking, lock-free /slots, prefix checkpoints"], t))
     o.append(arrow(884, 430, 884, 512, a) + arrow(552, 560, 600, 560, a))
-    return svg(W, H, "".join(o), "Ruby architecture")
+    return svg(W, H, "".join(o), "ruby-gfx900 architecture")
 
 
 def write(path, s):

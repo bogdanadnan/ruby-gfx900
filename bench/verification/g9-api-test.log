@@ -1,0 +1,59 @@
+PASS ollama.chat stream defaults to true
+PASS ollama.chat four messages
+PASS ollama.chat image -> data URL part
+PASS ollama.chat tool call arguments object -> JSON string
+PASS ollama.chat thinking -> reasoning_content
+PASS ollama.chat tool result with tool_name
+PASS ollama.chat options -> sampler
+PASS ollama.chat stop string -> list
+PASS ollama.chat format json -> json_object
+PASS ollama.chat think false
+PASS ollama.chat tools passed through
+PASS ollama.chat stream false, num_predict -1 = server limit
+PASS ollama.chat format schema -> json_schema
+PASS ollama.chat think high
+PASS ollama.chat bad role refused
+PASS ollama.chat no messages refused
+PASS ollama.chat bad format refused
+PASS ollama.chat bad think refused
+PASS ollama.generate system + user with image
+PASS ollama.generate suffix refused
+PASS ollama.tool_calls arguments string -> object
+PASS ollama.tool_calls cut-off arguments throw
+PASS anth.messages five OpenAI messages (system, user, assistant, tool, user)
+PASS anth.system blocks -> system message
+PASS anth.image -> data URL
+PASS anth.assistant thinking, text, tool_use
+PASS anth.tool_result -> tool message first
+PASS anth.user text after the tool result
+PASS anth.tool_choice tool -> only that tool, required
+PASS anth.stop_sequences, max_tokens, temperature, stream
+PASS anth.thinking disabled
+PASS anth.max_tokens required
+PASS anth.count_tokens needs no max_tokens
+PASS anth.system role in messages accepted
+PASS anth.image url refused
+PASS anth.server tool skipped
+PASS anth.tool_choice unknown tool refused
+PASS anth.tool_result tool_reference / image / text-bearing blocks -> text
+PASS anth.tool_reference outside a tool_result still refused
+PASS anth.output_config.effort wins over reasoning_effort and thinking
+PASS anth.top-level reasoning_effort
+PASS anth.thinking adaptive without effort
+PASS anth.output_config not an object refused
+PASS anth.content blocks from a reply
+PASS anth.stop_reason
+PASS anth.stream four blocks, each started and stopped
+PASS anth.stream thinking block and deltas
+PASS anth.stream tool_use block with its input_json_delta pieces
+PASS anth.stream block indexes 0..3 in order
+PASS response_format none / text
+PASS response_format json_object -> any object
+PASS response_format json_schema -> its schema
+PASS response_format schema -> a grammar with a root rule
+PASS response_format bad type refused
+PASS required: tool-call? -> tool-call
+PASS required: tool-call* -> tool-call+ (first line, no newline)
+PASS required: no tool-call-root rule -> empty
+PASS required: an already mandatory rule -> empty
+PASS: 58 checks, 0 failed

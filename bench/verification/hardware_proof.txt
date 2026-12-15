@@ -1,0 +1,104 @@
+=== TIMESTAMP (UTC) ===
+2026-12-15T01:05:17Z
+
+=== KERNEL & HOST ===
+Linux toaster 7.0.0-48-generic #48-Ubuntu SMP PREEMPT_DYNAMIC Wed Dec  2 13:12:37 UTC 2026 x86_64 GNU/Linux
+CPU(s):                                  8
+Model name:                              Intel(R) Xeon(R) W-2125 CPU @ 4.00GHz
+Core(s) per socket:                      4
+Socket(s):                               1
+NUMA node0 CPU(s):                       0-7
+               total        used        free      shared  buff/cache   available
+Mem:            61Gi        14Gi       3.8Gi       2.6Gi        46Gi        46Gi
+Swap:           31Gi       389Mi        31Gi
+
+=== PCI DEVICES (AMD Vega 10 / gfx900) ===
+0000:17:00.0 PCI bridge [0604]: Advanced Micro Devices, Inc. [AMD] Vega 10 PCIe Bridge [1022:1470]
+0000:18:00.0 PCI bridge [0604]: Advanced Micro Devices, Inc. [AMD] Vega 10 PCIe Bridge [1022:1471]
+0000:19:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Vega 10 XT [Radeon PRO WX 9100] [1002:6861]
+0000:65:00.0 PCI bridge [0604]: Advanced Micro Devices, Inc. [AMD] Vega 10 PCIe Bridge [1022:1470]
+0000:66:00.0 PCI bridge [0604]: Advanced Micro Devices, Inc. [AMD] Vega 10 PCIe Bridge [1022:1471]
+0000:67:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Vega 10 XT [Radeon PRO WX 9100] [1002:6861]
+
+=== 16 GiB ReBAR CHECK (mem_info_vis_vram_total / mem_info_vram_total) ===
+0000:19:00.0: visible_vram=17163091968 bytes / total_vram=17163091968 bytes
+0000:67:00.0: visible_vram=17163091968 bytes / total_vram=17163091968 bytes
+
+=== AVFS KEEP KERNEL MODULE ===
+vega10_avfs_keep flips=4
+
+=== ROCm AGENT INFO (rocminfo inside container) ===
+Agent 1                  
+  Name:                    Intel(R) Xeon(R) W-2125 CPU @ 4.00GHz
+  Marketing Name:          Intel(R) Xeon(R) W-2125 CPU @ 4.00GHz
+  Vendor Name:             CPU                                
+  Device Type:             CPU                                
+  Compute Unit:            8                                  
+    Pool 1                   
+      Size:                    64199052(0x3d3998c) KB             
+      Size:                    64199052(0x3d3998c) KB             
+      Size:                    64199052(0x3d3998c) KB             
+      Size:                    64199052(0x3d3998c) KB             
+Agent 2                  
+  Name:                    gfx900                             
+  Marketing Name:          Radeon Pro WX 9100                 
+  Vendor Name:             AMD                                
+  Device Type:             GPU                                
+  Compute Unit:            64                                 
+    Pool 1                   
+      Size:                    16760832(0xffc000) KB              
+      Size:                    16760832(0xffc000) KB              
+      Size:                    64(0x40) KB                        
+      Name:                    amdgcn-amd-amdhsa--gfx900:xnack-   
+Agent 3                  
+  Name:                    gfx900                             
+  Marketing Name:          Radeon Pro WX 9100                 
+  Vendor Name:             AMD                                
+  Device Type:             GPU                                
+  Compute Unit:            64                                 
+    Pool 1                   
+      Size:                    16760832(0xffc000) KB              
+      Size:                    16760832(0xffc000) KB              
+      Size:                    64(0x40) KB                        
+      Name:                    amdgcn-amd-amdhsa--gfx900:xnack-   
+
+=== LIVE GPU SENSORS & POWER CAP ===
+amdgpu-pci-6700
+Adapter: PCI adapter
+vddgfx:      975.00 mV 
+fan1:           0 RPM  (min =  400 RPM, max = 4900 RPM)
+edge:         +65.0°C  (crit = +85.0°C, hyst = -273.1°C)
+                       (emerg = +90.0°C)
+junction:     +70.0°C  (crit = +105.0°C, hyst = -273.1°C)
+                       (emerg = +110.0°C)
+mem:          +68.0°C  (crit = +95.0°C, hyst = -273.1°C)
+                       (emerg = +100.0°C)
+PPT:         120.00 W  (cap = 115.00 W)
+pwm1:             58%
+sclk:           1 GHz 
+mclk:         945 MHz 
+
+amdgpu-pci-1900
+Adapter: PCI adapter
+vddgfx:      800.00 mV 
+fan1:           0 RPM  (min =  400 RPM, max = 4900 RPM)
+edge:         +66.0°C  (crit = +85.0°C, hyst = -273.1°C)
+                       (emerg = +90.0°C)
+junction:     +72.0°C  (crit = +105.0°C, hyst = -273.1°C)
+                       (emerg = +110.0°C)
+mem:          +72.0°C  (crit = +95.0°C, hyst = -273.1°C)
+                       (emerg = +100.0°C)
+PPT:         117.00 W  (cap = 115.00 W)
+pwm1:             58%
+sclk:           1 GHz 
+mclk:         167 MHz 
+
+
+=== RUBY-GFX900 GIT COMMIT & SERVER ===
+commit ced33b578faa6a230eef3c9e2e61df934acd71c9 (2026-12-14 22:24:39 +0000) gfx900 rsplit k_hcfn: each card mixes half the columns from 5..16 columns
+ 511522 docker exec -e G9_RSPLIT=0,1 -e G9_KV_HOST=1 ruby-gfx900 /home/bryan/src/ruby-gfx900/build/bin/g9-server /home/bryan/src/ruby-models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --alias qwen4-35b-a3b-q4 --mtp-file /home/bryan/src/ruby-models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf --mtp auto --ctx 196608 --mmproj /mnt/nvme/models/qwen4/Qwen4-35B-A3B-mmproj-BF16.gguf --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --host 127.0.0.1 --port 10006
+ 511546 /home/bryan/src/ruby-gfx900/build/bin/g9-server /home/bryan/src/ruby-models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --alias qwen4-35b-a3b-q4 --mtp-file /home/bryan/src/ruby-models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf --mtp auto --ctx 196608 --mmproj /mnt/nvme/models/qwen4/Qwen4-35B-A3B-mmproj-BF16.gguf --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --host 127.0.0.1 --port 10006
+
+=== LIVE /v1/models & /slots ===
+{"object":"list","data":[{"id":"qwen4-35b-a3b-q4","object":"model","created":1797296718,"owned_by":"ruby","type":"model","display_name":"qwen4-35b-a3b-q4","created_at":"2026-12-15T01:05:18.108132Z","n_ctx":196608,"meta":{"vision":true,"video":false}}],"has_more":false,"first_id":"qwen4-35b-a3b-q4","last_id":"qwen4-35b-a3b-q4"}
+[{"id":0,"id_task":54,"n_ctx":196608,"speculative":true,"is_processing":true,"n_prompt_tokens":3690,"n_prompt_tokens_cache":0,"n_prompt_tokens_processed":0,"params":{"n_predict":128},"next_token":[{"n_decoded":0,"n_remain":128}]}]

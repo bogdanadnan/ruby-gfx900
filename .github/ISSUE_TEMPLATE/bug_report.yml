@@ -5,15 +5,16 @@ body:
   - type: markdown
     attributes:
       value: |
-        Before you file, check [troubleshooting](https://github.com/G0ldd1/ruby-gfx906/blob/main/docs/troubleshooting.md)
-        and the [FAQ](https://github.com/G0ldd1/ruby-gfx906/blob/main/docs/faq.md). Most errors are listed there with
-        the fix. Questions go in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+        Before you file, check [troubleshooting](https://github.com/vega-bench/ruby-gfx900/blob/gfx900-mi25/docs/troubleshooting.md),
+        the [MI25 unlock kit](https://github.com/vega-bench/ruby-gfx900/blob/gfx900-mi25/mi25-kit/README.md),
+        and the [FAQ](https://github.com/vega-bench/ruby-gfx900/blob/gfx900-mi25/docs/faq.md). Most errors are listed there with
+        the fix. Questions go in [Discussions](https://github.com/vega-bench/ruby-gfx900/discussions).
 
   - type: input
     id: gpu
     attributes:
       label: GPU
-      placeholder: "Instinct MI50 32 GB"
+      placeholder: "2× Instinct MI25 16 GiB (WX 9100 VBIOS) / Vega 64 / WX 9100"
     validations: { required: true }
 
   - type: input
@@ -21,7 +22,7 @@ body:
     attributes:
       label: ROCm version
       description: "Docker: write \"Docker image\". Native: the ROCm you built against."
-      placeholder: "Docker image / 7.14"
+      placeholder: "ROCm 6.3.4 Docker image (mi25-kit/Dockerfile.build)"
     validations: { required: true }
 
   - type: input
@@ -53,7 +54,7 @@ body:
     id: source
     attributes:
       label: Where the model file came from
-      placeholder: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF"
+      placeholder: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF"
 
   - type: textarea
     id: what

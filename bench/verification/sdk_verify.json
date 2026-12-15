@@ -1,0 +1,697 @@
+{
+  "timestamp_utc": "2026-12-15T01:11:26.266011+00:00",
+  "host": "toaster",
+  "python": "3.14.4",
+  "openai_version": "3.69.1",
+  "anthropic_version": "2.21.0",
+  "base_url": "http://127.0.0.1:10006",
+  "model": "qwen4-35b-a3b-q4",
+  "runs_per_workload": 3,
+  "sensors_before": {
+    "amdgpu-pci-6700": {
+      "vddgfx": "912.00 mV",
+      "edge": "+50.0\u00b0C",
+      "junction": "+52.0\u00b0C",
+      "mem": "+50.0\u00b0C",
+      "PPT": "23.00 W  (cap = 250.00 W)",
+      "sclk": "849 MHz",
+      "mclk": "945 MHz"
+    },
+    "amdgpu-pci-1900": {
+      "vddgfx": "893.00 mV",
+      "edge": "+53.0\u00b0C",
+      "junction": "+55.0\u00b0C",
+      "mem": "+54.0\u00b0C",
+      "PPT": "27.00 W  (cap = 250.00 W)",
+      "sclk": "849 MHz",
+      "mclk": "945 MHz"
+    }
+  },
+  "workloads": {
+    "cold_code_greedy": {
+      "runs": 3,
+      "sdk": "openai==3.69.1",
+      "endpoint": "/v1/chat/completions",
+      "prompt_tokens": 75,
+      "completion_tokens_mean": 512,
+      "decode_tps_mean": 172.08,
+      "decode_tps_std": 8.07,
+      "decode_tps_min": 163.4,
+      "decode_tps_max": 179.35,
+      "prefill_tps_mean": 354.35,
+      "ttft_ms_mean": 212.35,
+      "unique_shas": [
+        "8b07695f44b954ac",
+        "aaf6590e07d8ff1a"
+      ],
+      "raw_runs": [
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 75,
+          "completion_tokens": 512,
+          "output_chars": 1838,
+          "ttft_ms": 229.98,
+          "decode_s": 2.9455,
+          "total_s": 3.1763,
+          "prefill_tps": 326.11,
+          "decode_tps": 173.49,
+          "e2e_tps": 161.19,
+          "sha256": "aaf6590e07d8ff1a",
+          "preview": "```python\\n\"\"\"\\nThread-safe LRU Cache with TTL expiration, size limits, hit/miss statistics,\\nand background eviction.\\n\"\"\"\\n\\nimport time\\nimport threading\\nfrom colle"
+        },
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 75,
+          "completion_tokens": 512,
+          "output_chars": 1838,
+          "ttft_ms": 203.45,
+          "decode_s": 2.8492,
+          "total_s": 3.053,
+          "prefill_tps": 368.63,
+          "decode_tps": 179.35,
+          "e2e_tps": 167.7,
+          "sha256": "aaf6590e07d8ff1a",
+          "preview": "```python\\n\"\"\"\\nThread-safe LRU Cache with TTL expiration, size limits, hit/miss statistics,\\nand background eviction.\\n\"\"\"\\n\\nimport time\\nimport threading\\nfrom colle"
+        },
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 75,
+          "completion_tokens": 512,
+          "output_chars": 2206,
+          "ttft_ms": 203.63,
+          "decode_s": 3.1273,
+          "total_s": 3.3312,
+          "prefill_tps": 368.31,
+          "decode_tps": 163.4,
+          "e2e_tps": 153.7,
+          "sha256": "8b07695f44b954ac",
+          "preview": "```python\\n\"\"\"\\nThread-safe LRU Cache with TTL expiration, size limits, hit/miss statistics,\\nand background eviction.\\n\"\"\"\\n\\nimport threading\\nimport time\\nfrom colle"
+        }
+      ],
+      "description": "Cold greedy code generation (OpenAI SDK, temp=0)",
+      "sensors_before": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+50.0\u00b0C",
+          "junction": "+51.0\u00b0C",
+          "mem": "+49.0\u00b0C",
+          "PPT": "23.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+53.0\u00b0C",
+          "junction": "+56.0\u00b0C",
+          "mem": "+54.0\u00b0C",
+          "PPT": "27.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        }
+      },
+      "sensors_after": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+58.0\u00b0C",
+          "junction": "+64.0\u00b0C",
+          "mem": "+63.0\u00b0C",
+          "PPT": "141.00 W  (cap = 250.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+60.0\u00b0C",
+          "junction": "+66.0\u00b0C",
+          "mem": "+70.0\u00b0C",
+          "PPT": "114.00 W  (cap = 250.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        }
+      }
+    },
+    "cold_code_sampled": {
+      "runs": 3,
+      "sdk": "openai==3.69.1",
+      "endpoint": "/v1/chat/completions",
+      "prompt_tokens": 75,
+      "completion_tokens_mean": 512,
+      "decode_tps_mean": 154.75,
+      "decode_tps_std": 3.71,
+      "decode_tps_min": 152.34,
+      "decode_tps_max": 159.03,
+      "prefill_tps_mean": 367.72,
+      "ttft_ms_mean": 203.96,
+      "unique_shas": [
+        "27eacfeadbc4ad7c",
+        "9f447a4410f25348",
+        "e35e28ee1e7b7cee"
+      ],
+      "raw_runs": [
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 75,
+          "completion_tokens": 512,
+          "output_chars": 2407,
+          "ttft_ms": 204.11,
+          "decode_s": 3.3423,
+          "total_s": 3.5468,
+          "prefill_tps": 367.45,
+          "decode_tps": 152.89,
+          "e2e_tps": 144.35,
+          "sha256": "9f447a4410f25348",
+          "preview": "# HTTP/1.1 Connection Pool with Keep-Alive\\n\\nHere's a production-quality implementation using `http.client` with all requested features:\\n\\n```python\\n\"\"\"\\nHTTP/1.1 "
+        },
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 75,
+          "completion_tokens": 512,
+          "output_chars": 1954,
+          "ttft_ms": 203.48,
+          "decode_s": 3.2133,
+          "total_s": 3.4174,
+          "prefill_tps": 368.59,
+          "decode_tps": 159.03,
+          "e2e_tps": 149.82,
+          "sha256": "27eacfeadbc4ad7c",
+          "preview": "```python\\n\"\"\"\\nhttp_pool.py  \u2013  HTTP/1.1 connection pool with keep-alive, per-host limits,\\n                exponential-backoff retry with jitter, and unit tests."
+        },
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 75,
+          "completion_tokens": 512,
+          "output_chars": 2423,
+          "ttft_ms": 204.29,
+          "decode_s": 3.3543,
+          "total_s": 3.5589,
+          "prefill_tps": 367.13,
+          "decode_tps": 152.34,
+          "e2e_tps": 143.87,
+          "sha256": "e35e28ee1e7b7cee",
+          "preview": "```python\\n\"\"\"\\nconnection_pool.py \u2013 Production-quality HTTP/1.1 connection pool.\\n\\nFeatures\\n--------\\n\u2022 Keep-alive idle connection reuse\\n\u2022 Per-host connection limi"
+        }
+      ],
+      "description": "Cold sampled code generation (OpenAI SDK, temp=1.0, top_p=0.95, top_k=20)",
+      "sensors_before": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+58.0\u00b0C",
+          "junction": "+62.0\u00b0C",
+          "mem": "+63.0\u00b0C",
+          "PPT": "64.00 W  (cap = 250.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+60.0\u00b0C",
+          "junction": "+64.0\u00b0C",
+          "mem": "+68.0\u00b0C",
+          "PPT": "57.00 W  (cap = 250.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        }
+      },
+      "sensors_after": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+61.0\u00b0C",
+          "junction": "+68.0\u00b0C",
+          "mem": "+68.0\u00b0C",
+          "PPT": "144.00 W  (cap = 200.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+64.0\u00b0C",
+          "junction": "+67.0\u00b0C",
+          "mem": "+72.0\u00b0C",
+          "PPT": "33.00 W  (cap = 200.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        }
+      }
+    },
+    "reasoning_sampled": {
+      "runs": 3,
+      "sdk": "openai==3.69.1",
+      "endpoint": "/v1/chat/completions",
+      "prompt_tokens": 88,
+      "completion_tokens_mean": 512,
+      "decode_tps_mean": 116.33,
+      "decode_tps_std": 11.04,
+      "decode_tps_min": 107.94,
+      "decode_tps_max": 128.84,
+      "prefill_tps_mean": 378.28,
+      "ttft_ms_mean": 234.5,
+      "unique_shas": [
+        "36c1c0cf8c35f0b7",
+        "66d920d2492eb007",
+        "f16f54cb2b250bcb"
+      ],
+      "raw_runs": [
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 88,
+          "completion_tokens": 512,
+          "output_chars": 1992,
+          "ttft_ms": 264.96,
+          "decode_s": 3.9663,
+          "total_s": 4.2317,
+          "prefill_tps": 332.12,
+          "decode_tps": 128.84,
+          "e2e_tps": 120.99,
+          "sha256": "36c1c0cf8c35f0b7",
+          "preview": "The user wants a design for a lock-free ring buffer for SPSC GPU-to-CPU telemetry transfer. This is a systems programming task. Let me give a thorough design wi"
+        },
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 88,
+          "completion_tokens": 512,
+          "output_chars": 2403,
+          "ttft_ms": 217.58,
+          "decode_s": 4.7343,
+          "total_s": 4.9522,
+          "prefill_tps": 404.44,
+          "decode_tps": 107.94,
+          "e2e_tps": 103.39,
+          "sha256": "f16f54cb2b250bcb",
+          "preview": "Self-contained answer: design, code, analysis. Should include: SPSC ring buffer, cache line padding, memory ordering (release store on write index, acquire load"
+        },
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 88,
+          "completion_tokens": 512,
+          "output_chars": 2299,
+          "ttft_ms": 220.96,
+          "decode_s": 4.5537,
+          "total_s": 4.7749,
+          "prefill_tps": 398.27,
+          "decode_tps": 112.22,
+          "e2e_tps": 107.23,
+          "sha256": "66d920d2492eb007",
+          "preview": "The user wants a lock-free SPSC ring buffer for GPU-to-CPU telemetry, with analysis of memory ordering, false sharing, wrap-around edge cases. This is a technic"
+        }
+      ],
+      "description": "Sampled reasoning / thinking (OpenAI SDK, temp=1.0, thinking=on)",
+      "sensors_before": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+53.0\u00b0C",
+          "junction": "+55.0\u00b0C",
+          "mem": "+52.0\u00b0C",
+          "PPT": "23.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+57.0\u00b0C",
+          "junction": "+58.0\u00b0C",
+          "mem": "+57.0\u00b0C",
+          "PPT": "28.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        }
+      },
+      "sensors_after": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+61.0\u00b0C",
+          "junction": "+69.0\u00b0C",
+          "mem": "+68.0\u00b0C",
+          "PPT": "134.00 W  (cap = 200.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+64.0\u00b0C",
+          "junction": "+67.0\u00b0C",
+          "mem": "+71.0\u00b0C",
+          "PPT": "34.00 W  (cap = 200.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        }
+      }
+    },
+    "claude_code_read_write": {
+      "runs": 3,
+      "sdk": "anthropic==2.21.0",
+      "endpoint": "/v1/messages",
+      "prompt_tokens": 3172,
+      "completion_tokens_mean": 1600,
+      "decode_tps_mean": 297.69,
+      "decode_tps_std": 28.17,
+      "decode_tps_min": 265.21,
+      "decode_tps_max": 315.4,
+      "prefill_tps_mean": 813.66,
+      "ttft_ms_mean": 3911.96,
+      "unique_shas": [
+        "2b6c1891a47bfff8"
+      ],
+      "raw_runs": [
+        {
+          "sdk": "anthropic==2.21.0",
+          "endpoint": "/v1/messages",
+          "prompt_tokens": 3172,
+          "completion_tokens": 1600,
+          "output_chars": 6459,
+          "ttft_ms": 3729.41,
+          "decode_s": 5.1173,
+          "total_s": 8.8472,
+          "prefill_tps": 850.54,
+          "decode_tps": 312.47,
+          "e2e_tps": 180.85,
+          "sha256": "2b6c1891a47bfff8",
+          "preview": "\"\"\"Asynchronous task scheduler with priority queues and backoff.\"\"\"\\n\\nfrom __future__ import annotations\\n\\nimport asyncio\\nimport heapq\\nimport logging\\nimport time\\n",
+          "ast_valid": true,
+          "edits_verified": true
+        },
+        {
+          "sdk": "anthropic==2.21.0",
+          "endpoint": "/v1/messages",
+          "prompt_tokens": 3172,
+          "completion_tokens": 1600,
+          "output_chars": 6459,
+          "ttft_ms": 3763.25,
+          "decode_s": 5.0698,
+          "total_s": 8.8334,
+          "prefill_tps": 842.89,
+          "decode_tps": 315.4,
+          "e2e_tps": 181.13,
+          "sha256": "2b6c1891a47bfff8",
+          "preview": "\"\"\"Asynchronous task scheduler with priority queues and backoff.\"\"\"\\n\\nfrom __future__ import annotations\\n\\nimport asyncio\\nimport heapq\\nimport logging\\nimport time\\n",
+          "ast_valid": true,
+          "edits_verified": true
+        },
+        {
+          "sdk": "anthropic==2.21.0",
+          "endpoint": "/v1/messages",
+          "prompt_tokens": 3172,
+          "completion_tokens": 1600,
+          "output_chars": 6459,
+          "ttft_ms": 4243.23,
+          "decode_s": 6.0293,
+          "total_s": 10.2729,
+          "prefill_tps": 747.54,
+          "decode_tps": 265.21,
+          "e2e_tps": 155.75,
+          "sha256": "2b6c1891a47bfff8",
+          "preview": "\"\"\"Asynchronous task scheduler with priority queues and backoff.\"\"\"\\n\\nfrom __future__ import annotations\\n\\nimport asyncio\\nimport heapq\\nimport logging\\nimport time\\n",
+          "ast_valid": true,
+          "edits_verified": true
+        }
+      ],
+      "all_edits_valid_python": true,
+      "description": "Claude Code Read->Write numbered-line edit (Anthropic SDK /v1/messages, G9_LOOKUP_STRIP=1)",
+      "sensors_before": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+53.0\u00b0C",
+          "junction": "+54.0\u00b0C",
+          "mem": "+52.0\u00b0C",
+          "PPT": "23.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+56.0\u00b0C",
+          "junction": "+58.0\u00b0C",
+          "mem": "+56.0\u00b0C",
+          "PPT": "27.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        }
+      },
+      "sensors_after": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "906.00 mV",
+          "edge": "+64.0\u00b0C",
+          "junction": "+68.0\u00b0C",
+          "mem": "+68.0\u00b0C",
+          "PPT": "81.00 W  (cap =  95.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "887.00 mV",
+          "edge": "+66.0\u00b0C",
+          "junction": "+70.0\u00b0C",
+          "mem": "+73.0\u00b0C",
+          "PPT": "32.00 W  (cap =  95.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        }
+      }
+    },
+    "plain_file_edit": {
+      "runs": 3,
+      "sdk": "anthropic==2.21.0",
+      "endpoint": "/v1/messages",
+      "prompt_tokens": 1923,
+      "completion_tokens_mean": 1600,
+      "decode_tps_mean": 308.59,
+      "decode_tps_std": 5.6,
+      "decode_tps_min": 302.42,
+      "decode_tps_max": 313.35,
+      "prefill_tps_mean": 937.84,
+      "ttft_ms_mean": 2050.72,
+      "unique_shas": [
+        "2b6c1891a47bfff8"
+      ],
+      "raw_runs": [
+        {
+          "sdk": "anthropic==2.21.0",
+          "endpoint": "/v1/messages",
+          "prompt_tokens": 1923,
+          "completion_tokens": 1600,
+          "output_chars": 6459,
+          "ttft_ms": 2026.7,
+          "decode_s": 5.1029,
+          "total_s": 7.13,
+          "prefill_tps": 948.83,
+          "decode_tps": 313.35,
+          "e2e_tps": 224.4,
+          "sha256": "2b6c1891a47bfff8",
+          "preview": "\"\"\"Asynchronous task scheduler with priority queues and backoff.\"\"\"\\n\\nfrom __future__ import annotations\\n\\nimport asyncio\\nimport heapq\\nimport logging\\nimport time\\n",
+          "ast_valid": true,
+          "edits_verified": true
+        },
+        {
+          "sdk": "anthropic==2.21.0",
+          "endpoint": "/v1/messages",
+          "prompt_tokens": 1923,
+          "completion_tokens": 1600,
+          "output_chars": 6459,
+          "ttft_ms": 2042.87,
+          "decode_s": 5.1581,
+          "total_s": 7.2013,
+          "prefill_tps": 941.32,
+          "decode_tps": 310.0,
+          "e2e_tps": 222.18,
+          "sha256": "2b6c1891a47bfff8",
+          "preview": "\"\"\"Asynchronous task scheduler with priority queues and backoff.\"\"\"\\n\\nfrom __future__ import annotations\\n\\nimport asyncio\\nimport heapq\\nimport logging\\nimport time\\n",
+          "ast_valid": true,
+          "edits_verified": true
+        },
+        {
+          "sdk": "anthropic==2.21.0",
+          "endpoint": "/v1/messages",
+          "prompt_tokens": 1923,
+          "completion_tokens": 1600,
+          "output_chars": 6459,
+          "ttft_ms": 2082.58,
+          "decode_s": 5.2873,
+          "total_s": 7.3703,
+          "prefill_tps": 923.37,
+          "decode_tps": 302.42,
+          "e2e_tps": 217.09,
+          "sha256": "2b6c1891a47bfff8",
+          "preview": "\"\"\"Asynchronous task scheduler with priority queues and backoff.\"\"\"\\n\\nfrom __future__ import annotations\\n\\nimport asyncio\\nimport heapq\\nimport logging\\nimport time\\n",
+          "ast_valid": true,
+          "edits_verified": true
+        }
+      ],
+      "all_edits_valid_python": true,
+      "description": "Plain unnumbered file edit (Anthropic SDK /v1/messages)",
+      "sensors_before": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+51.0\u00b0C",
+          "junction": "+53.0\u00b0C",
+          "mem": "+50.0\u00b0C",
+          "PPT": "23.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+55.0\u00b0C",
+          "junction": "+57.0\u00b0C",
+          "mem": "+55.0\u00b0C",
+          "PPT": "27.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        }
+      },
+      "sensors_after": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "906.00 mV",
+          "edge": "+64.0\u00b0C",
+          "junction": "+68.0\u00b0C",
+          "mem": "+69.0\u00b0C",
+          "PPT": "47.00 W  (cap = 135.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "887.00 mV",
+          "edge": "+66.0\u00b0C",
+          "junction": "+71.0\u00b0C",
+          "mem": "+72.0\u00b0C",
+          "PPT": "31.00 W  (cap = 135.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        }
+      }
+    },
+    "deep_ctx_16k_decode": {
+      "runs": 3,
+      "sdk": "openai==3.69.1",
+      "endpoint": "/v1/chat/completions",
+      "prompt_tokens": 18226,
+      "completion_tokens_mean": 384,
+      "decode_tps_mean": 117.04,
+      "decode_tps_std": 9.83,
+      "decode_tps_min": 109.34,
+      "decode_tps_max": 128.11,
+      "prefill_tps_mean": 690.18,
+      "ttft_ms_mean": 27107.0,
+      "unique_shas": [
+        "35ee23b4648f469f",
+        "dffc8042ab9f7432",
+        "e7758e0062f3728d"
+      ],
+      "raw_runs": [
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 18226,
+          "completion_tokens": 384,
+          "output_chars": 1583,
+          "ttft_ms": 21688.09,
+          "decode_s": 2.9895,
+          "total_s": 24.678,
+          "prefill_tps": 840.37,
+          "decode_tps": 128.11,
+          "e2e_tps": 15.56,
+          "sha256": "e7758e0062f3728d",
+          "preview": "## Technical Summary\\n\\nRuby is a high-performance LLM inference engine targeting AMD gfx906 GPUs (MI50, MI60, Radeon VII), achieving 2\u20134\u00d7 throughput over llama.c"
+        },
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 18226,
+          "completion_tokens": 384,
+          "output_chars": 1782,
+          "ttft_ms": 32164.6,
+          "decode_s": 3.3698,
+          "total_s": 35.5348,
+          "prefill_tps": 566.65,
+          "decode_tps": 113.66,
+          "e2e_tps": 10.81,
+          "sha256": "35ee23b4648f469f",
+          "preview": "## Technical Summary\\n\\n`g9-api.h` implements a stateless, CPU-side translation layer that maps Ollama (`/api/chat`, `/api/generate`) and Anthropic Messages (`/v1"
+        },
+        {
+          "sdk": "openai==3.69.1",
+          "endpoint": "/v1/chat/completions",
+          "prompt_tokens": 18226,
+          "completion_tokens": 384,
+          "output_chars": 1878,
+          "ttft_ms": 27468.32,
+          "decode_s": 3.5029,
+          "total_s": 30.9718,
+          "prefill_tps": 663.53,
+          "decode_tps": 109.34,
+          "e2e_tps": 12.4,
+          "sha256": "dffc8042ab9f7432",
+          "preview": "## Technical Summary\\n\\n`g9-api.h` implements a header-only, CPU-side API translation layer for the Ruby inference engine, converting Ollama (`/api/chat`, `/api/g"
+        }
+      ],
+      "description": "Deep context (~16K prompt) prefill + cold decode (OpenAI SDK, G9_KV_HOST=1)",
+      "sensors_before": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "912.00 mV",
+          "edge": "+50.0\u00b0C",
+          "junction": "+51.0\u00b0C",
+          "mem": "+49.0\u00b0C",
+          "PPT": "23.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "893.00 mV",
+          "edge": "+53.0\u00b0C",
+          "junction": "+55.0\u00b0C",
+          "mem": "+53.0\u00b0C",
+          "PPT": "27.00 W  (cap = 250.00 W)",
+          "sclk": "849 MHz",
+          "mclk": "945 MHz"
+        }
+      },
+      "sensors_after": {
+        "amdgpu-pci-6700": {
+          "vddgfx": "906.00 mV",
+          "edge": "+63.0\u00b0C",
+          "junction": "+67.0\u00b0C",
+          "mem": "+70.0\u00b0C",
+          "PPT": "88.00 W  (cap =  95.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        },
+        "amdgpu-pci-1900": {
+          "vddgfx": "887.00 mV",
+          "edge": "+65.0\u00b0C",
+          "junction": "+69.0\u00b0C",
+          "mem": "+74.0\u00b0C",
+          "PPT": "68.00 W  (cap =  95.00 W)",
+          "sclk": "1 GHz",
+          "mclk": "945 MHz"
+        }
+      }
+    }
+  },
+  "sensors_after_all": {
+    "amdgpu-pci-6700": {
+      "vddgfx": "906.00 mV",
+      "edge": "+63.0\u00b0C",
+      "junction": "+65.0\u00b0C",
+      "mem": "+70.0\u00b0C",
+      "PPT": "46.00 W  (cap =  95.00 W)",
+      "sclk": "1 GHz",
+      "mclk": "945 MHz"
+    },
+    "amdgpu-pci-1900": {
+      "vddgfx": "887.00 mV",
+      "edge": "+65.0\u00b0C",
+      "junction": "+69.0\u00b0C",
+      "mem": "+74.0\u00b0C",
+      "PPT": "44.00 W  (cap =  95.00 W)",
+      "sclk": "1 GHz",
+      "mclk": "945 MHz"
+    }
+  }
+}

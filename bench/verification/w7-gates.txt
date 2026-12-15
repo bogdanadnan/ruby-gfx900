@@ -1,0 +1,15 @@
+=== check-n default (G9_HC_CS=5, exercises 16-col 8+8 split + b+60) ===
+code.txt (cs5): check-n: 0 of 46 columns differ from decode() (max |diff| 0) -> PASS
+edit_src.py (cs5): check-n: 0 of 2741 columns differ from decode() (max |diff| 0) -> PASS
+=== check-n unsplit (G9_HC_CS=0, exercises native k_hcfn<16>) ===
+code.txt (cs0): check-n: 0 of 46 columns differ from decode() (max |diff| 0) -> PASS
+=== g9-api-test ===
+api: PASS required: no tool-call-root rule -> empty
+api: PASS required: an already mandatory rule -> empty
+api: PASS: 58 checks, 0 failed
+=== g9-kld 4x512 ===
+kld:   Mean KLD: 0.026472 +- 0.003219
+kld:   Same top p: 94.902 %
+kld:   PPL(ours) 5.3646  PPL(base) 5.2977  RMS dp 4.6717 %
+=== dmesg new faults ===
+dmesg_new: 0

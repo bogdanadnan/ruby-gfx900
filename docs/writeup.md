@@ -84,6 +84,7 @@ Speed numbers without parity checks are meaningless, so Wave 7 (`ced33b5`) had t
 * **Decode KLD (4×512):** `0.0265 ± 0.0032` (`94.90%` same top-1, PPL `5.365` vs `5.298` reference)
 * **45-request churn + midstream-abort stress test @ 196K ctx:** 37 completed + 8 midstream aborts, **0 greedy SHA mismatches**, **0 `rsplit` timeouts**, **0 new `dmesg` GPU faults**, `max_apc = 13.97`, temps held at 70 / 80 / 78 °C
 * **API compliance (`g9-api-test`):** `58 / 58` checks passing on `/v1/messages` (including `tool_reference`, `output_config.effort`, and `system`/`developer` roles)
+* **Independent third-party verification:** Full client-side wall-clock measurements using `llama-benchy`, official `openai` & `anthropic` Python SDKs, and ROCm/sysfs hardware snapshots are documented in [`docs/verification.md`](verification.md) with raw logs and JSONs committed under [`bench/verification/`](../bench/verification/).
 
 ---
 
@@ -92,6 +93,7 @@ Speed numbers without parity checks are meaningless, so Wave 7 (`ced33b5`) had t
 Everything—the `ruby-gfx900` fork, the `vega10_avfs_keep` kernel module, the 250 W unlock scripts, and the benchmark JSONs—is **100% free and open-source**:
 
 * **Engine fork (MIT):** [`vega-bench/ruby-gfx900`](https://github.com/vega-bench/ruby-gfx900) (forked from [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) — huge credit to G0ldd1; upstream PRs for `G9_LOOKUP_STRIP`, `eh_proj` matvecs, and `/v1/messages` are submitted back to `ruby-gfx906`)
+* **Independent Verification Report & Raw Logs:** [`docs/verification.md`](verification.md) · [`bench/verification/`](../bench/verification/) · [`bench/verify/`](../bench/verify/)
 * **MI25 250 W Unlock & Bring-Up Kit:** [`vega-bench/ruby-gfx900/mi25-kit`](https://github.com/vega-bench/ruby-gfx900/tree/gfx900-mi25/mi25-kit)
 
 ### Want This Ported to Your AMD GPU Next?
