@@ -44,9 +44,14 @@ __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * 
 // a long sum (a prefill chunk's outputs), writes and reads at the same time: k_ts_sum's blocks all write, then all read, which uses
 // one PCIe direction at a time. Here a block's waves 0 and 1 copy 4 KiB pieces of x out, each with its own flag, while waves 2
 // and 3 add the other card's pieces as their flags arrive (and once this card's wave has copied the piece: `done`).
+static __device__ __forceinline__ float ts_hf(uint32_t h) { __half_raw r; r.x = (uint16_t) h; return __half2float(__half(r)); }
+static __device__ __forceinline__ float ts_r(float a) { return __half2float(__float2half(a)); }
+static __device__ __forceinline__ uint32_t ts_h2(float a, float b) { return __builtin_bit_cast(uint32_t, __floats2half2_rn(a, b)); }
 constexpr int TSL_PC = 1024;                     // floats a piece
 constexpr size_t TSL_FLOATS = (size_t) 1 << 21;  // floats a launch (8 MiB)
-__global__ void __launch_bounds__(256) k_ts_suml(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
+// H: the pieces cross as fp16 (half the bytes) and both cards add the rounded halves, so they still hold the same sum; exact when x is
+// fp16 widened (a prefill GEMM's output).
+template <bool H> __global__ void __launch_bounds__(256) k_ts_suml(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
         int np, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
     __shared__ int done_[2];
     volatile int * done = done_;
@@ -59,11 +64,18 @@ __global__ void __launch_bounds__(256) k_ts_suml(float * __restrict__ x, float *
         float4 * xb = (float4 *) (x + (size_t) b * TSL_PC) + lane;
         float4 v[4];
         if (w < 2) {
-            float4 * o = (float4 *) (mine + (size_t) b * TSL_PC) + lane;
 #pragma unroll
             for (int i = 0; i < 4; ++i) v[i] = xb[i * 64];
+            if constexpr (H) {
+                uint4 * o = (uint4 *) (mine + (size_t) b * (TSL_PC / 2)) + lane;
 #pragma unroll
-            for (int i = 0; i < 4; ++i) o[i * 64] = v[i];
+                for (int i = 0; i < 2; ++i) o[i * 64] = make_uint4(ts_h2(v[2 * i].x, v[2 * i].y), ts_h2(v[2 * i].z, v[2 * i].w),
+                                                                   ts_h2(v[2 * i + 1].x, v[2 * i + 1].y), ts_h2(v[2 * i + 1].z, v[2 * i + 1].w));
+            } else {
+                float4 * o = (float4 *) (mine + (size_t) b * TSL_PC) + lane;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) o[i * 64] = v[i];
+            }
             __threadfence_system();
             if (lane == 0) { *(volatile int *) (f_mine + (size_t) b * TS_FS) = seq; done[pr] = k; }
         } else {
@@ -76,12 +88,25 @@ __global__ void __launch_bounds__(256) k_ts_suml(float * __restrict__ x, float *
                 }
             }
             __threadfence_system();
-            const float4 * o = (const float4 *) (other + (size_t) b * TSL_PC) + lane;
+            if constexpr (H) {
+                const uint4 * o = (const uint4 *) (other + (size_t) b * (TSL_PC / 2)) + lane;
+                uint4 u[2];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) v[i] = o[i * 64];
+                for (int i = 0; i < 2; ++i) u[i] = o[i * 64];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    v[2 * i] = make_float4(ts_hf(u[i].x), ts_hf(u[i].x >> 16), ts_hf(u[i].y), ts_hf(u[i].y >> 16));
+                    v[2 * i + 1] = make_float4(ts_hf(u[i].z), ts_hf(u[i].z >> 16), ts_hf(u[i].w), ts_hf(u[i].w >> 16));
+                }
+            } else {
+                const float4 * o = (const float4 *) (other + (size_t) b * TSL_PC) + lane;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] = o[i * 64];
+            }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float4 a = xb[i * 64];
+                float4 a = xb[i * 64];
+                if constexpr (H) a = make_float4(ts_r(a.x), ts_r(a.y), ts_r(a.z), ts_r(a.w));
                 xb[i * 64] = make_float4(a.x + v[i].x, a.y + v[i].y, a.z + v[i].z, a.w + v[i].w);
             }
         }
@@ -110,6 +135,14 @@ struct TsComm {
     float * lbuf[2] = {}, * lb[2][2] = {};
     int * lflg[2] = {}, * lf[2][2] = {};
     uint32_t seq3[2] = {0, 0};
+    // G9_TS_F16: long sums cross the bus as fp16: 1 only those of fp16 values (a prefill GEMM's outputs: the same bits), 2 a prefill chunk's FFN
+    // outputs too (the default on gfx900), 0 none
+#ifdef G9_GFX900
+    static constexpr int F16 = 2;
+#else
+    static constexpr int F16 = 0;
+#endif
+    static int f16() { static const int v = getenv("G9_TS_F16") ? atoi(getenv("G9_TS_F16")) : F16; return v; }
     static int lblk() { static const int v = getenv("G9_TS_LONG") ? atoi(getenv("G9_TS_LONG")) : 16; return v; }
 
     TsComm(int a, int b) {
@@ -158,14 +191,16 @@ struct TsComm {
         if (err) (void) hipHostFree(err);
     }
     // rank r's half of x[0, n) plus the other's, in place, on stream s of rank r's card
-    void sum(int r, float * x, size_t n, hipStream_t s) {
+    // half: cross as fp16 (long sums only)
+    void sum(int r, float * x, size_t n, hipStream_t s, bool half = false) {
         if (lbuf[0] && n >= TS_FLOATS / 2 && n % TSL_PC == 0) {
             for (size_t o = 0; o < n; o += TSL_FLOATS) {
                 const size_t m = std::min(TSL_FLOATS, n - o);
                 const uint32_t q = ++seq3[r];
                 const size_t bo = (q & 1) * TSL_FLOATS, fo = (q & 1) * LF_INTS;
-                k_ts_suml<<<(unsigned) lblk(), 256, 0, s>>>(x + o, lb[r][r] + bo, lb[r][r ^ 1] + bo, (int) (m / TSL_PC), lf[r][r] + fo, lf[r][r ^ 1] + fo,
-                                                            (int) q, derr[r], limit[r]);
+                auto * kern = half ? k_ts_suml<true> : k_ts_suml<false>;
+                kern<<<(unsigned) lblk(), 256, 0, s>>>(x + o, lb[r][r] + bo, lb[r][r ^ 1] + bo, (int) (m / TSL_PC), lf[r][r] + fo, lf[r][r ^ 1] + fo,
+                                                       (int) q, derr[r], limit[r]);
             }
             return;
         }

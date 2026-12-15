@@ -3031,6 +3031,10 @@ void Qwen35::part(int kind, bool end) {
 // the output matrices are whole, so their inputs are joined first
 // G9_RS_KO: a matrix of the heads' outputs cut by columns (its K = this card's half): each card multiplies its own heads'
 // half, the two partial outputs are summed (the same two fp32 numbers on both cards: bit-identical mirrored state)
+// t_ is a prefill GEMM's output of W: fp16 widened, so it crosses as fp16 without loss (G9_TS_F16)
+static bool rs_h16(const DevMat & W, bool gemm) {
+    return gemm && TsComm::f16() >= 1 && dq_supported(W.L.type) && W.L.K % 32 == 0 && W.L.K <= 4096 && !Gemm::int8_path(W) && !getenv("G9_GEMM_OUT");
+}
 bool Qwen35::rs_kcut(const DevMat & W, int64_t k_mine) const { return rs_ && W.L.K == k_mine; }
 void Qwen35::rs_ksum(int nt) {
     part(POTHER);
@@ -3061,7 +3065,11 @@ void Qwen35::out_gdn_f(int il, int nt) {
     if (!rs_) { mv(L(il, "ssm_out.weight"), gn_.as<float>(), c_.ssm_inner, t_.as<float>(), nt); return; }
     if (rs_kcut(M(L(il, "ssm_out.weight")), c_.ssm_inner)) {
         mv(L(il, "ssm_out.weight"), gn_.as<float>(), c_.ssm_inner, t_.as<float>(), nt);
-        rs_ksum(nt);
+        if (!rs_h16(M(L(il, "ssm_out.weight")), gemm_ && nt > mv_cols_)) { rs_ksum(nt); return; }
+        part(POTHER);
+        comm_->sum(ts_rank_, t_.as<float>(), (size_t) nt * c_.n_embd, st_, true);
+        part(PJOIN);
+        q8_src_ = nullptr;
         return;
     }
     const int KD = c_.key_dim();
@@ -3089,7 +3097,11 @@ void Qwen35::out_attn(int il, int nt) {
     if (!rs_) { mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt); return; }
     if (rs_kcut(M(L(il, "attn_output.weight")), K)) {
         mv(L(il, "attn_output.weight"), ao_.as<float>(), K, t_.as<float>(), nt);
-        rs_ksum(nt);
+        if (!rs_h16(M(L(il, "attn_output.weight")), gemm_ && nt > mv_cols_)) { rs_ksum(nt); return; }
+        part(POTHER);
+        comm_->sum(ts_rank_, t_.as<float>(), (size_t) nt * c_.n_embd, st_, true);
+        part(PJOIN);
+        q8_src_ = nullptr;
         return;
     }
     if (rs_out_i8(L(il, "attn_output.weight"), ao_.as<float>(), K, nt)) return;
@@ -3468,6 +3480,28 @@ void Qwen35::layer_moe(int il, int nt) {
             mvq8n(Sd, q8b_.p, FS / QK8, msh_.as<float>(), E, nt);
             shx = true;
         }
+    }
+    // a prefill chunk whose two partial outputs are summed below: the shared expert of half of the tokens a card (G9_RS_SHX=0: all of them
+    // on both, rank 0's used)
+    static const bool shh = !getenv("G9_RS_SHX") || atoi(getenv("G9_RS_SHX")) != 0;
+    if (!shx && fcol && shh && nt / 2 > mv_cols_) {
+        const int th = nt / 2, t0 = ts_rank_ ? th : 0, nh = ts_rank_ ? nt - th : th;
+        const std::string sgn = L(il, "ffn_gate_shexp.weight"), sun = L(il, "ffn_up_shexp.weight"), sdn = L(il, "ffn_down_shexp.weight");
+        const int FS = (int) M(sun).L.N, nf = nh * FS;
+        mvm({{sgn, fg_.as<float>()}, {sun, fu_.as<float>()}}, x + (size_t) t0 * E, E, nh);
+        if (mv_q8_glu_ok(M(sun), M(sgn))) k_silu_mul_glu<<<(nf + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), nf);   // as ffn_dense
+        else k_silu_mul<<<(nf + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fh_.as<float>(), nf);
+        mv(sdn, fh_.as<float>(), FS, msh_.as<float>(), nh);
+        for (int h = 0; h < 2; ++h) {   // the half with the shared expert, then the other card's half
+            const int a = h ? (ts_rank_ ? 0 : th) : t0, m = h ? nt - nh : nh;
+            k_moe_out<<<dim3((Er + 255) / 256, m), 256, 0, st_>>>(mdn_.as<float>(), K, Er, wts + (size_t) a * K, srow + (size_t) a * K, h ? nullptr : msh_.as<float>(), sg + a,
+                                                                 t_.as<float>() + (size_t) a * E, E);
+        }
+        part(POTHER);
+        comm_->sum(ts_rank_, t_.as<float>(), (size_t) nt * E, st_, TsComm::f16() >= 2);
+        part(PJOIN);
+        q8_src_ = nullptr;
+        return;
     }
     if (!shx) ffn_dense(il, nt, "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", msh_.as<float>());
     const int eo = rs && !fcol ? ts_rank_ * Er : 0;
