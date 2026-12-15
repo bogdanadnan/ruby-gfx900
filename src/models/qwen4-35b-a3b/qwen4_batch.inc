@@ -394,6 +394,6 @@ void Qwen35::q4_attn_col(int il, int col) {
     const int nbm = (pb + 1) / P;
     k_qsa_score<4><<<dim3((nbm + 255) / 256, 1), 256, 0, st_>>>(qiq_.as<float>(), ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, 1, pb, P,
                                                                1.0f / sqrtf((float) DI));
-    k_qsa_topk<<<1, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, pb, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_);
+    qsa_topk(1, qsc_.as<float>(), qsa_ldsc_, pb, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_, st_);
     qsa_attn_q(il, col, 0, 1);
 }

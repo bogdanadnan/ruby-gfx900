@@ -178,6 +178,133 @@ __global__ void __launch_bounds__(1024) k_qsa_topk(const float * __restrict__ sc
     }
 }
 
+// k_qsa_topk with the scores in registers: R rows of 1024 (a thread one of each), read once while the query has at most 1024 R blocks,
+// else R rows at a time, their loads issued together. The histograms count the same scores, so the KB-th largest and the
+// ties kept are k_qsa_topk's; the picks of R rows are written after one prefix sum over (row, wave) instead of two scans a row.
+// off[i]: the entries of rows < i and of row i's lower waves (c: this wave's count of each row); *tot: all of them
+template <int R>
+static __device__ __forceinline__ void qsa_scan_rows(const int (&c)[R], int (&off)[R], int (*cs)[16], int * rt, int * tot) {
+    const int t = threadIdx.x, lane = t & 63, w = __builtin_amdgcn_readfirstlane(t >> 6);
+    if (lane == 0)
+#pragma unroll
+        for (int i = 0; i < R; ++i) cs[i][w] = c[i];
+    g9_lsync();
+    // a lane a row: the counts of the waves below this one; wave 0 also the whole row's
+    int lo = 0, al = 0;
+    if (lane < R) {
+#pragma unroll 1
+        for (int k = 0; k < 16; ++k) { const int v = cs[lane][k]; lo += k < w ? v : 0; al += v; }
+        if (w == 0) rt[lane] = al;
+    }
+    g9_lsync();
+    int b = 0;
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        off[i] = b + __builtin_amdgcn_readlane(lo, i);
+        b += __builtin_amdgcn_readfirstlane(rt[i]);
+    }
+    *tot = b;
+    g9_lsync();   // cs and rt are free again
+}
+template <int R>
+__global__ void __launch_bounds__(1024) k_qsa_topk_r(const float * __restrict__ sc, int64_t ldsc, int t0, int P, int KB,
+                                                     int * __restrict__ sel, int ldsel) {
+    const CodePf<(R > 8 ? 10 : 6)> cpf_(threadIdx.x, blockIdx.x == 0);
+    __shared__ int hist[2048], wsum[16], cs[R][16], rt[R], sh_d, sh_above;
+    const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
+    const int tok = t0 + q, nv = (tok + 1) / P;
+    const float * row = sc + (int64_t) q * ldsc;
+    int * out = sel + (int64_t) q * ldsel;
+    if (t == 0) { out[KB] = min(nv, KB); out[KB + 1] = nv; out[KB + 2] = (tok + 1) % P; }
+    if (nv <= KB) { for (int j = t; j < nv; j += 1024) out[j] = j; return; }
+    const int nrow = (nv + 1023) / 1024, ng = (nrow + R - 1) / R, mine = (nv - t + 1023) / 1024;   // rows; groups of R; this thread's rows
+    uint32_t v[R];
+    auto load = [&](int g) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) v[i] = __float_as_uint(row[min((g * R + i) * 1024 + t, nv - 1)]) & 0x7fffffffu;
+    };
+    load(0);
+    uint32_t prefix = 0, mask = 0;
+    int need = KB, neq = 0;
+#pragma unroll 1
+    for (int ps = 0; ps < 3; ++ps) {
+        const int sh = ps == 0 ? 21 : ps == 1 ? 10 : 0, nb = ps == 2 ? 1024 : 2048, per = nb / 1024;
+        hist[t] = 0; hist[1024 + t] = 0;
+        __syncthreads();
+#pragma unroll 1
+        for (int g = 0; g < ng; ++g) {
+            if (ng > 1) load(g);
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                if (g * R + i < mine && (v[i] & mask) == prefix) atomicAdd(&hist[(v[i] >> sh) & (nb - 1)], 1);
+        }
+        __syncthreads();
+        // thread t owns the bins nb - per (t + 1) .. nb - per t - 1 (thread 0 the top ones); inclusive prefix over t
+        int L = 0;
+        for (int i = 0; i < per; ++i) L += hist[nb - per * (t + 1) + i];
+        int x = L;
+#pragma unroll
+        for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (lane >= o) x += y; }
+        if (lane == 63) wsum[w] = x;
+        __syncthreads();
+        int off = 0;
+        for (int i = 0; i < w; ++i) off += wsum[i];
+        const int pin = x + off, pex = pin - L;
+        if (pex < need && need <= pin) {
+            int c = pex;
+            for (int b = nb - per * t - 1; b >= nb - per * (t + 1); --b) {
+                if (c + hist[b] >= need) { sh_d = b; sh_above = c; break; }
+                c += hist[b];
+            }
+        }
+        __syncthreads();
+        const int d = sh_d;
+        need -= sh_above;
+        neq = hist[d];
+        prefix |= (uint32_t) d << sh;
+        mask |= (uint32_t) (nb - 1) << sh;
+        __syncthreads();
+    }
+    // every larger score and the last `need` of the neq equal ones, in block order
+    const int skip = __builtin_amdgcn_readfirstlane(neq - need);   // the first of the ties left out
+    int base = 0, ebase = 0;
+#pragma unroll 1
+    for (int g = 0; g < ng; ++g) {
+        if (ng > 1) load(g);
+        unsigned long long tk[R];
+        int c[R], off[R], tot;
+        if (skip > 0) {   // ties are cut: number them first
+            unsigned long long eq[R];
+#pragma unroll
+            for (int i = 0; i < R; ++i) { eq[i] = __ballot(g * R + i < mine && v[i] == prefix); c[i] = __popcll(eq[i]); }
+            qsa_scan_rows<R>(c, off, cs, rt, &tot);
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+                tk[i] = __ballot(g * R + i < mine && (v[i] > prefix || (v[i] == prefix && ebase + off[i] + (int) __popcll(eq[i] & ((1ull << lane) - 1ull)) >= skip)));
+            ebase += tot;
+        } else {
+#pragma unroll
+            for (int i = 0; i < R; ++i) tk[i] = __ballot(g * R + i < mine && v[i] >= prefix);
+        }
+#pragma unroll
+        for (int i = 0; i < R; ++i) c[i] = __popcll(tk[i]);
+        qsa_scan_rows<R>(c, off, cs, rt, &tot);
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+            if (tk[i] >> lane & 1ull) out[base + off[i] + (int) __popcll(tk[i] & ((1ull << lane) - 1ull))] = (g * R + i) * 1024 + t;
+        base += tot;
+    }
+}
+// G9_QSA_TK=0: k_qsa_topk
+static void qsa_topk(int nq, const float * sc, int64_t ldsc, int t0, int P, int KB, int * sel, int ldsel, hipStream_t s) {
+    static const bool on = !getenv("G9_QSA_TK") || atoi(getenv("G9_QSA_TK")) != 0;
+    const int rows = ((t0 + nq) / P + 1023) / 1024;   // of the last query, which sees the most blocks
+    if (!on) k_qsa_topk<<<nq, 1024, 0, s>>>(sc, ldsc, t0, P, KB, sel, ldsel);
+    else if (rows <= 4) k_qsa_topk_r<4><<<nq, 1024, 0, s>>>(sc, ldsc, t0, P, KB, sel, ldsel);
+    else if (rows <= 8) k_qsa_topk_r<8><<<nq, 1024, 0, s>>>(sc, ldsc, t0, P, KB, sel, ldsel);
+    else k_qsa_topk_r<16><<<nq, 1024, 0, s>>>(sc, ldsc, t0, P, KB, sel, ldsel);
+}
+
 // split attention over a query's selected cells (k_attn_split's step of 32 keys, one step a chunk): block (kv head,
 // chunk, query). Cell c of the list: entry c / 4 (a picked block, or the tail block for its first ntail cells), member
 // c % 4. Row of block id: map null (in VRAM): id; else (host KV) id >= hcb: the ring (id % Wb), else the cache slot Wb +
@@ -700,7 +827,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
         else
             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        k_qsa_topk<<<ng, 1024, 0, st_>>>(qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_);
+        qsa_topk(ng, qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_, st_);
     }
     qsa_attn_q(il, s0 + a0, 0, na);
     }
