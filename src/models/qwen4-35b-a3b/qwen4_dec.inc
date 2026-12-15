@@ -290,6 +290,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
     constexpr int ks = 4 * m;
     constexpr int NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m);
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
+    const uint32_t cpf = g9_code_pf<10>(blockIdx.x * 256 + tid);
     // G9_HCF_TS (debug): per-block phase ticks, null: off
     unsigned long long tp_ = hts && tid == 0 ? wall_clock64() : 0;
 #define HCF_TS(ph) if (hts && tid == 0) { const unsigned long long n_ = wall_clock64(); hts[blockIdx.x * 8 + (ph)] += n_ - tp_; tp_ = n_; }
@@ -322,7 +323,12 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
 #pragma unroll
             for (int i = 0; i < NI; ++i) {
                 const int js = p * 4 + wave + i * 4 * m;
+#if G9_HCF_XF   // no branch around a load (a superblock past the end: the last one, not used below): where paths with
+                // different load counts meet, LLVM waits for every load, and the norm waited for all the weights
+                q8v4_load(base + (size_t) (s * NSB + (js < NSB ? js : NSB - 1)) * 17 * 256, lane, wv[i]);
+#else
                 if (js < NSB) q8v4_load(base + (size_t) (s * NSB + js) * 17 * 256, lane, wv[i]);
+#endif
             }
         }
 #if G9_HCF_ROLL && !G9_HCF_XF
@@ -333,6 +339,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
             for (int j = 0; j < Q4_RK / 64; ++j) q8v4_load(base + (size_t) j * 17 * 256, lane, wu[j]);
         }
 #endif
+        g9_code_pf_done(cpf);
         __shared__ block_q8_1 yq[Q4_E / 32];
         __shared__ float red[4][64];
 #if G9_HCF_XF
@@ -355,7 +362,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
         float ss = 0.0f;
 #pragma unroll
         for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
-        ss = block_sum<256>(ss, sh);
+        ss = g9_block_sum256(ss, sh);
         const float sc = rsqrtf(ss / Q4_E + eps);
         if (bx == 0 && p == 0 && tid == 0) scb[s] = sc;
         {
@@ -364,7 +371,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
             for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
             q8_1_store8(y, yq, tid);
         }
-        __syncthreads();
+        g9_lsync();
         HCF_TS(0)
         float acc = 0.0f;
 #if G9_HCF_ROLL
@@ -386,7 +393,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
         }
 #endif
         red[wave][lane] = acc;
-        __syncthreads();
+        g9_lsync();
         if (wave == 0) {
             const float a = ((red[0][lane] + red[1][lane]) + red[2][lane]) + red[3][lane];
             const int row = bx * 64 + lane;
@@ -445,7 +452,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
                 inj_new[tid] = ci * (1.0f / (float) Q4_HC);
             }
         }
-        __syncthreads();
+        g9_lsync();
         HCF_TS(3)
         float g = 0.0f;
 #if G9_HCF_ROLL
@@ -468,7 +475,7 @@ __global__ void __launch_bounds__(256) k_q4_hcf(const uint8_t * __restrict__ Wd,
         }
         const float xn = __hip_atomic_load(scb + s, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) * x * wc;
         gs[s][lane] = xn * (1.0f / (1.0f + expf(-g)));
-        __syncthreads();
+        g9_lsync();
         if (s == 0) {
             float a = 0.0f;
 #pragma unroll

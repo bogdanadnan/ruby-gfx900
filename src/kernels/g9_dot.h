@@ -76,3 +76,87 @@ static __device__ __forceinline__ float g9_fdot2(V a, V b, float c, bool clamp) 
     return __builtin_fmaf((float) x.y, (float) y.y, __builtin_fmaf((float) x.x, (float) y.x, c));
 #endif
 }
+
+// g9_code_pf (gfx900): the running kernel's next KB KiB of code read as data, one 64-byte line a lane (ln: the lane's line,
+// any number). Vega 10 has no instruction prefetch, and an instruction cache miss goes to HBM (the fetch does not leave the
+// line in L2): 0.14 us a cold 64-byte line, measured with the instruction cache evicted, against 0.02 us of execution. A
+// line that a data load has brought to L2 costs 0.05 us: 32 KB of straight-line code 72 -> 22 us. The kernels here run
+// their code once a launch and evict each other, so most of their lines are cold. Returns the word read: hand it to
+// g9_code_pf_done where the wave waits for loads anyway (an unused load would be dropped). KB must not pass the kernel's
+// end (the last kernel of the code object may be followed by unmapped memory).
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx900__) && !defined(G9_NO_CODE_PF)
+#define G9_CODE_PF 1
+#else
+#define G9_CODE_PF 0
+#endif
+template <int KB> static __device__ __forceinline__ uint32_t g9_code_pf(unsigned ln) {
+#if G9_CODE_PF
+    uint64_t pc;
+    asm volatile("s_getpc_b64 %0" : "=s"(pc));
+    // a global load: with a FLAT one pending (an integer's plain pointer cast) LLVM drains every load at the next wait
+    return ((const __attribute__((address_space(1))) uint32_t *) (pc & ~63ull))[(size_t) (ln % (KB * 16u)) * 16];
+#else
+    (void) ln; return 0u;
+#endif
+}
+static __device__ __forceinline__ void g9_code_pf_done(uint32_t v) {
+#if G9_CODE_PF
+    asm volatile("" : : "v"(v));
+#else
+    (void) v;
+#endif
+}
+
+// g9_lsync (gfx900): __syncthreads() for data the block passes through LDS only; global loads stay in flight across it.
+// Vega 10 has no back-off barrier, so LLVM puts s_waitcnt 0 (every outstanding load, the weights too) before each
+// s_barrier. That wait is there for memory faults only: a wave may sit at s_barrier with loads outstanding. LDS writes are
+// done at lgkmcnt(0). Not for global memory another thread of the block wrote or will read.
+static __device__ __forceinline__ void g9_lsync() {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx900__) && !defined(G9_NO_LSYNC)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" : : : "memory");
+#else
+    __syncthreads();
+#endif
+}
+// for (o = 32 .. 1) v += __shfl_xor(v, o, 64), bit for bit, every lane active. __shfl_xor is a ds_bpermute, an LDS round trip
+// (70+ clocks) the next step waits for. Only o = 32 needs it: 16 is a ds_swizzle, 8 .. 1 are DPP moves. row_ror 8 is xor 8;
+// row_ror 4 differs from xor 4 by bit 3 at most, and after the o = 8 step lanes i and i ^ 8 hold the same value.
+template <int CTRL> static __device__ __forceinline__ float g9_dppf(float v) {
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), CTRL, 0xf, 0xf, false));
+}
+static __device__ __forceinline__ float g9_sum64(float v) {
+    v += __shfl_xor(v, 32, 64);
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+    v += g9_dppf<0x128>(v);
+    v += g9_dppf<0x124>(v);
+    v += g9_dppf<0x4E>(v);
+    v += g9_dppf<0xB1>(v);
+    return v;
+}
+// the wave's maximum (order free), every lane active
+static __device__ __forceinline__ float g9_max64(float v) {
+    v = fmaxf(v, g9_dppf<0xB1>(v));
+    v = fmaxf(v, g9_dppf<0x4E>(v));
+    v = fmaxf(v, g9_dppf<0x124>(v));
+    v = fmaxf(v, g9_dppf<0x128>(v));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F)));
+#if defined(__HIP_DEVICE_COMPILE__)
+    float a, b;   // the halves' maxima
+    asm("v_readlane_b32 %0, %1, 0" : "=s"(a) : "v"(v));
+    asm("v_readlane_b32 %0, %1, 32" : "=s"(b) : "v"(v));
+    return fmaxf(a, b);
+#else
+    return v;
+#endif
+}
+// block_sum<256> (qwen35.hip) with g9_lsync: the same sums in the same order
+static __device__ __forceinline__ float g9_block_sum256(float v, float * sh) {
+    v = g9_sum64(v);
+    const int w = threadIdx.x / 64, l = threadIdx.x % 64;
+    g9_lsync();
+    if (l == 0) sh[w] = v;
+    g9_lsync();
+    v = 0.0f;
+    for (int i = 0; i < 4; ++i) v += sh[i];
+    return v;
+}

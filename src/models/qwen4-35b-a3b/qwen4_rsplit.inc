@@ -160,6 +160,7 @@ static __device__ __forceinline__ float q6k_blk_r(uint32_t (&w)[53], const int *
 template <ggml_type TG, ggml_type TD>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int seq) {
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
+    const uint32_t cpf = g9_code_pf<28>(b * 64 + tid);
     unsigned long long tp_ = A.ts && tid == 0 ? wall_clock64() : 0;
     const unsigned tok = gen;   // this launch's flag value (gen grows by 3 a launch)
     // ---- router logits: a wave a row, all columns (the weights read once)
@@ -168,30 +169,38 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         float4 a4[Q4_E / 256];
 #pragma unroll
         for (int k = 0; k < Q4_E / 256; ++k) a4[k] = w4[k * 64 + lane];
-        for (int t = 0; t < C; ++t) {
-            const float4 * x4 = (const float4 *) (A.x + (size_t) t * Q4_E);
-            float4 b4[Q4_E / 256];
+        float4 b4[Q4_E / 256], c4[Q4_E / 256];
 #pragma unroll
-            for (int k = 0; k < Q4_E / 256; ++k) b4[k] = x4[k * 64 + lane];
+        for (int k = 0; k < Q4_E / 256; ++k) b4[k] = ((const float4 *) A.x)[k * 64 + lane];
+        for (int t = 0; t < C; ++t) {
+            if (t + 1 < C) {   // the next column's x, in flight during this column's sum
+                const float4 * x4 = (const float4 *) (A.x + (size_t) (t + 1) * Q4_E);
+#pragma unroll
+                for (int k = 0; k < Q4_E / 256; ++k) c4[k] = x4[k * 64 + lane];
+            }
             float a = 0.0f;
 #pragma unroll
             for (int k = 0; k < Q4_E / 256; ++k) { a += a4[k].x * b4[k].x; a += a4[k].y * b4[k].y; a += a4[k].z * b4[k].z; a += a4[k].w * b4[k].w; }
+            a = g9_sum64(a);
 #pragma unroll
-            for (int o = 32; o > 0; o >>= 1) a += __shfl_xor(a, o, 64);
+            for (int k = 0; k < Q4_E / 256; ++k) b4[k] = c4[k];
             if (lane == 0) { if (n < NE) A.lg[t * NE + n] = a; else A.sg[t] = 1.0f / (1.0f + expf(-a)); }
         }
     }
+    g9_code_pf_done(cpf);
     RS_TS(0)
     gbar(A, gen++);
     RS_TS(1)
     // ---- route: block t picks column t's experts (k_q4_router's selection)
     if (b < C) {
-        __shared__ float sh[9], pv[256];
+        __shared__ float sh[12], pv[256];   // sh: 4 maxima, then g9_block_sum256's 8 (every wave writes one)
         const int t = b, e = tid;
         const float l = e < NE ? A.lg[t * NE + e] : -INFINITY;
-        const float mx = block_max<256>(l, sh), ex = e < NE ? expf(l - mx) : 0.0f, p = ex * (1.0f / block_sum<256>(ex, sh));
+        if (wave < 4) sh[wave] = g9_max64(l);   // block_max<256>
+        g9_lsync();
+        const float mx = fmaxf(fmaxf(sh[0], sh[1]), fmaxf(sh[2], sh[3])), ex = e < NE ? expf(l - mx) : 0.0f, p = ex * (1.0f / g9_block_sum256(ex, sh + 4));
         if (e < 256) pv[e] = p;
-        __syncthreads();
+        g9_lsync();
         if (e < 64) {
             float kv[4];
 #pragma unroll
@@ -202,9 +211,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 float bv = kv[0]; int bj = 0;
 #pragma unroll
                 for (int j = 1; j < 4; ++j) if (kv[j] > bv) { bv = kv[j]; bj = j; }
-                float m = bv;
-#pragma unroll
-                for (int o = 32; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 64));
+                const float m = g9_max64(bv);
                 int bi = 0x7fffffff;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {

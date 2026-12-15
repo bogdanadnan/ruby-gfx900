@@ -44,6 +44,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         const HcCs X) {
     constexpr int m = 3, ks = 12, NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m), NY = Q4_RK / 32 * 9;
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, b = blockIdx.x;
+    const uint32_t cpf = g9_code_pf<17>(b * 256 + tid);
     const int bx = b % 5, by = b / 5, s = by / m, p = by % m;
     uint32_t wv[NI][17];
     const uint8_t * base = Wd + (size_t) bx * rg_bytes;
@@ -60,7 +61,11 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
     __builtin_amdgcn_sched_barrier(0);
 #endif
 #pragma unroll
-    for (int i = 0; i < NI; ++i) { const int js = p * 4 + wave + i * 4 * m; if (js < NSB) q8v4_load(base + (size_t) (s * NSB + js) * 17 * 256, lane, wv[i]); }
+    for (int i = 0; i < NI; ++i) {   // no branch around a load with G9_HCF_XF, as k_q4_hcf
+        const int js = p * 4 + wave + i * 4 * m;
+        if (G9_HCF_XF || js < NSB) q8v4_load(base + (size_t) (s * NSB + (js < NSB ? js : NSB - 1)) * 17 * 256, lane, wv[i]);
+    }
+    g9_code_pf_done(cpf);
     if (nb) {
         __shared__ float sh[4];
         const int c = hs, t = ht;
@@ -84,7 +89,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         float ss = 0.0f;
 #pragma unroll
         for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
-        ss = block_sum<256>(ss, sh);
+        ss = g9_block_sum256(ss, sh);
         const float sc = rsqrtf(ss / Q4_E + eps);
         if (tid == 0) scb[t * Q4_HC + c] = sc;
         float y[8];
@@ -140,7 +145,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
             float ss = 0.0f;
 #pragma unroll
             for (int k = 0; k < 8; ++k) ss += v[k] * v[k];
-            ss = block_sum<256>(ss, sh2);
+            ss = g9_block_sum256(ss, sh2);
             const float sc = rsqrtf(ss / Q4_E + eps);
             if (tid == 0) scb[t * Q4_HC + c] = sc;
             float y[8];
@@ -157,7 +162,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
             const int t = k / (NI * 18), i = k / 18 % NI, js = p * 4 + wave + i * 4 * m;
             if (js < NSB) yl[t][wave][i][k % 18] = ((const int *) (yq + ((int64_t) t * Q4_HC + s) * (Q4_E / 32) + 2 * js))[k % 18];
         }
-        __syncthreads();
+        g9_lsync();
 #if G9_HCF_ROLL
 #pragma unroll 1   // gfx900: one copy of a column's dots (instruction fetch); each column's sum in the same order
 #else
@@ -169,7 +174,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
             for (int i = 0; i < NI; ++i) if (p * 4 + wave + i * 4 * m < NSB) q8v4_dot(wv[i], yl[t][wave][i], acc);
             red[t][wave][lane] = acc;
         }
-        __syncthreads();
+        g9_lsync();
         const int row = bx * 64 + lane;
         if (row < NL) for (int t = wave; t < NT; t += 4) part[by * ps + (int64_t) t * NL + row] = ((red[t][0][lane] + red[t][1][lane]) + red[t][2][lane]) + red[t][3][lane];
     }
@@ -223,7 +228,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
 #pragma unroll
     for (int t = 0; t < NT; ++t) sc[t] = scb[t * Q4_HC + wave];
     __shared__ float gs[NT][Q4_HC][64];
-    __syncthreads();
+    g9_lsync();
 #if G9_HCF_ROLL
     // gfx900: one copy of a column's dots, column t's x / sc moved into slot 0 a trip (register arrays stay static)
 #pragma unroll 1
@@ -246,7 +251,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         gs[t][wave][lane] = xn * (1.0f / (1.0f + expf(-g)));
     }
 #endif
-    __syncthreads();
+    g9_lsync();
     for (int t = wave; t < NT; t += 4) {
         float a = 0.0f;
 #pragma unroll
