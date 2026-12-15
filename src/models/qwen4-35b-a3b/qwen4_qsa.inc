@@ -506,7 +506,29 @@ __global__ void k_kvh_drop(int * __restrict__ map, int * __restrict__ rev, int S
     if (id >= b0) { map[id] = -1; rev[s] = -1; }
 }
 
+// blocks [j0, j1) are in the cache slots of their own number
+__global__ void k_kvh_ident(int * __restrict__ map, int * __restrict__ rev, int j0, int j1) {
+    const int j = j0 + blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < j1) { map[j] = j; rev[j] = j; }
+}
+
 // ---------------------------------------------------------------- host side
+
+// Host KV, the blocks below hc_ all in VRAM (G9_KVH_ID=0: off): while hc_ / P <= S, kvh_flush copies the rows it sends to the host into the
+// cache slots too, block id in slot id, so every selected block is there and a step needs neither k_kvh_prep nor k_kvh_fill (nor a
+// prompt group its wait for the overflow flag). Past S blocks the slots are k_kvh_prep's, from this full state on, until the
+// sequence is cut to 0. By a slot state's first block map (kvh_swap moves it with the rest); absent: holds (an empty cache).
+static bool kvh_id_on() { static const bool on = !getenv("G9_KVH_ID") || atoi(getenv("G9_KVH_ID")) != 0; return on; }
+static std::mutex kvh_id_mu_;
+static std::unordered_map<const void *, bool> kvh_id_;
+static const void * kvh_id_key(const std::vector<DevBuf> & m) { for (auto & b : m) if (b.p) return b.p; return nullptr; }
+static bool kvh_id(const std::vector<DevBuf> & m) {
+    if (!kvh_id_on()) return false;
+    std::lock_guard<std::mutex> l(kvh_id_mu_);
+    auto it = kvh_id_.find(kvh_id_key(m));
+    return it == kvh_id_.end() || it->second;
+}
+static void kvh_id_set(const std::vector<DevBuf> & m, bool v) { std::lock_guard<std::mutex> l(kvh_id_mu_); kvh_id_[kvh_id_key(m)] = v; }
 
 bool Qwen35::qsa_kv_host_env() { const char * e = getenv("G9_KV_HOST"); return e && atoi(e) != 0; }
 
@@ -631,6 +653,7 @@ size_t Qwen35::kvh_alloc(int n_ctx) {
         G9_CK(hipMemset(krev_[il].p, 0xff, krev_[il].n));
         G9_CK(hipMemset(kstamp_[il].p, 0xff, kstamp_[il].n));
     }
+    kvh_id_set(kmap_, true);
     return host;
 }
 
@@ -656,6 +679,7 @@ void Qwen35::qsa_free() {
 void Qwen35::kvh_reset() {
     if (!kvh_) return;
     hc_ = 0;
+    kvh_id_set(kmap_, true);
     for (size_t il = 0; il < kmap_.size(); ++il) {
         if (!kmap_[il].p) continue;
         hipStream_t s = lst((int) il);
@@ -677,12 +701,20 @@ void Qwen35::kvh_flush() {
     const size_t rowb = (size_t) c_.n_head_kv * kv_rb_, ib = (size_t) c_.idx_dim * 2;
     while (n_past_ - hc_ >= qsa_H_ + QSA_LAG) {
         const size_t r = (size_t) (hc_ % qsa_W_);
+        const int P = c_.idx_pool;
+        const bool held = kvh_id(kmap_), id = held && (hc_ + qsa_H_) / P <= qsa_S_;
+        if (held && !id) kvh_id_set(kmap_, false);
         for (size_t il = 0; il < kv_k_.size(); ++il) {
             if (!hk_[il]) continue;
             hipStream_t s = lst((int) il);
             G9_CK(hipMemcpyAsync(hk_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_k_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, s));
             G9_CK(hipMemcpyAsync(hv_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_v_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, s));
             G9_CK(hipMemcpyAsync(hik_[il] + (size_t) hc_ * ib, (uint8_t *) ik_[il].p + r * ib, (size_t) qsa_H_ * ib, hipMemcpyDeviceToHost, s));
+            if (!id) continue;
+            DevScope ds(split_ ? owner((int) il) : -1);
+            for (auto * b : {&kv_k_[il], &kv_v_[il]})   // slot s: rows W + P s ..
+                G9_CK(hipMemcpyAsync((uint8_t *) b->p + (size_t) (qsa_W_ + hc_) * rowb, (uint8_t *) b->p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToDevice, s));
+            k_kvh_ident<<<(qsa_H_ / P + 255) / 256, 256, 0, s>>>(kmap_[il].as<int>(), krev_[il].as<int>(), hc_ / P, (hc_ + qsa_H_) / P);
         }
         hc_ += qsa_H_;
     }
@@ -711,6 +743,7 @@ void Qwen35::kvh_rewind(int n) {
         k_kvh_drop<<<(qsa_S_ + 255) / 256, 256, 0, s>>>(kmap_[il].as<int>(), krev_[il].as<int>(), qsa_S_, hn / c_.idx_pool);
     }
     hc_ = hn;
+    if (hn == 0) kvh_id_set(kmap_, true);   // k_kvh_drop emptied the slots
     sync_both();
 }
 
@@ -727,11 +760,13 @@ void Qwen35::qsa_bench_depth(int n) {
     }
     kvh_reset();
     hc_ = std::max(0, (n - QSA_LAG) / qsa_H_ * qsa_H_);
+    if (hc_) kvh_id_set(kmap_, false);
 }
 
 // host KV: the selected blocks of queries [a, a + n) of the current group into the cache. False: more distinct blocks
 // than slots (nothing changed; the caller splits the queries). Checked on the host only when it can happen.
 bool Qwen35::kvh_get(int il, int a, int n) {
+    if (kvh_id(kmap_)) return true;
     const int KB = qsa_kb_, MM = qsa_group() * KB;
     const int * sel = qsel_.as<int>() + (size_t) a * qsa_ldsel_;
     ++kstep_;
