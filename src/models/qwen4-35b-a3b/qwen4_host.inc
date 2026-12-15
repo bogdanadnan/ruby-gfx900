@@ -57,9 +57,64 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                              else { Q4_HC_CASE(M_, 1) } break;
         // G9_HC_P=2: nt > 1 columns side by side, 2 a block (k_q4_hcdown_p / k_q4_hcup_p; each column's numbers are C = 1's)
         static const int hp = getenv("G9_HC_P") ? atoi(getenv("G9_HC_P")) : 0;
+        // G9_HC_W (gfx900 default: 4): up to this many columns on a card k_hcw (two groups of waves a block); 0: k_q4_hcf / k_hcfn
+        static const int hcw = getenv("G9_HC_W") ? atoi(getenv("G9_HC_W")) : [] {
+            int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
+            return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 4 : 0;
+        }();
+        // the launch for n columns from c0, X: the column split (off: {}); G9_HCF_TS (debug): times since each block's start
+        auto run_w = [&](int n, int c0, const HcCs & X) {
+            HcwArgs A{};
+            A.Wd = Wd.mat(0); A.Wu = Wu.mat(0); A.rg = Wd.L.rg_bytes; A.rgu = Wu.L.rg_bytes;
+            A.R = R + (size_t) c0 * Q4_HC * E; A.bo = bo ? bo + (size_t) c0 * E : nullptr; A.inj = io + (size_t) c0 * Q4_HC; A.inj_new = inn + (size_t) c0 * Q4_HC;
+            A.w = nw; A.part = hl; A.ps = (int64_t) n * NL; A.NL = NL; A.scb = sc; A.eps = c.eps; A.xo = xo + (size_t) c0 * E; A.qo = qo + (size_t) c0 * (E / 32);
+            static const bool ton = getenv("G9_HCF_TS") != nullptr;
+            static const long tev = ton && atoi(getenv("G9_HCF_TS")) > 1 ? atoi(getenv("G9_HCF_TS")) : 8000;
+            static unsigned long long * tb[16][2][5] = {};
+            static long tn[16][2][5] = {};
+            const bool tsn = ton && ts_dev_ < 16;
+            auto & tbp = tb[ts_dev_ & 15][X.on ? 1 : 0][n];
+            auto & tnp = tn[ts_dev_ & 15][X.on ? 1 : 0][n];
+            if (tsn) {
+                if (!tbp) { G9_CK(hipMalloc((void **) &tbp, 64 * 16 * 8)); G9_CK(hipMemsetAsync(tbp, 0, 64 * 16 * 8, st_)); }
+                A.ts = tbp;
+            }
+            switch (n) {
+                case 1: k_hcw<1><<<60, 512, 0, st_>>>(A, X); break;
+                case 2: k_hcw<2><<<60, 512, 0, st_>>>(A, X); break;
+                case 3: k_hcw<3><<<60, 512, 0, st_>>>(A, X); break;
+                default: k_hcw<4><<<60, 512, 0, st_>>>(A, X);
+            }
+            if (tsn && ++tnp % tev == 0) {
+                unsigned long long hh[64 * 16];
+                G9_CK(hipStreamSynchronize(st_));
+                G9_CK(hipMemcpy(hh, tbp, sizeof hh, hipMemcpyDeviceToHost));
+                G9_CK(hipMemsetAsync(tbp, 0, sizeof hh, st_));
+                int khz = 0; G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ts_dev_));
+                const double us = 1e3 / khz;
+                static const char * nm[16] = {"yl", "down", "arrive", "grid", "lo", "end", "swap", "", "u.norm", "u.yu", "u.dots", "", "", "", "", ""};
+                std::string l;
+                for (int k = 0; k < 15; ++k) {
+                    if (!*nm[k]) continue;
+                    double mx = 0, sm = 0, mn = 1e30; int nb = 0;
+                    for (int bb = 0; bb < 60; ++bb) {
+                        if (!hh[bb * 16 + 15] || !hh[bb * 16 + k]) continue;
+                        const double v = hh[bb * 16 + k] * us / hh[bb * 16 + 15]; mx = std::max(mx, v); mn = std::min(mn, v); sm += v; ++nb;
+                    }
+                    char cb[96]; snprintf(cb, 96, " %s %.1f/%.1f/%.1f", nm[k], nb ? mn : 0, nb ? sm / nb : 0, mx); l += cb;
+                }
+                fprintf(stderr, "hcw-ts dev %d nt %d split %d, %llu calls (us since the block's start, min/mean/max over blocks):%s\n", ts_dev_, n, X.on, hh[15], l.c_str());
+            }
+        };
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
         // one card only (layer split and tensor split keep the two launches: not tested with k_q4_hcf)
         if (hf && !card_shared && nt == 1 && m == 3 && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+            if (hcw >= 1 && inject && Wd.L.n_rg == 5) {
+                run_w(1, 0, HcCs{});
+                hinj_p_ ^= 1;
+                q8_src_ = xn_.as<float>();
+                return;
+            }
             // G9_HCF_TS (debug): per-block phase times, printed every 8000 calls a card
             static const bool hts_on = getenv("G9_HCF_TS") != nullptr;
             static unsigned long long * htb[16] = {};
@@ -117,6 +172,12 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     X.R = R; X.bo = bo; X.inj = io; X.xo = xo; X.qo = qo; X.inj_new = inn;
                     X.mine = CM.rb[r][r]; X.other = CM.rb[r][r ^ 1]; X.fm = CM.rf[r][r]; X.fo = CM.rf[r][r ^ 1];
                     X.err = CM.derr[r]; X.lim = CM.limit[r];
+                }
+                if (nr <= hcw && nr <= 4 && X.np <= 7) {
+                    run_w(nr, c0, X);
+                    hinj_p_ ^= 1;
+                    q8_src_ = xn_.as<float>();
+                    return;
                 }
                 float * Rc = R + (size_t) c0 * Q4_HC * E;
                 const float * boc = bo ? bo + (size_t) c0 * E : nullptr;

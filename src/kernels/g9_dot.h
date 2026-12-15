@@ -177,6 +177,16 @@ static __device__ __forceinline__ uint32_t g9_pkmad(uint32_t w, uint32_t y, uint
     return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, w) * __builtin_bit_cast(g9_us2, y) + __builtin_bit_cast(g9_us2, c)));
 #endif
 }
+// the same with y in a vector register
+static __device__ __forceinline__ uint32_t g9_pkmadv(uint32_t w, uint32_t y, uint32_t c) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t r;
+    asm("v_pk_mad_u16 %0, %1, %2, %3" : "=v"(r) : "v"(w), "v"(y), "v"(c));
+    return r;
+#else
+    return __builtin_bit_cast(uint32_t, (g9_us2) (__builtin_bit_cast(g9_us2, w) * __builtin_bit_cast(g9_us2, y) + __builtin_bit_cast(g9_us2, c)));
+#endif
+}
 static __device__ __forceinline__ uint32_t g9_pkmul(uint32_t w, uint32_t y) {
 #if defined(__HIP_DEVICE_COMPILE__)
     uint32_t r;
