@@ -62,6 +62,11 @@ foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dg
         list(APPEND G9_SOURCES ${f})
     endif()
 endforeach()
+# gfx900 only: matvecs without v_dot4 (mv_gfx900.hip), called where G9_GFX900 is defined
+if (CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900" OR CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900;gfx900")
+    set(G9_GFX900 ON)
+    list(APPEND G9_SOURCES src/kernels/mv_gfx900.hip)
+endif()
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
 target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/qwen3-embed src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
@@ -74,6 +79,10 @@ set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-c
 # (g9-gen --check-n: 49 of 51 columns differed); no contraction in the model kernels either
 if (CMAKE_HIP_ARCHITECTURES MATCHES "gfx900")
     set_source_files_properties(src/models/qwen3.8-27b/qwen35.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
+if (G9_GFX900)
+    target_compile_definitions(g9core PRIVATE G9_GFX900)
+    set_source_files_properties(src/kernels/mv_gfx900.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fopenmp")   # -fopenmp: lm9_pack
 endif()
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)

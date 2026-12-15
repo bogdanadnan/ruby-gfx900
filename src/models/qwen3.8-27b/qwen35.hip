@@ -2416,6 +2416,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             return far_layer(t);
         }, true, cut, ts_rank_);
     if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
+    lm9_load(o.share);
     for (int d : {dev_far_, -1}) {
         if (d >= 0 && !split_) continue;
         DevScope ds(d);
@@ -2665,6 +2666,7 @@ void Qwen35::swap_side() {
     std::swap(st_, alt_st_);
     std::swap(gemm_, alt_gemm_);
     std::swap(q4_pool_pos_, q4_pool_pos_alt_);
+    std::swap(m9_, m9_alt_);
     for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], alt_[i]);
     q8_src_ = nullptr;
     if (img_pos_) img_pos_ = (const int *) posb_.p;   // an image chunk: this card's copy of its positions
@@ -2833,7 +2835,63 @@ void Qwen35::norm_q8(const float * add, const float * w, int nt) {
     q8_src_ = xn_.as<float>();
 }
 
+// gfx900: mv_gfx900.hip's launches, each bit-identical to the ones it stands for. G9_MV9, a mask (A/B), default all: 1 Q8_0 matvecs,
+// 2 an attention layer's matrices in one launch, 4 the row split's lm head, 8 BF16 matvecs
+#ifdef G9_GFX900
+static int mv9_mask() { static const int m = getenv("G9_MV9") ? atoi(getenv("G9_MV9")) : 15; return m; }
+// one matrix a launch: from 3 columns (fewer row groups than compute units) or 5 on; below, mv_q8 is as fast (the activations unpacked: 3 us)
+static bool mv9_q8_on(const DevMat & W, int nt) { return (mv9_mask() & 1) && nt >= (W.L.n_rg < 64 ? 3 : 5) && nt <= MV9_COLS && mv9_ok_q8(W); }
+
+// the lm head's ROW rows -> lm9_pack's layout, in place (the same size)
+void Qwen35::lm9_load(const Qwen35 * share) {
+    if (!rs_ || !(mv9_mask() & 4)) return;
+    if (share) { lm9_ = share->lm9_; return; }
+    const DevMat & W = M(f_.find("output.weight") ? "output.weight" : "token_embd.weight");
+    if (!lm9_ok(W)) return;
+    std::vector<uint8_t> a(W.L.bytes), b(W.L.bytes);
+    G9_CK(hipMemcpy(a.data(), W.d, a.size(), hipMemcpyDeviceToHost));
+    lm9_pack(a.data(), b.data(), W.L.N / 64);
+    G9_CK(hipMemcpy((void *) W.d, b.data(), b.size(), hipMemcpyHostToDevice));
+    lm9_ = true;
+}
+
+// attn_q / k / v and the indexer's k_proj (and q_proj, for the tokens past the dense-exact range: q4_attn's nq columns) read the same
+// rows xn_. qsa_index, layer_attn and q4_attn skip the matvecs done here (m9_att_).
+void Qwen35::attn_mv9(int il, int nt, int pbase) {
+    m9_att_ = 0;
+    const QwenConfig & c = c_;
+    if (!(mv9_mask() & 2) || nt > std::min(mv_cols_, MV9_COLS) || !idx_on_) return;
+    const DevMat & Q = M(L(il, "attn_q.weight")), & K = M(L(il, "attn_k.weight")), & V = M(L(il, "attn_v.weight")), & A = M(L(il, "indexer.k_proj.weight")),
+                 & B = M(L(il, "indexer.q_proj.weight"));
+    for (const DevMat * W : {&Q, &K, &V}) if (!mv9_ok_q8(*W) || W->L.K != c.n_embd) return;
+    for (const DevMat * W : {&A, &B}) if (!mv9_ok_bf(*W) || W->L.K != c.n_embd) return;
+    const float * x = xn_.as<float>();
+    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, c.n_embd, nt, st_); q8_src_ = x; }
+    const int lim = c.idx_topk + c.idx_pool - 1;
+    const bool sel = qsa_on_ && pbase + nt > lim;   // q4_attn's condition and its s0
+    const Mv9Job q[3] = {{&Q, qg_.as<float>(), Q.L.N, 0}, {&K, kk_.as<float>(), K.L.N, 0}, {&V, vv_.as<float>(), V.L.N, 0}},
+                 f[2] = {{&A, kidx_.as<float>(), A.L.N, 0}, {&B, qir_.as<float>(), B.L.N, std::max(0, lim - pbase)}};
+    mv9(m9_, q, 3, q8_.p, c.n_embd / QK8, f, sel ? 2 : 1, x, c.n_embd, nt, st_);
+    m9_att_ = sel ? 3 : 1;
+}
+
+bool Qwen35::ple_mv9(const DevMat & key, const DevMat & val, int nt) {
+    if (!(mv9_mask() & 8) || nt < 3 || nt > std::min(mv_cols_, MV9_COLS) || !mv9_ok_bf(key) || !mv9_ok_bf(val)) return false;
+    const Mv9Job j[2] = {{&key, pkey_.as<float>(), key.L.N, 0}, {&val, pval_.as<float>(), val.L.N, 0}};
+    mv9(m9_, nullptr, 0, nullptr, 0, j, 2, pemb_.as<float>(), c_.n_embd, nt, st_);
+    return true;
+}
+#else
+static bool mv9_q8_on(const DevMat &, int) { return false; }
+void Qwen35::lm9_load(const Qwen35 *) {}
+void Qwen35::attn_mv9(int, int, int) { m9_att_ = 0; }
+bool Qwen35::ple_mv9(const DevMat &, const DevMat &, int) { return false; }
+#endif
+
 void Qwen35::mvq(const DevMat & W, float * out) {
+#ifdef G9_GFX900
+    if (mv9_q8_on(W, 1)) { const Mv9Job j{&W, out, W.L.N, 0}; mv9(m9_, &j, 1, q8_.p, W.L.K / QK8, nullptr, 0, nullptr, 0, 1, st_); return; }
+#endif
     mv_q8(W, 0, q8_.p, W.L.K / QK8, out, W.L.N, 1, st_);
 }
 
@@ -2865,6 +2923,9 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
         gemm_->run(W, x, K, out, W.L.N, nt);
         return;
     }
+#ifdef G9_GFX900
+    if ((mv9_mask() & 8) && nt >= 3 && nt != 4 && nt <= MV9_COLS && mv9_ok_bf(W)) { const Mv9Job j{&W, out, W.L.N, 0}; mv9(m9_, nullptr, 0, nullptr, 0, &j, 1, x, K, nt, st_); return; }
+#endif
     if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt, st_); return; }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
     if (nt == 1) mvq(W, out);
@@ -2872,6 +2933,9 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
 }
 
 void Qwen35::mvq8n(const DevMat & W, const void * y, int64_t ys, float * out, int64_t os, int nt, int ks, int64_t ps) {
+#ifdef G9_GFX900
+    if (ks == 1 && mv9_q8_on(W, nt)) { const Mv9Job j{&W, out, os, 0}; mv9(m9_, &j, 1, y, ys, nullptr, 0, nullptr, 0, nt, st_); return; }
+#endif
     if (nt <= CMAX) { mv_q8(W, 0, y, ys, out, os, nt, st_, ks, ps); return; }
     // past CMAX: ceil(nt / CMAX) launches of nearly equal width (mv_q8's kernels take <= 8 columns; its own split of a wider
     // call is 8 + the rest through the generic kernels, without the 2..8-column Q4_K / wide ones)
@@ -3054,7 +3118,7 @@ static bool attn2_on() {
 void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, hd = c.head_dim;
-    mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
+    if (!(m9_att_ & 1)) mvm({{L(il, "attn_q.weight"), qg_.as<float>()}, {L(il, "attn_k.weight"), kk_.as<float>()}, {L(il, "attn_v.weight"), vv_.as<float>()}},
         xn_.as<float>(), E, nt);
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && q4_attn(il, pos4, nt, pbase)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
@@ -4110,6 +4174,9 @@ void Qwen35::rs_lm(const float * x, float * out, int nt, int64_t ids) {
     if (nt > mv_cols_ || 2 * W.L.N != V || !W.quant()) throw std::runtime_error("row split: lm head");
     if (ids > 0 && ids < V && ids % (2 * RS_RUN) == 0) { W.L.N = ids / 2; if (!W.L.row) W.L.n_rg = W.L.N / 64; }
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, W.L.K, nt, st_); q8_src_ = x; }
+#ifdef G9_GFX900
+    if (lm9_) { lm9(m9_, W.d, W.L.N / 64, q8_.p, W.L.K / QK8, out + ts_rank_ * (V / 2), V, nt, st_); return; }
+#endif
     mvq8n(W, q8_.p, W.L.K / QK8, out + ts_rank_ * (V / 2), V, nt);
 }
 

@@ -680,7 +680,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
         attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nh);
     }
     const int nq = nt - s0, NHI = c.idx_heads, DI = c.idx_dim;
-    mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) s0 * E, E, qir_.as<float>(), nq);   // BF16: mv_f32
+    if (!(m9_att_ & 2)) mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) s0 * E, E, qir_.as<float>(), nq);   // BF16: mv_f32
     k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0, img_pos_ ? img_pos_ + 4 * s0 : nullptr);
     const int QG = qsa_group(), AG = std::max(QG, qsa_read_group());
     const float scale = 1.0f / sqrtf((float) DI);

@@ -415,8 +415,10 @@ void Qwen35::ple_apply(int nt, const int * slots) {
     const int E = c.n_embd, HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     const std::string p = L(c.ple_layer, "ple_");
     if (ple_n_ > 0) ple_gather();   // here, not in ple_prep: the GPU runs the layers before this meanwhile
-    mv(p + "key.weight", pemb_.as<float>(), E, pkey_.as<float>(), nt);     // BF16: mv_f32 (decode), GEMM (prefill)
-    mv(p + "value.weight", pemb_.as<float>(), E, pval_.as<float>(), nt);
+    if (!ple_mv9(M(p + "key.weight"), M(p + "value.weight"), nt)) {
+        mv(p + "key.weight", pemb_.as<float>(), E, pkey_.as<float>(), nt);     // BF16: mv_f32 (decode), GEMM (prefill)
+        mv(p + "value.weight", pemb_.as<float>(), E, pval_.as<float>(), nt);
+    }
     k_ple_gate<256><<<dim3(c.hc, nt), 256, 0, st_>>>(pkey_.as<float>(), pval_.as<float>(), hres_.as<float>(), Vv(p + "norm_key.weight"),
         Vv(p + "norm_query.weight"), Vv(p + "norm_conv.weight"), pg_.as<float>(), pn_.as<float>(), E, c.eps);
     if (slots) {   // decode_batch: each column's conv over its own slot's history
@@ -456,7 +458,7 @@ void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
 void Qwen35::qsa_index(int il, int nt, int pbase) {
     const QwenConfig & c = c_;
     const int DI = c.idx_dim, P = c.idx_pool;
-    mv(L(il, "indexer.k_proj.weight"), xn_.as<float>(), c.n_embd, kidx_.as<float>(), nt);   // BF16: mv_f32, q8_ untouched
+    if (!(m9_att_ & 1)) mv(L(il, "indexer.k_proj.weight"), xn_.as<float>(), c.n_embd, kidx_.as<float>(), nt);   // BF16: mv_f32, q8_ untouched
     k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), pbase, DI, qsa_W_);
     const int j0 = pbase / P, j1 = (pbase + nt) / P;
     if (j1 > j0) {
@@ -493,8 +495,10 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
         if (c.is_recr[il]) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
+            attn_mv9(il, nt, pbase);
             if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
+            m9_att_ = 0;
         }
         part(c.is_recr[il] ? PGDN : PATT);
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
@@ -647,8 +651,10 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     HcCols hcv(hcc_, q4_hc_cv());
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
     q4_record_pool_positions(pos0, n);
+    attn_mv9(il, n, pos0);
     if (idx_on_) qsa_index(il, n, pos0);
     layer_attn(il, pos4, n, pos0);
+    m9_att_ = 0;
     ts_sum(t_.as<float>(), (size_t) n * E);
     hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
     layer_moe(il, n);

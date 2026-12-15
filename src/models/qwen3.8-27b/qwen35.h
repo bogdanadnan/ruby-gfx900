@@ -16,6 +16,7 @@
 #include "gguf_file.h"
 #include "model.h"
 #include "ckpt.h"
+#include "mv_gfx900.h"
 
 namespace g9 {
 
@@ -460,6 +461,13 @@ private:
     DevBuf kneed_, kst_, kmiss_;
     int * kflag_ = nullptr;                                      // pinned copy of kst_
     int kstep_ = 0, hc_ = 0;                                     // host KV: step counter; rows [0, hc_) are in host RAM
+    // gfx900 (mv_gfx900.hip; empty on other targets)
+    Mv9Buf m9_, m9_alt_;                                         // scratch (m9_alt_: the other card's, layer split; swap_side)
+    bool lm9_ = false;                                           // the lm head's rows are in lm9_pack's layout (row split)
+    int m9_att_ = 0;                                             // the attention layer's matvecs already done: 1 q k v and the indexer's k, 2 its q
+    void lm9_load(const Qwen35 * share);
+    void attn_mv9(int il, int nt, int pbase);                    // an attention layer's matvecs on xn_ in one launch
+    bool ple_mv9(const DevMat & key, const DevMat & val, int nt);   // ple_key and ple_value on pemb_ in one launch; false: not here
 };
 
 } // namespace g9

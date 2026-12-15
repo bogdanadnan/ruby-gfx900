@@ -69,6 +69,10 @@ void Qwen35::dfl_top(const int * slots, const int32_t * last, int Z, int nv) {
     }
     const int64_t N = Wr.L.N;
     for (int z = 0; z < Z; ++z) {   // the stream orders block z's top-K before the next block's logits
+#ifdef G9_GFX900
+        if (lm9_) lm9(m9_, Wr.d, N / 64, (const block_q8_1 *) dfl_->hq8() + (size_t) z * T * (E / 32), E / QK8, dlog_.as<float>(), N, T, st_);
+        else
+#endif
         mv_q8(Wr, 0, (const block_q8_1 *) dfl_->hq8() + (size_t) z * T * (E / 32), E / QK8, dlog_.as<float>(), N, T, st_);
         topk_enqueue(dlog_.as<float>() + N, N, P, K, dtk_ + (size_t) z * 1024, (int) N);
     }
