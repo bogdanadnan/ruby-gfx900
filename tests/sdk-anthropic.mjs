@@ -27,6 +27,6 @@ try {
   say(n.input_tokens > 0, "count-tokens", n.input_tokens);
 } catch (e) { say(false, "error", e.message ?? e); }
 try {
-  await client.messages.create({ model: "m", max_tokens: 5, messages: [{ role: "system", content: "x" }] });
+  await client.messages.create({ model: "m", max_tokens: 5, messages: [{ role: "robot", content: "x" }] });
   say(false, "error-type", "no error");
 } catch (e) { say(e.status === 400 && e.error?.error?.type === "invalid_request_error", "error-type", `${e.status} ${e.error?.error?.type}`); }
