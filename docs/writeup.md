@@ -8,6 +8,12 @@ Over the past week, we unlocked the hardware, pushed `llama.cpp` Vulkan as far a
 
 ![Decode Progression](../charts/progression.png)
 
+### Live 1.0× Real-Time Capture (303.7 tok/s + Dual-MI25 Sysfs Telemetry)
+
+[![304 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](../charts/demo-304tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.7-wave7/demo-304tps.mp4)
+
+*Real-time (`1.0×`) `/v1/messages` capture: 3,417-token numbered `Read` prompt → 2,058-token `Write` edit in **6.78 s (`303.7 tok/s`)** with live 100 ms sysfs power/temps ([full 1080p MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.7-wave7/demo-304tps.mp4)).*
+
 ---
 
 ## 1. Unlocking the Hardware Without Melting It

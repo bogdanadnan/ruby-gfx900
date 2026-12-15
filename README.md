@@ -19,6 +19,14 @@ AMD dropped official ROCm support for `gfx900` (Vega 10) years ago, and `gfx900`
 
 ---
 
+## Live Demo (1.0× Real-Time, Dual $120 MI25)
+
+[![304 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](charts/demo-304tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.7-wave7/demo-304tps.mp4)
+
+*Real-time (`1.0×`) capture against `/v1/messages` (`qwen4-35b-a3b-q4`, Wave 7 `ced33b5`, 196K host-KV): 3,417-token numbered `Read` prompt → 2,058-token `Write` refactor (203 lines, verified) in **6.78 s (`303.7 tok/s`)**, alongside live 100 ms dual-MI25 sysfs power (`25 W → 242 W`) and temps. Click the preview or grab the [full 1080p 30fps MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.7-wave7/demo-304tps.mp4).*
+
+---
+
 ## Benchmarks (Dual AMD MI25, 32 GiB HBM2, 250 W Unlock)
 
 Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G9_RSPLIT=0,1`, Ubuntu Linux, ROCm 6.3.4 container.
