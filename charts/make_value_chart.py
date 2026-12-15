@@ -42,14 +42,6 @@ def render_svg() -> tuple[str, int, int]:
             "MEASURED",
         ),
         (
-            "2× AMD MI25 Full Tower*",
-            "Complete Dell 5820 + 64 GB ECC + 2× MI25 (~$600 total) · 196K host-KV",
-            159.4,
-            600,
-            RUBY_BRIGHT,
-            "MEASURED",
-        ),
-        (
             "1× AMD MI50 32 GB",
             "32 GB HBM2 · ~$950 Dec '26 used · G0ldd1 ruby-gfx906 2.1.1 MTP code",
             216.0,
@@ -161,9 +153,9 @@ def render_svg() -> tuple[str, int, int]:
         y = top_pad + idx * row_h
         bw = max(5.0, (val / axis_max) * bar_max_w)
 
-        if idx < 2:
+        if idx == 0:
             lines.append(
-                f'<rect x="30" y="{y + 2}" width="{width - 60}" height="{row_h - 6}" fill="rgba(52,211,153,0.06)" rx="8"/>'
+                f'<rect x="30" y="{y + 2}" width="{width - 60}" height="{row_h - 6}" fill="rgba(52,211,153,0.08)" rx="8"/>'
             )
 
         lines.append(
@@ -184,10 +176,10 @@ def render_svg() -> tuple[str, int, int]:
         )
 
     lines.append(
-        f'<text x="46" y="{height - 38}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 (ced33b5; 97 t/s no-draft = 32.3/$100, 312 t/s Claude Code edits = 104/$100). MI50 from G0ldd1/ruby-gfx906 2.1.1.</text>'
+        f'<text x="46" y="{height - 38}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 (ced33b5; full ~$600 Dell 5820 build = 26.6/$100, 97 t/s no-draft = 32.3/$100, 312 t/s edits = 104/$100).</text>'
     )
     lines.append(
-        f'<text x="46" y="{height - 22}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Other GPUs/systems use published community Qwen3.5/4-35B-A3B Q4 decode ranges (best tuned engines) divided by approximate Dec 2026 used/street prices.</text>'
+        f'<text x="46" y="{height - 22}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">MI50 from G0ldd1/ruby-gfx906 2.1.1. Other GPUs/systems use published community Qwen3.5/4-35B-A3B Q4 decode ranges and approximate Dec 2026 street prices.</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines), width, height
