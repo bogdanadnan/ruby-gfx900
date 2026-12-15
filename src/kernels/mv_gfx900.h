@@ -14,8 +14,12 @@ constexpr int MV9_K = 8192;
 struct Mv9Buf {
     DevBuf yf, fl, yl;
     uint32_t seq = 0;
+    uint32_t pre = 0;   // tag of the q8_1 rows whose values are in yf already, put there by the kernel that made them (0: none)
     void alloc();
+    static uint32_t tag(const void * y, int K, int nt) { const uint64_t a = (uintptr_t) y >> 8; return (uint32_t) (a ^ a >> 24) << 8 | (uint32_t) (K == 2048 ? nt : 0) | 0x80u; }
 };
+// yf: lines of 16 floats. For each block of 32 activations a line of the columns' scales, then two lines a column of their values
+constexpr int mv9_lpb(int nt) { return 1 + 2 * nt; }
 
 // out[t][row] = W . column t, columns t0 .. nt - 1
 struct Mv9Job { const DevMat * W; float * out; int64_t os; int t0; };

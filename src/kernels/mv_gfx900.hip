@@ -32,7 +32,6 @@ typedef float f32x16 __attribute__((ext_vector_type(16)));
 
 // the activations, unpacked to fp32 for scalar loads, in the order a wave reads them: lines of 16 floats, for each block of 32
 // weights one line of the columns' scales, then two lines a column
-static constexpr int mv9_lpb(int nt) { return 1 + 2 * nt; }
 __global__ void __launch_bounds__(256) k_mv9_y(const q81 * __restrict__ y, int64_t ys, float * __restrict__ yl, int K, int nt) {
     const int n = K * nt, lpb = mv9_lpb(nt);
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
@@ -317,11 +316,15 @@ static __device__ __forceinline__ float lm_dot(const uint32_t * w, const u32x16 
 #ifndef LM9_WPE
 #define LM9_WPE 3
 #endif
-template <int NT>
+// PARTS 2: a row group over two blocks of 4 waves, block 0 the chunk classes 0, 4, 2, 6 (the sum a), block 1 the classes 1, 5, 3, 7
+// (b, added onto a once block 0 has stored it: k_mv9's flags): 12 waves a compute unit instead of 8. The same sums in the same order
+template <int NT, int PARTS>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(LM9_WPE))) k_lm9(const uint8_t * __restrict__ Wm, const uint32_t * __restrict__ yl,
-        float * __restrict__ out, int64_t os) {
-    __shared__ float red[8][NT][64];
-    const int lane = threadIdx.x % 64, c = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
+        float * __restrict__ out, int64_t os, int * __restrict__ flag, int seq) {
+    constexpr int SW = 8 / PARTS;
+    __shared__ float red[SW][NT][64];
+    const int lane = threadIdx.x % 64, wv = __builtin_amdgcn_readfirstlane(threadIdx.x / 64),
+              c = PARTS == 1 ? wv : (int) blockIdx.y + 4 * (wv & 1) + (wv & 2);
     const uint8_t * rg = Wm + (size_t) blockIdx.x * LM_RG, * cb = rg + (size_t) c * LM_CB;
     constexpr int LPC = lm_lines(NT);
     const CAS u32x16 * yp = (const CAS u32x16 *) yl + c * 8 * LPC;
@@ -378,11 +381,27 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(LM9_WP
             for (int t = 0; t < NT; ++t) p[t] = v[t];
         } else {
 #pragma unroll
-            for (int t = 0; t < NT; ++t) { const float a = p[t] + v[t]; red[c][t][lane] = m == 1 ? a : red[c][t][lane] + a; }
+            for (int t = 0; t < NT; ++t) { const float a = p[t] + v[t]; red[wv][t][lane] = m == 1 ? a : red[wv][t][lane] + a; }
         }
     }
     __syncthreads();
-    if (c < 4) {   // a wave of the first half writes every 4th column
+    if constexpr (PARTS == 2) {
+        const int row = blockIdx.x * 64 + lane, p = blockIdx.y;
+        int * const fl = flag + blockIdx.x * 16;
+        if (p) {
+            if (threadIdx.x == 0) while (__hip_atomic_load(fl, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != seq) __builtin_amdgcn_s_sleep(1);
+            __syncthreads();
+        }
+        for (int t = wv; t < NT; t += 4) {
+            const float h = (red[0][t][lane] + red[1][t][lane]) + (red[2][t][lane] + red[3][t][lane]);
+            float * const o = out + t * os + row;
+            *o = p ? 0.0f + (*o + h) : h;
+        }
+        if (!p) {
+            __threadfence(); __syncthreads();
+            if (threadIdx.x == 0) __hip_atomic_store(fl, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+    } else if (c < 4) {   // a wave of the first half writes every 4th column
         const int row = blockIdx.x * 64 + lane;
         for (int t = c; t < NT; t += 4) {
             const float a = (red[0][t][lane] + red[4][t][lane]) + (red[2][t][lane] + red[6][t][lane]);
@@ -423,8 +442,11 @@ bool lm9_ok(const DevMat & W) { return W.L.row && !W.L.r4 && W.L.type == GGML_TY
 void lm9(Mv9Buf & b, const uint8_t * W, int64_t n_rg, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s) {
     b.alloc();
     k_lm9_y<<<std::min(64, 4 * nt), 256, 0, s>>>((const q81 *) y, ys, b.yl.as<uint32_t>(), nt);
+    static const int p2 = getenv("G9_LM9_P2") ? atoi(getenv("G9_LM9_P2")) : 9;   // from this many columns 2 blocks a row group
+    const int seq = (int) (++b.seq * 2);   // mv9's flags, its sequence numbers (never equal to an earlier launch's)
     switch (nt) {
-#define C(T) case T: k_lm9<T><<<(unsigned) n_rg, 512, 0, s>>>(W, b.yl.as<uint32_t>(), out, os); return;
+#define C(T) case T: if (T < p2 || n_rg > 16384) k_lm9<T, 1><<<(unsigned) n_rg, 512, 0, s>>>(W, b.yl.as<uint32_t>(), out, os, nullptr, 0); \
+                     else k_lm9<T, 2><<<dim3((unsigned) n_rg, 2), 256, 0, s>>>(W, b.yl.as<uint32_t>(), out, os, b.fl.as<int>(), seq); return;
         C(1) C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16)
 #undef C
         default: throw std::runtime_error("lm9: columns");
@@ -462,14 +484,18 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
     for (int i = 0; i < nf; ++i) add(f[i]);
     for (int i = n; i <= MV9_JOBS; ++i) A.rg0[i] = rg;
     A.nq = nq; A.flag = b.fl.as<int>(); A.seq = ++b.seq;
+    const uint32_t pre = b.pre; b.pre = 0;   // good for one launch
     if (nq) {
         const V4Layout & L = q[0].W->L;
         const int K = (int) L.K;
         A.nsb = (int) L.nsb_full; A.rgb = L.rg_bytes; A.yl = b.yf.as<float>();
-        k_mv9_y<<<std::min(64, (K * nt + 255) / 256), 256, 0, s>>>((const q81 *) y, ys, b.yf.as<float>(), K, nt);
+        if (!pre || pre != Mv9Buf::tag(y, K, nt) || ys != K / 32)
+            k_mv9_y<<<std::min(64, (K * nt + 255) / 256), 256, 0, s>>>((const q81 *) y, ys, b.yf.as<float>(), K, nt);
     }
     if (nf) { const V4Layout & L = f[0].W->L; A.nsbf = (int) L.nsb_full; A.rgbf = L.rg_bytes; A.x = x; A.xs = xs; }
-    if (!parts) parts = rg < 64 || !nq ? 1 : 2;   // (measured: a few row groups, or BF16 alone, are faster in whole blocks)
+    // G9_MV9_P2: from this many columns a matrix of 32 .. 63 row groups is cut in 2 parts too (default off: no gain at 4 .. 16 on two MI25s)
+    static const int p2 = getenv("G9_MV9_P2") ? atoi(getenv("G9_MV9_P2")) : 99;
+    if (!parts) parts = nq && (rg >= 64 || (rg >= 32 && nt >= p2)) ? 2 : 1;   // (measured: a few row groups, or BF16 alone, are faster in whole blocks)
     const dim3 g(rg, parts);
     switch (nt) {
 #define C(T) case T: if (parts == 1) k_mv9<T, 1><<<g, 512, 0, s>>>(A); else k_mv9<T, 2><<<g, 256, 0, s>>>(A); return;
