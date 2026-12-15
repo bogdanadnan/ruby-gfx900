@@ -351,9 +351,10 @@ static void q4_ple_rows(const QwenConfig & c, const int64_t * all, int i, int64_
     }
 }
 
-// G9_PLE_PF (default 1): ple_prep asks the kernel to read the pages of the rows the gather will need (MADV_WILLNEED, no
-// wait), so the reads run in parallel while the host launches the layers before the PLE layer. Measured before: a run
-// whose table pages had left the page cache spent 5.4 ms a token in the gather (tg128 85 -> 54 tok/s).
+// G9_PLE_PF (default 1): q4_body asks the kernel to read the pages of the rows the gather will need (MADV_WILLNEED, no
+// wait), so the reads run in parallel. Measured before: a run whose table pages had left the page cache spent 5.4 ms a token
+// in the gather (tg128 85 -> 54 tok/s). Asked once layer 0 is launched: a call a row (16 a token) is 0.26 ms of host time at 16
+// columns, which the GPU waited for when ple_prep made them.
 static bool q4_ple_pf() {
     static const bool on = !getenv("G9_PLE_PF") || atoi(getenv("G9_PLE_PF")) != 0;
     return on;
@@ -373,6 +374,8 @@ static void q4_ple_want(const QwenConfig & c, const TensorInfo & t, const uint8_
     }
 }
 
+static thread_local int g_q4_ple_due = 0;   // tokens of ple_all_ whose pages q4_body asks for
+
 void Qwen35::ple_prep(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int NP = c.ple_ngram - 1;
@@ -380,12 +383,8 @@ void Qwen35::ple_prep(const int32_t * toks, int n) {
     for (int j = 0; j < NP; ++j) ple_all_[j] = ptok_[j];
     for (int i = 0; i < n; ++i) ple_all_[NP + i] = toks && toks[i] >= 0 ? toks[i] : c.ple_img;
     ple_n_ = n;
-    if (pla_need_) return;   // a prefill chunk: ple_ahead's thread asks
-    if (q4_ple_pf() && pemb_t_ && n <= 64) {
-        const auto t0 = std::chrono::steady_clock::now();
-        q4_ple_want(c, *pemb_t_, (pf_ ? *pf_ : f_).data(*pemb_t_), ple_all_.data(), 0, n);
-        q4_table_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-    }
+    // a prefill chunk: ple_ahead's thread asks
+    g_q4_ple_due = !pla_need_ && q4_ple_pf() && pemb_t_ && n <= 64 ? n : 0;
 }
 
 // G9_PLE_AHEAD (default 1): a prompt's table rows are asked for in one go by a host thread as its reading starts. Cold rows
@@ -514,6 +513,12 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     part(-nt);
     for (int il = 0; il < c.n_layer; ++il) {
         if (il && mode == 2) pf_yield(true);
+        if (g_q4_ple_due && (il == 1 || il == c.ple_layer)) {
+            const auto t0 = std::chrono::steady_clock::now();
+            q4_ple_want(c, *pemb_t_, (pf_ ? *pf_ : f_).data(*pemb_t_), ple_all_.data(), 0, g_q4_ple_due);
+            q4_table_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            g_q4_ple_due = 0;
+        }
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
         if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
             if (pend) hc_post(nt);
