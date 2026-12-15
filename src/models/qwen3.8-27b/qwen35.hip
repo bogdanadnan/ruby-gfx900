@@ -3038,7 +3038,8 @@ static bool rs_h16(const DevMat & W, bool gemm) {
 bool Qwen35::rs_kcut(const DevMat & W, int64_t k_mine) const { return rs_ && W.L.K == k_mine; }
 void Qwen35::rs_ksum(int nt) {
     part(POTHER);
-    comm_->sum(ts_rank_, t_.as<float>(), (size_t) nt * c_.n_embd, st_);
+    if (hc_own_) comm_->sum_own(ts_rank_, t_.as<float>(), nt, c_.n_embd, st_);
+    else comm_->sum(ts_rank_, t_.as<float>(), (size_t) nt * c_.n_embd, st_);
     part(PJOIN);
     q8_src_ = nullptr;
 }

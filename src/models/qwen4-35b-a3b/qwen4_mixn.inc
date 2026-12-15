@@ -30,7 +30,7 @@ static __device__ __forceinline__ void hcfn_wait(unsigned long long target) {
 // card's columns' inject to R (bo w, as a norm block does), and each up block swaps its xo values with the other card's
 // block of the same index through the row split's buffers (block 0 the new injects too). Every number is one card's.
 struct HcCs {
-    int on, np, p0, seq;
+    int on, np, p0, seq;                             // on 2: the other card's columns of R are not kept (G9_HC_OWN)
     float * R; const float * bo, * inj;              // column 0 of all columns
     float * xo; block_q8_1 * qo; float * inj_new;    // column 0 of all columns
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim;
@@ -98,7 +98,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         for (int k = 0; k < 8; ++k) y[k] = sc * v[k] * wv8[k];
         q8_1_store8(y, yq + ((int64_t) t * Q4_HC + c) * (Q4_E / 32), tid);
     } else if constexpr (NT <= 8) {
-        if (X.on && bo && b < (NT + X.np) * Q4_HC) {   // the other card's column pt, stream b % hc: R += bo w
+        if (X.on == 1 && bo && b < (NT + X.np) * Q4_HC) {   // the other card's column pt, stream b % hc: R += bo w
             const int pt = X.p0 + b / Q4_HC - NT, s2 = b % Q4_HC;
             float4 * y4 = (float4 *) (X.R + ((int64_t) pt * Q4_HC + s2) * Q4_E) + 2 * tid;
             const float4 * b4 = (const float4 *) (X.bo + (int64_t) pt * Q4_E) + 2 * tid;
@@ -112,7 +112,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         }
     }
     if constexpr (NT <= 8) {   // nt 16 split 8 + 8: 64 streams on 60 blocks, blocks 0 .. 3 also apply peer inject b + 60
-        if (X.on && bo && b + 60 < (NT + X.np) * Q4_HC) {
+        if (X.on == 1 && bo && b + 60 < (NT + X.np) * Q4_HC) {
             const int b2 = b + 60, pt = X.p0 + b2 / Q4_HC - NT, s2 = b2 % Q4_HC;
             float4 * y4 = (float4 *) (X.R + ((int64_t) pt * Q4_HC + s2) * Q4_E) + 2 * tid;
             const float4 * b4 = (const float4 *) (X.bo + (int64_t) pt * Q4_E) + 2 * tid;
@@ -462,7 +462,7 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcw(const HcwArgs A, 
         g9_lsync();   // 3: red
         g9_lsync();   // 4: the partials are in memory
         if (!up) {   // the other card's columns (G9_HC_CS): their inject into this card's R, 4 values a lane
-            if (X.on && A.bo) goto peer;
+            if (X.on == 1 && A.bo) goto peer;
             return;
         }
         g9_lsync();   // 5: the grid barrier
@@ -531,7 +531,7 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcw(const HcwArgs A, 
         HW_TS(2)
         if (A.ts && tid == 0) A.ts[b * 16 + 15] += 1;
         if (!up) {
-            if (X.on && A.bo) goto peer;
+            if (X.on == 1 && A.bo) goto peer;
             return;
         }
         if (tid == 0)
@@ -648,7 +648,7 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, 
     const int db = dn ? b : 59, bx = db % 5, by = db / 5, s = by / m, p = by % m, ni = p < 2 ? 3 : 2;
     const int ub = b % 32, uh = b / 32, c = ub * 64 + lane, c0 = uh * K, nc = uh ? NT - K : K;   // up: the block's 64 channels, its columns
     const int nrm = b < NT * Q4_HC ? 1 : 0, pr = b - 32;                                       // own (column, stream) b; the other card's
-    const bool peer = pr >= 0 && pr < X.np * Q4_HC && A.bo;
+    const bool peer = X.on == 1 && pr >= 0 && pr < X.np * Q4_HC && A.bo;
     __shared__ __align__(16) uint32_t yl[NT][YD], yu[K][YU];
     __shared__ float red[NT][4][64], gs[K][Q4_HC][64], sh[4], ijn[K][Q4_HC];
     uint32_t bias;

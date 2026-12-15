@@ -190,7 +190,8 @@ private:
     const float * rs_draft_head(const float * x);
     void out_attn(int il, int nt);         // attn_output on ao_ -> t_
     bool rs_kcut(const DevMat & W, int64_t k_mine) const;   // G9_RS_KO: W cut by columns (K = this card's heads' half)
-    void rs_ksum(int nt);                  // G9_RS_KO: t_ (nt x n_embd) += the other card's partial
+    void rs_ksum(int nt);                  // G9_RS_KO: t_ (nt x n_embd) += the other card's partial (hc_own_: of this card's columns only)
+    bool hc_own_ = false;                  // q4_body: a card keeps its own columns of the residual and of t_ only (G9_HC_OWN, qwen4_host.inc)
     bool rs_ = false;                      // row split (G9_RSPLIT; qwen4_rsplit.inc): block outputs are whole on both cards
     DevBuf rs_bar_;                        // its kernels' grid barrier counter, and the next arrival round
     unsigned rs_gen_ = 0;

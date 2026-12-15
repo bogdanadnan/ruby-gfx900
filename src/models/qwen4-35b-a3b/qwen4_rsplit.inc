@@ -21,6 +21,7 @@ struct FfnArgs {
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim; float scale;
     unsigned long long * ts;                // G9_FFN_TS: per-block phase ticks (debug), null: off
     float * shx; unsigned * shf;            // one column: the shared expert's down rows, computed by idle blocks, and their flags
+    int oc0, oc1;                           // G9_HC_OWN: this card's columns, the only ones whose output it needs (0, 0: all of them)
     const uint4 * Wb;                       // Wr's rows, then ws, as BF16 (k_bf16_pack; the published weights are BF16), null: they are not
 };
 // phase timers, through LDS (a global load here would wait behind the weights in flight): tsl[15] is the last stamp
@@ -1033,6 +1034,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned
     if (b % 2 < C) {
         static_assert(16 <= 2 * (BT / 64), "k_ffm: one sum a wave");
         const int t = pw, row = rd * 64 + lane, o = (++seq & 1) * (1 << 17) + b * 1024 + tid;
+        const bool mc = !A.oc1 || (t >= A.oc0 && t < A.oc1);   // column t is wanted here; under G9_HC_OWN the others only go out
         float own = 0.0f;
         if (t < C) {
             float v[KX];
@@ -1042,7 +1044,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned
 #pragma unroll
             for (int k = 0; k < KX; ++k) own += lwt[t * KX + k] * v[k];
             own += sv * sg;
-            A.mine[o] = __float_as_int(own);
+            if (!mc || !A.oc1) A.mine[o] = __float_as_int(own);
         }
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
@@ -1055,7 +1057,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned
             if (A.ts) A.ts[b * 16 + 13] += wall_clock64() - t0;
         }
         __syncthreads(); __threadfence_system();
-        if (t < C) A.out[(size_t) t * Q4_E + row] = own + __int_as_float(A.other[o]);
+        if (t < C && mc) A.out[(size_t) t * Q4_E + row] = own + __int_as_float(A.other[o]);
     }
     RS_TS(9)
     RS_TSW
@@ -1206,6 +1208,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     A.bar = rs_bar_.as<unsigned>(); A.card = r; A.two = 1;
     A.mine = C.rb[r][r]; A.other = C.rb[r][r ^ 1]; A.fm = C.rf[r][r]; A.fo = C.rf[r][r ^ 1]; A.err = C.derr[r]; A.lim = C.limit[r];
     A.scale = c.expert_weights_scale;
+    if (hc_own_) { const int n0 = (nt + 1) / 2; A.oc0 = r ? n0 : 0; A.oc1 = r ? nt : n0; }   // k_ffm only (k_ffn swaps whole rows)
     static const bool shh = !getenv("G9_RS_SHH") || atoi(getenv("G9_RS_SHH")) != 0;   // one column: shared expert down on idle blocks
     static float * shx[16] = {};
     if (shh && nt == 1 && ts_dev_ < 16) {

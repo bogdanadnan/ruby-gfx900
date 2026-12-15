@@ -35,6 +35,15 @@ static int q4_hc_fn() {
 static thread_local bool g_q4_yf = false;
 static bool q4_yf_on() { static const bool on = !getenv("G9_HC_YF") || atoi(getenv("G9_HC_YF")) != 0; return on; }
 
+// columns from which the row split cuts the mixers' columns between the cards (hc_pre); 0: never
+static int q4_hc_cs() {
+    static const int cs = getenv("G9_HC_CS") ? atoi(getenv("G9_HC_CS")) : [] {
+        int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
+        return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 5 : 0;
+    }();
+    return cs;
+}
+
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
@@ -181,10 +190,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 // other half's inject to its copy of R, and k_hcfn swaps xo and the new injects (HcCs). Same sums in the same
                 // order, bit-identical. Two MI25s, UD-Q4_K_XL: G9_HC_CS=N switches it on from N columns (N >= 4), 0: off;
                 // default 5 on gfx900 (4 loses to swap overhead; 5..16 win), off on other GPUs (untested).
-                static const int cs = getenv("G9_HC_CS") ? atoi(getenv("G9_HC_CS")) : [] {
-                    int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
-                    return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 5 : 0;
-                }();
+                const int cs = q4_hc_cs();
                 static_assert(Qwen35::NMAX == 16 && HC_FS == TS_FS && HC_OFF >= 60 * 1024 && (1 << 17) - HC_OFF >= 32 * HC_CAP
                               && ((Qwen35::NMAX + 1) / 2) * 64 + ((Qwen35::NMAX + 1) / 2) * Q4_HC <= HC_CAP, "k_hcfn swap slots");
                 HcCs X{};
@@ -193,7 +199,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     const int r = ts_rank_, n0 = (nt + 1) / 2;
                     TsComm & CM = *comm_;
                     c0 = r ? n0 : 0; nr = r ? nt - n0 : n0;
-                    X.on = 1; X.p0 = r ? 0 : n0; X.np = nt - nr; X.seq = (int) ++CM.seq2[r];
+                    X.on = hc_own_ ? 2 : 1; X.p0 = r ? 0 : n0; X.np = nt - nr; X.seq = (int) ++CM.seq2[r];
                     X.R = R; X.bo = bo; X.inj = io; X.xo = xo; X.qo = qo; X.inj_new = inn;
                     X.mine = CM.rb[r][r]; X.other = CM.rb[r][r ^ 1]; X.fm = CM.rf[r][r]; X.fo = CM.rf[r][r ^ 1];
                     X.err = CM.derr[r]; X.lim = CM.limit[r];
@@ -225,6 +231,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 q8_src_ = xn_.as<float>();
                 return;
             }
+            if (hc_own_) throw std::runtime_error("qwen4: G9_HC_OWN without the column split");
             k_hc_norm_b<<<dim3(Q4_HC, nt), 256, 0, st_>>>(R, bo, io, nw, yqd, sc, c.eps);
             const dim3 gdb((unsigned) Wd.L.n_rg, 12);
             if (nt <= 2) k_hc_down_b<3, 2><<<gdb, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, yqd, hl, ps, NL, nt);
@@ -513,6 +520,14 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     if (mode == 2 && hcp_on(nt)) { q4_body_pf(nt, pos4, pbase); return; }
     // each block's combine (R += out 2 sigmoid(inject)) runs inside the next mixer's norm (hc_pre bo); PLE needs it first
     const float * pend = nullptr;
+    // G9_HC_OWN (default on; 0: off): where the mixers' columns are cut between the cards, from the PLE layer on a card keeps only its own
+    // columns of R and of the blocks' outputs. So each exchange of a partial output carries the other card's columns one way and its own the
+    // other (half of the bytes: TsComm::sum_own, k_ffm), and R's halves cross once before the final mixer. The same sums, bit for bit.
+    static const bool own_on = !getenv("G9_HC_OWN") || atoi(getenv("G9_HC_OWN")) != 0;
+    const bool own = own_on && mode == 1 && rs_ && comm_ && comm_->lbuf[0] && !dfl_ && !split_ && !card_shared && q4_hc_cs() >= 4 && nt >= q4_hc_cs() &&
+                     nt <= std::min(q4_hc_fn(), (int) NMAX) && q4_cols() && q4_hc_b() && q4_hc_fuse() && q4_hc_dm() == 3 && !getenv("G9_HC_SLOW") &&
+                     rs_ko(c) && c.ple_layer >= 0;
+    struct Own { bool & f; ~Own() { f = false; } } own_end{hc_own_};
     part(-nt);
     for (int il = 0; il < c.n_layer; ++il) {
         if (il && mode == 2) pf_yield(true);
@@ -523,6 +538,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
             g_q4_ple_due = 0;
         }
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
+        if (own && il >= c.ple_layer) hc_own_ = true;   // no combine is pending at ple_layer: R is whole there
         if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
             if (pend) hc_post(nt);
             pend = nullptr;
@@ -548,10 +564,18 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
         part(PMIX);
+        if (il == c.n_layer - 1 && hc_own_) hc_own_ = false;   // the final mixer combines every column: the last output whole
         layer_moe(il, nt);
         part(PFFN);
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         pend = t_.as<float>();
+    }
+    if (own) {   // R's columns of the other card
+        const int n0 = (nt + 1) / 2, r = ts_rank_;
+        const size_t a = (size_t) n0 * HW, b = (size_t) (nt - n0) * HW;
+        float * R = hres_.as<float>();
+        comm_->xch(r, R + (r ? a : 0), r ? b : a, R + (r ? 0 : a), r ? a : b, st_, false, false);
+        part(PJOIN);
     }
     hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);   // the final mixer is the output norm -> xn_ (R combined in place)
     G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));   // the MTP h (the final residual)

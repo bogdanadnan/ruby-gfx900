@@ -41,6 +41,33 @@ __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * 
     if (gt < n - 4 * n4) x[4 * n4 + gt] += other[4 * n4 + gt];
 }
 
+// k_ts_sum where each card keeps only its own columns: ns floats at xs (this card's partial of the other card's columns) go out, the other
+// card's partial of this card's nr floats is added to xr. The same float sums as k_ts_sum's, half of its bytes (G9_HC_OWN). ns, nr: multiples of 4
+__global__ void __launch_bounds__(256) k_ts_sum_own(const float * __restrict__ xs, int ns, float * __restrict__ xr, int nr, float * __restrict__ mine,
+        const float * __restrict__ other, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+    const CodePf<10> cpf_(threadIdx.x, blockIdx.x == 0);
+    const int gt = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256;
+    for (int i = gt; i < ns / 4; i += gn) ((float4 *) mine)[i] = ((const float4 *) xs)[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile int *) (f_mine + blockIdx.x * TS_FS) = seq;
+        __threadfence_system();
+        const volatile int * fo = f_other + blockIdx.x * TS_FS;
+        const unsigned long long t0 = wall_clock64();
+        while (*fo - seq < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int i = gt; i < nr / 4; i += gn) {
+        const float4 a = ((const float4 *) xr)[i], b = ((const float4 *) other)[i];
+        ((float4 *) xr)[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+}
+
 // a long sum (a prefill chunk's outputs), writes and reads at the same time: k_ts_sum's blocks all write, then all read, which uses
 // one PCIe direction at a time. Here a block's waves 0 and 1 copy 4 KiB pieces of x out, each with its own flag, while waves 2
 // and 3 add the other card's pieces as their flags arrive (and once this card's wave has copied the piece: `done`).
@@ -293,6 +320,16 @@ struct TsComm {
             k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * TS_FLOATS, dbuf[r][r ^ 1] + slot * TS_FLOATS, m, fm, fo, (int) q,
                                         derr[r], limit[r]);
         }
+    }
+    // sum() of nt rows of E where rank r keeps its own columns only (rank 0 the first (nt + 1) / 2): sends its partial of the other card's
+    // rows, adds the other's partial of its own. The other card's rows of x keep this card's partial. At most TS_FLOATS a direction
+    void sum_own(int r, float * x, int nt, int E, hipStream_t s) {
+        const int n0 = (nt + 1) / 2, c0 = r ? n0 : 0, nr = r ? nt - n0 : n0, p0 = r ? 0 : n0, np = nt - nr;
+        const uint32_t q = ++seq[r];
+        const int slot = q & 1, nb = std::max(1, std::min(TS_NB, (n0 * E + 255) / 256));
+        int * fm = dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS, * fo = dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
+        k_ts_sum_own<<<nb, 256, 0, s>>>(x + (size_t) p0 * E, np * E, x + (size_t) c0 * E, nr * E, dbuf[r][r] + slot * TS_FLOATS,
+                                        dbuf[r][r ^ 1] + slot * TS_FLOATS, fm, fo, (int) q, derr[r], limit[r]);
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
     void check() const {
