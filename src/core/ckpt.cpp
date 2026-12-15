@@ -62,6 +62,17 @@ void * CheckpointStore::alloc_host() {
 }
 
 void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, const std::string & ident, bool before_tail) {
+    // the host budget is spent: the buffer of the least recently used host checkpoint from `from` on, which goes (pinning a
+    // new one takes ~18 ms besides). Without this a store with every checkpoint in host RAM (a row or tensor split) saved
+    // no other once it was full (two MI25s, 4 GB: after 60 - 70 prompts), and the next regenerate read its whole prompt again
+    const auto oldest_host = [&](std::list<Item>::iterator from) -> void * {
+        auto it = items_.end();
+        for (auto k = from; k != items_.end(); ++k) if (k->host) it = k;
+        if (it == items_.end()) return nullptr;
+        void * p = it->host;
+        items_.erase(it);
+        return p;
+    };
     // Refresh only if the state belongs to the same tokens and image spans.
     for (auto it = items_.begin(); it != items_.end(); ++it)
         if (it->prefix == prefix && it->ident == ident) {
@@ -79,24 +90,27 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
     item.before_tail = before_tail;
     if (!item.vram && !item.host && free_vram_.empty() && !items_.empty()) {
         // demote the least recently used VRAM checkpoint to host (or drop it when the host budget is spent)
-        for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
-            if (!it->vram) continue;
-            it->host = alloc_host();
-            if (it->host) {
+        auto it = items_.end();
+        for (auto k = items_.begin(); k != items_.end(); ++k) if (k->vram) it = k;
+        if (it != items_.end()) {
+            void * h = alloc_host();
+            if (!h) h = oldest_host(std::next(it));   // used less recently than this one
+            if (h) {
+                it->host = h;
                 G9_CK(hipMemcpyAsync(it->host, it->vram, per_, hipMemcpyDeviceToHost, s));
                 G9_CK(hipStreamSynchronize(s));
                 free_vram_.push_back(it->vram);
                 it->vram = nullptr;
             } else {
                 free_vram_.push_back(it->vram);
-                items_.erase(std::next(it).base());
+                items_.erase(it);
             }
-            break;
         }
     }
     if (!item.vram && !item.host) {
         if (!free_vram_.empty()) { item.vram = free_vram_.back(); free_vram_.pop_back(); }
         else item.host = alloc_host();
+        if (!item.vram && !item.host) item.host = oldest_host(items_.begin());
     }
     if (item.vram) {
         copy_out(item.vram, hipMemcpyDeviceToDevice, s);
