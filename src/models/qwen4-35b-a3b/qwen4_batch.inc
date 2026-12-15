@@ -333,13 +333,14 @@ bool Qwen35::q4_attn_dense_b(int il, const int * slots, int B) {
 }
 
 // forward_n's dense attention after its prep: every column on the keys up to its own, decode()'s chunks, one launch each for the split
-// and the combine. G9_ATTN_COLS=0: two launches a column
+// and the combine. Host KV too: up to the dense range's end the rows 0 .. pbase + nt - 1 are in the ring, unwrapped (its W >= 4096 rows).
+// G9_ATTN_COLS=0: two launches a column
 bool Qwen35::q4_attn_cols(int il, int nt, int pbase) {
     const QwenConfig & c = c_;
     const int hd = c.head_dim, nh = c.n_head, nkv = c.n_head_kv;
     static const bool on = !getenv("G9_ATTN_COLS") || atoi(getenv("G9_ATTN_COLS")) != 0;
     static_assert(sizeof(AttnBTab::c) / sizeof(AttnBCol) >= (size_t) NMAX, "AttnBTab: a column a forward_n token");
-    if (!on || nt < 2 || nt > NMAX || hd != 256 || nh != 8 * nkv || kvq8_ || kvh_ || attn_old_) return false;
+    if (!on || nt < 2 || nt > NMAX || hd != 256 || nh != 8 * nkv || kvq8_ || attn_old_) return false;
     AttnBTab tab{};
     for (int b = 0; b < nt; ++b) {
         AttnBCol & a = tab.c[b];
