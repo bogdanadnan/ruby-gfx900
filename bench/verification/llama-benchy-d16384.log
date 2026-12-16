@@ -1,11 +1,11 @@
 [transformers] PyTorch was not found. Models won't be available and only tokenizers, configuration and file/data utilities can be used.
 Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
 llama-benchy (0.4.0)
-Date: 2026-12-15 11:48:58
+Date: 2026-12-16 12:34:59
 Benchmarking model: qwen4-35b-a3b-q4 at http://127.0.0.1:10006/v1
 Concurrency levels: [1]
 Error loading tokenizer 'qwen4-35b-a3b-q4': qwen4-35b-a3b-q4 is not a local folder and is not a valid model identifier listed on 'https://huggingface.co/models'
-If this is a private repository, make sure to pass a token having permission to this repo either by logging in with `hf auth login` or by passing `token=<your_token>` (lightweight tokenizer error: 401 Client Error. (Request ID: Root=1-6b21292a-429eb5de419c2f42443db140;b0f7ecaf-22a6-4bac-b1fd-7139781ac67a)
+If this is a private repository, make sure to pass a token having permission to this repo either by logging in with `hf auth login` or by passing `token=<your_token>` (lightweight tokenizer error: 401 Client Error. (Request ID: Root=1-6b228573-30c4a2ed271604332212b28b;3cd81e74-7993-4364-849a-e6dc46d88cdb)
 
 Repository Not Found for url: https://huggingface.co/qwen4-35b-a3b-q4/resolve/main/tokenizer.json.
 Please make sure you specified the correct `repo_id` and `repo_type`.
@@ -22,15 +22,15 @@ Warmup (System+Probe) complete. Delta: 26 tokens (Server: 49, Local context: 22,
 Running coherence test...
 Coherence test PASSED.
 Measuring latency using mode: generation...
-Average latency (generation): 1.71 ms
+Average latency (generation): 1.51 ms
 Running test: pp=512, tg=256, depth=16384, concurrency=1
   Warmup (batch size 1)...
   No complete token_ids in response, using stream usage token count
   Run 1/2 (batch size 1)...
   Run 2/2 (batch size 1)...
-Saving results to /home/bryan/src/g9r/w8int/verify/llama-benchy-d16384.json in JSON format...
+Saving results to /home/bryan/src/g9r/w9/final/verify/llama-benchy-d16384.json in JSON format...
 
 
 
 llama-benchy (0.4.0)
-date: 2026-12-15 11:48:58 | latency mode: generation
+date: 2026-12-16 12:34:59 | latency mode: generation

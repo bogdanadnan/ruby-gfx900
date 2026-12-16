@@ -51,7 +51,7 @@ echo "=== RUBY-GFX900 GIT COMMIT & SERVER ==="
 if [ -d "$HOME/src/ruby-gfx900/.git" ]; then
   git -C "$HOME/src/ruby-gfx900" log -n 1 --format="commit %H (%ad) %s" --date=iso
 fi
-ps -eo pid,cmd | grep '[g]9-server' || true
+ps -eo pid,cmd | grep '[g]9-server' | grep -v tailscaled || true
 echo ""
 echo "=== LIVE /v1/models & /slots ==="
 curl -s http://127.0.0.1:10006/v1/models || true

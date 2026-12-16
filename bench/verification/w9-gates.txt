@@ -1,0 +1,33 @@
+Wave 9 production gates: commit 9f9ca01, build/bin binaries, 2026-12-16 12:08-12:15 UTC
+
+=== 1. g9-api-test ===
+PASS required: tool-call? -> tool-call
+PASS required: tool-call* -> tool-call+ (first line, no newline)
+PASS required: no tool-call-root rule -> empty
+PASS required: an already mandatory rule -> empty
+PASS: 58 checks, 0 failed
+=== 2. --check-n matrix (KV_HOST=1/0, HC_CS=5/0) ===
+[G9_KV_HOST=1 G9_HC_CS=5] code.txt: check-n: 0 of 45 columns differ from decode() (max |diff| 0) -> PASS
+[G9_KV_HOST=1 G9_HC_CS=5] edit_src.py: check-n: 0 of 2732 columns differ from decode() (max |diff| 0) -> PASS
+[G9_KV_HOST=0 G9_HC_CS=5] code.txt: check-n: 0 of 45 columns differ from decode() (max |diff| 0) -> PASS
+[G9_KV_HOST=0 G9_HC_CS=5] edit_src.py: check-n: 0 of 2732 columns differ from decode() (max |diff| 0) -> PASS
+[G9_KV_HOST=1 G9_HC_CS=0] code.txt: check-n: 0 of 45 columns differ from decode() (max |diff| 0) -> PASS
+[G9_KV_HOST=1 G9_HC_CS=0] edit_src.py: check-n: 0 of 2732 columns differ from decode() (max |diff| 0) -> PASS
+=== 3. g9-kld (decode) ===
+  Mean KLD: 0.026472 +- 0.003219
+  Same top p: 94.902 %
+  PPL(ours) 5.3646  PPL(base) 5.2977  RMS dp 4.6717 %
+=== 4. g9-kld --prefill (full log: w9-kld-prefill.txt) ===
+  Mean KLD: 0.018088 +- 0.001590
+  Same top p: 95.098 %
+  PPL(ours) 5.2947  PPL(base) 5.2977  RMS dp 4.0313 %
+=== 5. g9-vbench --check, widths 1 to 24 (pre-merge build of the same commit) ===
+vbench --check: PASS 24 bad 0
+=== 6. kernel log (sudo dmesg) ===
+boot: 2026-12-15 18:06:14 UTC, read 2026-12-16T12:37:32Z
+amdgpu page faults since boot:
+2026-12-16T09:20:44,535746+00:00 amdgpu 0000:19:00.0: [gfxhub0] no-retry page fault (src_id:0 ring:24 vmid:8 p
+2026-12-16T09:25:17,732345+00:00 amdgpu 0000:19:00.0: [gfxhub0] no-retry page fault (src_id:0 ring:24 vmid:8 p
+2026-12-16T09:36:03,223369+00:00 amdgpu 0000:19:00.0: [gfxhub0] no-retry page fault (src_id:0 ring:24 vmid:8 p
+amdgpu page faults, ring timeouts or GPU resets since 2026-12-16T12:08 (start of these gates): 0
+The faults since boot came from h1, a development build of the decode graphs that was replaced before 9f9ca01.

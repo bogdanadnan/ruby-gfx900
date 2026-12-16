@@ -111,7 +111,7 @@ def main() -> int:
     ))
 
     bars.append((
-        f"Deep Context (~{w['deep_ctx_16k_decode']['prompt_tokens']//1000}K prompt)",
+        f"Deep Context (~{w['deep_ctx_16k_decode']['prompt_tokens']/1000:.0f}K prompt)",
         f"openai {sdk['openai_version']} · G9_KV_HOST=1 · real repo ctx",
         w["deep_ctx_16k_decode"]["decode_tps_mean"],
         w["deep_ctx_16k_decode"]["decode_tps_std"],
@@ -140,7 +140,7 @@ def main() -> int:
 
     W, H = 1440, 770
     max_val = max(v + s for _, _, v, s, _ in bars)
-    axis_max = max(450, int(math.ceil((max_val + 45) / 50.0) * 50))
+    axis_max = max(500, int(math.ceil((max_val + 100) / 50.0) * 50))
 
     bar_x = 372
     bar_w = 535
@@ -152,12 +152,12 @@ def main() -> int:
         f'<title>ruby-gfx900 Independent Third-Party Verification</title>',
         f'<rect width="{W}" height="{H}" rx="18" fill="#0d1117"/>',
         f'<rect x="14" y="14" width="{W-28}" height="{H-28}" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>',
-        f'<text x="44" y="64" font-size="29" font-weight="700" fill="#f0f6fc">ruby-gfx900 (Wave 8) — Independent Third-Party Verification</text>',
-        f'<text x="44" y="92" font-size="15.5" fill="#8b949e">Client-side wall-clock streaming (zero server-timing trust) · 2× AMD MI25 (gfx900, 196K host-KV) · commit ccfbee0</text>',
+        f'<text x="44" y="64" font-size="29" font-weight="700" fill="#f0f6fc">ruby-gfx900 (Wave 9) — Independent Third-Party Verification</text>',
+        f'<text x="44" y="92" font-size="15.5" fill="#8b949e">Client-side wall-clock streaming (zero server-timing trust) · 2× AMD MI25 (gfx900, 196K host-KV) · commit 9f9ca01</text>',
     ]
 
     # Grid lines
-    for tick in range(0, axis_max + 1, 50):
+    for tick in range(0, axis_max + 1, 100):
         tx = bar_x + (tick / axis_max) * bar_w
         out.append(f'<line x1="{tx:.1f}" y1="{row_y0 - 10}" x2="{tx:.1f}" y2="{row_y0 + len(bars)*row_h - 6}" stroke="#21262d" stroke-width="1"/>')
         out.append(f'<text x="{tx:.1f}" y="{row_y0 + len(bars)*row_h + 14}" font-size="13" font-family="{MONO}" text-anchor="middle" fill="#6e7681">{tick}</text>')
@@ -202,8 +202,8 @@ def main() -> int:
         ("16 GiB ReBAR (sysfs)", "17,163,091,968 B visible × 2 cards"),
         ("AVFS Keep Module", "vega10_avfs_keep active (flips=4)"),
         ("Output Validity", "llama-benchy PASS · 6/6 AST+edits PASS"),
-        ("Exactness & API Gates", "0/2,741 --check-n · 58/58 g9-api-test"),
-        ("Reference Parity", "KLD 0.0265 · PPL 5.365 vs 5.298"),
+        ("Exactness & API Gates", "0/2,732 --check-n · 58/58 g9-api-test"),
+        ("Reference Parity", "KLD 0.0265 decode · 0.0181 prefill"),
     ]
     iy = cy + 68
     for k, v in items:

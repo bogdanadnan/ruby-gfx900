@@ -1,0 +1,22 @@
+g9: row split: half of the heads and of every expert's rows on card 0, half on card 1, the rest on both
+g9: tune /home/bryan/src/ruby-gfx900/build/bin/../../tune/Qwen4-35B-A3B-UD-Q4_K_XL.tune: 2 entries
+weights: 555 matrices + 325 arrays, 12.31 GB on the device, 8.7 s
+qwen4: n-gram table /home/bryan/src/ruby-models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf, 15.36 GB (host mmap)
+g9: tune /home/bryan/src/ruby-gfx900/build/bin/../../tune/Qwen4-35B-A3B-UD-Q4_K_XL.tune: 2 entries
+weights: 555 matrices + 325 arrays, 12.31 GB on the device, 8.5 s
+qwen4: n-gram table /home/bryan/src/ruby-models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf, 15.36 GB (host mmap)
+kld: /home/bryan/src/ruby-models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf vs /home/bryan/src/g9r/kld/qwen4-ud-q4kxl.kldbase
+  n_ctx 512, 4 chunks (running 4), vocab 248320, add_bos 0, scored 255 per chunk (from position 256)
+  chunk 0: mean KLD 0.011182, same top 96.86%  (193.2 tok/s so far)
+  chunk 1: mean KLD 0.018593, same top 95.69%  (285.5 tok/s so far)
+  chunk 2: mean KLD 0.027792, same top 93.73%  (341.5 tok/s so far)
+  chunk 3: mean KLD 0.014787, same top 94.12%  (374.2 tok/s so far)
+qwen4 ple gather: 8 calls 4088 tokens 171.752 ms (0.0420 ms a token; max call 26.648 ms)
+RESULT positions 1020
+  Mean KLD: 0.018088 +- 0.001590
+  Median KLD: 0.003762
+  99.0% KLD: 0.249199
+  Maximum KLD: 0.758089
+  Same top p: 95.098 %
+  PPL(ours) 5.2947  PPL(base) 5.2977  RMS dp 4.0313 %
+KLD GATE FAIL (mean <= 0.01, same top >= 95%)

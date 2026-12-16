@@ -87,9 +87,9 @@ def banner(t):
         f'text-anchor="middle" fill="{t["accent"]}" letter-spacing="0.5">gfx900</text>'
     )
     chips = [
-        "182–197 tok/s Cold Decode",
-        "414 tok/s Claude Code Edits",
-        "~1,270 tok/s Prefill",
+        "179–230 tok/s Cold Code",
+        "453–485 tok/s Claude Code Edits",
+        "~1,850 tok/s Prefill",
         "196K Ctx · 2× MI25 (32 GiB HBM2)",
     ]
     cw = [28 + 9.0 * len(c) for c in chips]
@@ -133,9 +133,9 @@ def social():
         f'text-anchor="middle" fill="{t["accent"]}" letter-spacing="0.5">gfx900</text>'
     )
     chips = [
-        "182–197 tok/s Cold Decode",
-        "414 tok/s Claude Code Edits",
-        "~1,270 tok/s Prefill (196K)",
+        "179–230 tok/s Cold Code",
+        "453–485 tok/s Claude Code Edits",
+        "~1,850 tok/s Prefill (pp2048)",
         "2× $120 MI25 · 32 GiB HBM2",
     ]
     cw = [30 + 9.6 * len(c) for c in chips]
@@ -195,16 +195,16 @@ def architecture(t):
     o.append(box(342, 108, 400, 110, "Loader + lossless repacker",
                  ["Weights repacked to GPU-friendly layouts", "(v4, ROW, R4), bit-exact with GGUF (~22 s);",
                   "host mmap n-gram table + pinned host KV"], t))
-    o.append(box(802, 108, 366, 110, "Dual-GPU row-split", ["Cuts heads &amp; routed experts across 2 cards", "Column-cut FFN/KO + row-split MTP;", "14.7 GiB/card @ 196K ctx (250K fit)"], t))
+    o.append(box(802, 108, 366, 110, "Dual-GPU row-split", ["Cuts heads &amp; routed experts across 2 cards", "Column-owned residual + halved exchanges;", "14.2 GiB/card @ 196K ctx (NMAX=24)"], t))
     o.append(arrow(282, 163, 342, 163, a) + arrow(742, 163, 802, 163, a))
     # run row
-    o.append(box(32, 280, 360, 150, "Decode (gfx900 Wave 8)", ["Inline sdot4 + single-read mv_gfx900/k_ffm", "Fused k_hcw mixers + g9_code_pf (0 spills)",
-                                               "Split-K attention + host-RAM KV (196K)", "GPU top-K sampling (182–197 tok/s cold)"], t, accent=True))
-    o.append(box(420, 280, 360, 150, "Prefill (~1,270 tok/s)", ["Packed 16-bit MoE GEMM (mmqk_pk.inc)", "Vectorized FP16 conv + stream overlap",
-                                                "GDN scan split + GEMM attention", "1024-token chunks (~3.2 s for pp4096)"], t, accent=True))
-    o.append(box(808, 280, 360, 150, "MTP + Lookup (NMAX=16)", ["Row-split MTP head + wide Q6_K lm_head",
-                                                                  "G9_LOOKUP_STRIP matches numbered Read lines", "1–16 col single-read Q8_0/BF16 matvecs",
-                                                                  "Lossless: 0/2,741 --check-n diffs (414 t/s)"], t, accent=True))
+    o.append(box(32, 280, 360, 150, "Decode (gfx900 Wave 9)", ["Dual-card hipGraphs (G9_Q4_GRAPH) + 64-CU FFN", "BF16 router + 64-CU k_hcx + register QSA top-K",
+                                               "Batched host-KV dense attn + identity slots", "110 tok/s no-draft · 179–230 tok/s cold MTP"], t, accent=True))
+    o.append(box(420, 280, 360, 150, "Prefill (pp4096 1,807 tok/s)", ["FP16 rocBLAS GEMMs + fp32-folded k_gemm_hk", "FP16 bus sums + token-parallel HC &amp; shared",
+                                                "Packed 16-bit MoE GEMM (mmqk_pk.inc)", "pp4096 in ~2.27 s (+55% in a same-day A/B)"], t, accent=True))
+    o.append(box(808, 280, 360, 150, "MTP + Lookup (NMAX=24)", ["Joint-prob MTP stopping (depth 6) + LRU ckpt",
+                                                                  "Anchored lookup past breaks + grep/diff strip", "1–24 col single-read Q8_0/BF16 matvecs",
+                                                                  "Lossless: 0/2,732 --check-n (453–485 t/s)"], t, accent=True))
     o.append(arrow(585, 218, 585, 280, a))
     # serve row
     o.append(box(32, 512, 520, 96, "Text &amp; vision side (vendored llama.cpp, CPU)", ["Tokenizer, chat templates, sampler settings, mmproj vision", "Line-number-stripped prompt shadow built on HTTP thread (~1.1 ms)"], t))

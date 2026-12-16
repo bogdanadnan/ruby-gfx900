@@ -1,13 +1,13 @@
-Official SDK Independent Client-Side Verifier | openai==3.69.1 | anthropic==2.21.0
+Official SDK Independent Client-Side Verifier | openai==3.71.0 | anthropic==2.21.0
 Target: http://127.0.0.1:10006 | Model: qwen4-35b-a3b-q4 | Runs: 3
 
 Workload                   SDK / Route                 Prompt    Out  TTFT(ms)   Prefill     Decode (tok/s)
 ------------------------------------------------------------------------------------------------------------
-cold_code_greedy           openai /v1/chat/completions      75    512     186.3   403.8/s  197.20 ± 7.74  tok/s
-cold_code_sampled          openai /v1/chat/completions      75    512     175.4   427.6/s  175.91 ± 3.95  tok/s
-reasoning_sampled          openai /v1/chat/completions      88    512     189.6   464.2/s  130.97 ± 13.88 tok/s
-claude_code_read_write     anthropic /v1/messages        3172   1600    3260.6   972.9/s  409.35 ± 6.55  tok/s  [AST+edits PASS]
-plain_file_edit            anthropic /v1/messages        1923   1600    1736.8  1107.2/s  412.01 ± 2.38  tok/s  [AST+edits PASS]
-deep_ctx_16k_decode        openai /v1/chat/completions   19411    384   20101.9   965.6/s  163.15 ± 6.70  tok/s
+cold_code_greedy           openai /v1/chat/completions      75    512     158.5   477.7/s  230.06 ± 16.17 tok/s
+cold_code_sampled          openai /v1/chat/completions      75    512     146.0   513.7/s  189.38 ± 8.50  tok/s
+reasoning_sampled          openai /v1/chat/completions      88    512     160.0   550.3/s  155.21 ± 22.65 tok/s
+claude_code_read_write     anthropic /v1/messages        3172   1600    2150.6  1475.1/s  452.85 ± 8.42  tok/s  [AST+edits PASS]
+plain_file_edit            anthropic /v1/messages        1923   1600    1116.6  1722.5/s  465.85 ± 10.07 tok/s  [AST+edits PASS]
+deep_ctx_16k_decode        openai /v1/chat/completions   19853    384   13969.4  1421.2/s  178.00 ± 2.86  tok/s
 
-Saved full JSON report to /home/bryan/src/g9r/w8int/verify/sdk_verify.json
+Saved full JSON report to /home/bryan/src/g9r/w9/final/verify/sdk_verify.json
