@@ -52,13 +52,13 @@ AMD dropped official ROCm support for `gfx900` (Vega 10) years ago, and `gfx900`
 
 [![455 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](charts/demo-455tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.9-wave9/demo-455tps.mp4)
 
-*Real-time (`1.0×`) capture against `/v1/messages` (`qwen4-35b-a3b-q4`, Wave 9 `9f9ca01`, 196K host-KV): 3,417-token numbered `Read` prompt, nothing cached, → 2,058-token `Write` refactor (203 lines, verified) in **4.52 s (`455.5 tok/s`)**, alongside live 100 ms dual-MI25 sysfs power (`49 W` idle, `477 W` peak combined) and temps (peak `51 °C` HBM2). Wave 8 wrote the same text at `387.1 tok/s`. Click the preview or grab the [full 1080p 30fps MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.9-wave9/demo-455tps.mp4).*
+*Real-time (`1.0×`) capture against `/v1/messages` (`qwen4-35b-a3b-q4`, Wave 9 `143172f`, 196K host-KV): 3,417-token numbered `Read` prompt, nothing cached, → 2,058-token `Write` refactor (203 lines, verified) in **4.52 s (`455.5 tok/s`)**, alongside live 100 ms dual-MI25 sysfs power (`49 W` idle, `477 W` peak combined) and temps (peak `51 °C` HBM2). Wave 8 wrote the same text at `387.1 tok/s`. Click the preview or grab the [full 1080p 30fps MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.9-wave9/demo-455tps.mp4).*
 
 ---
 
 ## Benchmarks (Dual AMD MI25, 32 GiB HBM2, 250 W Unlock)
 
-Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G9_RSPLIT=0,1`, `G9_KV_HOST=1`, Ubuntu Linux, ROCm 6.3.4 container, **Wave 9** commit `9f9ca01`.
+Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G9_RSPLIT=0,1`, `G9_KV_HOST=1`, Ubuntu Linux, ROCm 6.3.4 container, **Wave 9** commit `143172f`.
 
 ![Decode Progression](charts/progression.png)
 
@@ -66,11 +66,11 @@ Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G
 | :--- | :--- | :--- | ---: | :--- |
 | `llama.cpp` Vulkan (patched, pinned MTP) | Greedy code | 131K | **78.7** | Production `sync_fd` baseline |
 | `ruby-gfx900` **Wave 9** (`--mtp 0`, no draft) | Greedy code | 16K | **110.0** | Pure HIP dual-MI25 row-split (`100.7` in Wave 8) |
-| `ruby-gfx900` Wave 7 (`ced33b5`) | Greedy code / Claude Code edit | 196K | **172.1 / 297.7** | Official SDKs, client wall clock |
-| `ruby-gfx900` Wave 8 (`ccfbee0`) | Greedy code / Claude Code edit | 196K | **197.2 / 409.4** | Official SDKs, client wall clock |
-| `ruby-gfx900` **Wave 9** (`9f9ca01`) | **Greedy code / Claude Code edit** | 196K | **230.1 / 452.9** | Official SDKs, client wall clock (**+17% / +11%** over Wave 8) |
-| `ruby-gfx900` **Wave 9** (`9f9ca01`) | **Edits, warm server** | 196K | **468.1 / 471.9 / 484.8** | Claude Code `Read→Write` / plain edit / 28K-token numbered edit |
-| `ruby-gfx900` **Wave 9** (`9f9ca01`) | **Sampled `t=1`, warm server** | 196K | **203.5 / 166.1 / 165.3** | Code / reasoning / 25K-token prompt |
+| `ruby-gfx900` Wave 7 (`77811b2`) | Greedy code / Claude Code edit | 196K | **172.1 / 297.7** | Official SDKs, client wall clock |
+| `ruby-gfx900` Wave 8 (`b51577b`) | Greedy code / Claude Code edit | 196K | **197.2 / 409.4** | Official SDKs, client wall clock |
+| `ruby-gfx900` **Wave 9** (`143172f`) | **Greedy code / Claude Code edit** | 196K | **230.1 / 452.9** | Official SDKs, client wall clock (**+17% / +11%** over Wave 8) |
+| `ruby-gfx900` **Wave 9** (`143172f`) | **Edits, warm server** | 196K | **468.1 / 471.9 / 484.8** | Claude Code `Read→Write` / plain edit / 28K-token numbered edit |
+| `ruby-gfx900` **Wave 9** (`143172f`) | **Sampled `t=1`, warm server** | 196K | **203.5 / 166.1 / 165.3** | Code / reasoning / 25K-token prompt |
 
 * **Prefill (`g9-gen`):** `pp512` **`1,505`**, `pp2048` **`1,961`**, `pp4096` **`1,807`**, `pp8192` **`1,741 tok/s`**: 31%, 47%, 55% and 52% over Wave 8 in the same session. (Wave 8 re-ran at `1,166` for `pp4096`, below the `1,269` we published for it; against that figure the gain is 42%.) · **Model load:** `~22 s`
 * **Cold code depends on the prompt.** The `179–230` range is two greedy prompts: a 60-token server prompt (`178.8`) and the SDK verifier's (`230.1`). The 60-token prompt did not get faster (`182.5` at 32K in Wave 8, `176.1` now): FP16 prefill rounds differently, so it writes a different answer that drafts less well. Compared on identical text, decode is 7–13% faster.
@@ -100,7 +100,7 @@ How two `$120–$150` 2017 MI25s stack up on **Qwen4-35B-A3B Q4** value efficien
 
 ## Independent Proof & Verification
 
-Extraordinary speed claims on 2017 GPUs deserve **zero-trust third-party proof**. Every measurement below was captured live against `g9-server` (**Wave 9** commit `9f9ca01`, 196K host-KV, dual MI25s) using **official and community-trusted tools** timing strictly on the **client wall clock**—never trusting server-reported `tok/s`. All raw JSONs, verbatim logs, and reproducible scripts are committed in [`bench/verification/`](bench/verification/) and [`docs/verification.md`](docs/verification.md).
+Extraordinary speed claims on 2017 GPUs deserve **zero-trust third-party proof**. Every measurement below was captured live against `g9-server` (**Wave 9** commit `143172f`, 196K host-KV, dual MI25s) using **official and community-trusted tools** timing strictly on the **client wall clock**—never trusting server-reported `tok/s`. All raw JSONs, verbatim logs, and reproducible scripts are committed in [`bench/verification/`](bench/verification/) and [`docs/verification.md`](docs/verification.md).
 
 ![Independent Third-Party Verification](charts/verification.png)
 
@@ -229,17 +229,17 @@ Read the full methodology, thermal/power breakdown, and `llama-benchy` `e2e_ttft
 ### Key Additions Over Upstream `ruby-gfx906`
 
 1. **`gfx900` (Vega 10) Backend (Waves 1–9):**
-   * Inline GCN assembly `sdot4` emulation (`bad719e`) + `--fp-contract=off` correctness fixes
-   * Rolled K-quant / `k_ffn` / `k_hcfn` / `k_q4_hcf` loops + `g9_code_pf` self-prefetch & `g9_lsync` (`bef194a`, `7070798`) keeping hot kernels under the 32 KiB I-cache with 0 VGPR spills
-   * Wave 8 multi-column kernels (`mv_gfx900.hip`, `k_hcw<1..4>`, `rs::k_ffm`, `mmqk_pk.inc`): single-read 1–16 column `Q8_0`/`BF16` matvecs & wide `Q6_K` `lm_head` (`~3,900 → 1,141 µs`), fused side-by-side mixers, exact packed 16-bit MoE decode (`v_pk_mad_u16`/`v_sad_u16`) & prefill (`pp4096` `+25.3%` to `1,269 tok/s`), plus row-split MTP drafting (`61c940a`, `d8bc267`, `66d616a`, `ccfbee0`)
+   * Inline GCN assembly `sdot4` emulation (`34e0158`) + `--fp-contract=off` correctness fixes
+   * Rolled K-quant / `k_ffn` / `k_hcfn` / `k_q4_hcf` loops + `g9_code_pf` self-prefetch & `g9_lsync` (`d21dd8a`, `4b20eea`) keeping hot kernels under the 32 KiB I-cache with 0 VGPR spills
+   * Wave 8 multi-column kernels (`mv_gfx900.hip`, `k_hcw<1..4>`, `rs::k_ffm`, `mmqk_pk.inc`): single-read 1–16 column `Q8_0`/`BF16` matvecs & wide `Q6_K` `lm_head` (`~3,900 → 1,141 µs`), fused side-by-side mixers, exact packed 16-bit MoE decode (`v_pk_mad_u16`/`v_sad_u16`) & prefill (`pp4096` `+25.3%` to `1,269 tok/s`), plus row-split MTP drafting (`61c940a`, `d8bc267`, `66d616a`, `b51577b`)
    * Dual-GPU `rsplit` column-cut exchanges (`G9_RS_FFN_COL`, `G9_RS_KO`) + split `k_hcfn` columns across both cards (`G9_HC_CS=5`)
-   * Wave 9 prefill (`df7bb06`, `b5a41d3`, `4fc64c9`): FP16 rocBLAS GEMMs, FP16 cross-card sums, and a token-parallel shared expert and mixer
-   * Wave 9 decode (`c5d61e8`, `65a8336`, `86d1eb4`, `9f9ca01`): FFN and mixer kernels cut to keep all 64 CUs busy, batched host-KV attention, and decode passes captured as HIP graphs on each card (`G9_Q4_GRAPH`, on by default; worth 1–2%, see [`docs/dev/decode-graphs.md`](docs/dev/decode-graphs.md))
+   * Wave 9 prefill (`0ba9018`, `c8f8ecd`, `0e6b139`): FP16 rocBLAS GEMMs, FP16 cross-card sums, and a token-parallel shared expert and mixer
+   * Wave 9 decode (`9957d7c`, `ae049c8`, `75d4592`, `143172f`): FFN and mixer kernels cut to keep all 64 CUs busy, batched host-KV attention, and decode passes captured as HIP graphs on each card (`G9_Q4_GRAPH`, on by default; worth 1–2%, see [`docs/dev/decode-graphs.md`](docs/dev/decode-graphs.md))
 2. **Coding-Agent Acceleration (`G9_LOOKUP_RUN`, `G9_LOOKUP_STRIP`, `NMAX=24`):**
-   * `G9_LOOKUP_RUN` (`3f25b8d`): long prompt-lookup matches verify directly without invoking the MTP draft head
-   * `G9_LOOKUP_STRIP` (`8cd7120`, on by default): maintains a lossless line-number-stripped shadow of prompt tokens so Claude Code's line-numbered `Read` tool outputs (`  42→  ...`) match verbatim during `Write`/`Edit` tool calls (`~1.1 ms` overhead at 2.5K tokens / `~8.7 ms` at 28K tokens)
-   * `NMAX=24` (`1ee152f`, 16 since Wave 7): a lookup run checks up to 24 tokens in one pass
-   * Anchored lookup (`2fa9db7`) picks the match back up after an edited line and also strips `grep -n` and `diff` prefixes; MTP drafting (`517e95b`) stops on the joint probability of the draft, up to 6 tokens deep
+   * `G9_LOOKUP_RUN` (`c565200`): long prompt-lookup matches verify directly without invoking the MTP draft head
+   * `G9_LOOKUP_STRIP` (`9aff9be`, on by default): maintains a lossless line-number-stripped shadow of prompt tokens so Claude Code's line-numbered `Read` tool outputs (`  42→  ...`) match verbatim during `Write`/`Edit` tool calls (`~1.1 ms` overhead at 2.5K tokens / `~8.7 ms` at 28K tokens)
+   * `NMAX=24` (`0be2596`, 16 since Wave 7): a lookup run checks up to 24 tokens in one pass
+   * Anchored lookup (`5208b68`) picks the match back up after an edited line and also strips `grep -n` and `diff` prefixes; MTP drafting (`1f45ea1`) stops on the joint probability of the draft, up to 6 tokens deep
 3. **Drop-In Claude Code Compatibility (`/v1/messages`):**
    * Supports `tool_reference`, `output_config.effort` / `reasoning_effort`, `system`/`developer` roles inside `messages[]`, server-tool block handling, and lock-free `GET /slots` telemetry
 

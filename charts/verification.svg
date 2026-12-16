@@ -3,7 +3,7 @@
 <rect width="1440" height="770" rx="18" fill="#0d1117"/>
 <rect x="14" y="14" width="1412" height="742" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>
 <text x="44" y="64" font-size="29" font-weight="700" fill="#f0f6fc">ruby-gfx900 (Wave 9) — Independent Third-Party Verification</text>
-<text x="44" y="92" font-size="15.5" fill="#8b949e">Client-side wall-clock streaming (zero server-timing trust) · 2× AMD MI25 (gfx900, 196K host-KV) · commit 9f9ca01</text>
+<text x="44" y="92" font-size="15.5" fill="#8b949e">Client-side wall-clock streaming (zero server-timing trust) · 2× AMD MI25 (gfx900, 196K host-KV) · commit 143172f</text>
 <line x1="372.0" y1="118" x2="372.0" y2="650" stroke="#21262d" stroke-width="1"/>
 <text x="372.0" y="670" font-size="13" font-family="ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace" text-anchor="middle" fill="#6e7681">0</text>
 <line x1="461.2" y1="118" x2="461.2" y2="650" stroke="#21262d" stroke-width="1"/>

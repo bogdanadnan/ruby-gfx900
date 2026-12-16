@@ -176,7 +176,7 @@ def render_svg() -> tuple[str, int, int]:
         )
 
     lines.append(
-        f'<text x="46" y="{height - 38}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 Wave 9 (9f9ca01; full ~$600 Dell 5820 build = 35.7/$100, 110 t/s no-draft = 36.7/$100, 453–485 t/s edits = 151–162/$100).</text>'
+        f'<text x="46" y="{height - 38}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 Wave 9 (143172f; full ~$600 Dell 5820 build = 35.7/$100, 110 t/s no-draft = 36.7/$100, 453–485 t/s edits = 151–162/$100).</text>'
     )
     lines.append(
         f'<text x="46" y="{height - 22}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">MI50 from G0ldd1/ruby-gfx906 2.1.1. Other GPUs/systems use published community Qwen3.5/4-35B-A3B Q4 decode ranges and approximate Dec 2026 street prices.</text>'

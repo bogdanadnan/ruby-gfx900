@@ -153,7 +153,7 @@ def main() -> int:
         f'<rect width="{W}" height="{H}" rx="18" fill="#0d1117"/>',
         f'<rect x="14" y="14" width="{W-28}" height="{H-28}" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1.5"/>',
         f'<text x="44" y="64" font-size="29" font-weight="700" fill="#f0f6fc">ruby-gfx900 (Wave 9) — Independent Third-Party Verification</text>',
-        f'<text x="44" y="92" font-size="15.5" fill="#8b949e">Client-side wall-clock streaming (zero server-timing trust) · 2× AMD MI25 (gfx900, 196K host-KV) · commit 9f9ca01</text>',
+        f'<text x="44" y="92" font-size="15.5" fill="#8b949e">Client-side wall-clock streaming (zero server-timing trust) · 2× AMD MI25 (gfx900, 196K host-KV) · commit 143172f</text>',
     ]
 
     # Grid lines

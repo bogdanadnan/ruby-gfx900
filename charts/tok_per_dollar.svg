@@ -73,6 +73,6 @@
 <rect x="455" y="661" width="540" height="28" fill="#0d1117" rx="6"/>
 <rect x="455" y="661" width="10.6" height="28" fill="#64748b" rx="6"/>
 <text x="475.6" y="680" fill="#e6edf3" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5" font-weight="700">1.6 t/s per $100  (55 t/s)</text>
-<text x="46" y="782" fill="#8b949e" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 Wave 9 (9f9ca01; full ~$600 Dell 5820 build = 35.7/$100, 110 t/s no-draft = 36.7/$100, 453–485 t/s edits = 151–162/$100).</text>
+<text x="46" y="782" fill="#8b949e" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 Wave 9 (143172f; full ~$600 Dell 5820 build = 35.7/$100, 110 t/s no-draft = 36.7/$100, 453–485 t/s edits = 151–162/$100).</text>
 <text x="46" y="798" fill="#8b949e" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">MI50 from G0ldd1/ruby-gfx906 2.1.1. Other GPUs/systems use published community Qwen3.5/4-35B-A3B Q4 decode ranges and approximate Dec 2026 street prices.</text>
 </svg>

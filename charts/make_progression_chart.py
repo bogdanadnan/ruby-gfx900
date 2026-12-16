@@ -2,7 +2,7 @@
 """Render charts/progression.png and charts/workloads.png at 2x with headless Chrome.
 
 The Wave 9 SDK figures are read from bench/verification/sdk_verify.json. The Wave 7 and Wave 8 ones are the
-same verifier's means, from that file at 53e3055^ and 53e3055. The other figures are warm-server medians.
+same verifier's means, from that file at ebeeb59^ and ebeeb59. The other figures are warm-server medians.
 """
 from __future__ import annotations
 
@@ -72,12 +72,12 @@ def make_progression() -> None:
     rows = [
         ("llama.cpp Vulkan (patched, MTP)", "Greedy code, production baseline", 78.7, "", "#64748b"),
         ("Wave 9, no draft (--mtp 0)", "Greedy code, g9-gen (100.7 in Wave 8)", 110.0, "", "#38bdf8"),
-        ("Wave 7 cold greedy code", "ced33b5 · openai SDK", 172.1, "", "#9f1239"),
-        ("Wave 8 cold greedy code", "ccfbee0 · openai SDK", 197.2, "", "#e11d48"),
-        ("Wave 9 cold greedy code", "9f9ca01 · openai SDK", sdk("cold_code_greedy"), "", "#fb7185"),
-        ("Wave 7 Claude Code Read→Write", "ced33b5 · anthropic SDK", 297.7, "", "#047857"),
-        ("Wave 8 Claude Code Read→Write", "ccfbee0 · anthropic SDK", 409.4, "", "#10b981"),
-        ("Wave 9 Claude Code Read→Write", "9f9ca01 · anthropic SDK · edits verified", sdk("claude_code_read_write"), "", "#6ee7b7"),
+        ("Wave 7 cold greedy code", "77811b2 · openai SDK", 172.1, "", "#9f1239"),
+        ("Wave 8 cold greedy code", "b51577b · openai SDK", 197.2, "", "#e11d48"),
+        ("Wave 9 cold greedy code", "143172f · openai SDK", sdk("cold_code_greedy"), "", "#fb7185"),
+        ("Wave 7 Claude Code Read→Write", "77811b2 · anthropic SDK", 297.7, "", "#047857"),
+        ("Wave 8 Claude Code Read→Write", "b51577b · anthropic SDK", 409.4, "", "#10b981"),
+        ("Wave 9 Claude Code Read→Write", "143172f · anthropic SDK · edits verified", sdk("claude_code_read_write"), "", "#6ee7b7"),
     ]
 
     o = [

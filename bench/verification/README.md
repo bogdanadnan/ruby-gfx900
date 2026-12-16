@@ -1,6 +1,6 @@
 # Independent Verification Artifacts (`ruby-gfx900`)
 
-This directory contains **raw outputs** from official and community-trusted tools run against a live dual-AMD Instinct MI25 (`gfx900`, 32 GiB HBM2, 196K host-KV) `g9-server` instance (**Wave 9**, commit `9f9ca01`).
+This directory contains **raw outputs** from official and community-trusted tools run against a live dual-AMD Instinct MI25 (`gfx900`, 32 GiB HBM2, 196K host-KV) `g9-server` instance (**Wave 9**, commit `143172f`).
 
 See [`docs/verification.md`](../../docs/verification.md) for the full narrative analysis and methodology, or reproduce every file yourself with:
 

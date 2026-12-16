@@ -926,7 +926,7 @@ private:
         static const int LKFIRST = std::min(NV - 1, getenv("G9_LOOKUP_FIRST") ? std::max(1, atoi(getenv("G9_LOOKUP_FIRST"))) : 7);
         // G9_LOOKUP_WIDE_LEN (default 24, LookupCtl's longest bucket): a run goes past LKFIRST drafts only on a match of
         // this many tokens or more (a file copied back); shorter ones offer what a plain cycle does, so other replies
-        // draft as NMAX 8 did (prose, think, code: the same drafts accepted a cycle as 8cd7120)
+        // draft as NMAX 8 did (prose, think, code: the same drafts accepted a cycle as 9aff9be)
         static const int LKWIDE = getenv("G9_LOOKUP_WIDE_LEN") ? atoi(getenv("G9_LOOKUP_WIDE_LEN")) : 24;
         if (m.n_past() + Dmax + 1 >= n_ctx_) { out.finish = "length"; S.done = true; return; }
         std::vector<int32_t> d(NM), in(NM), ys(NM), nd(NM);

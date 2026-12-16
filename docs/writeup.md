@@ -39,24 +39,24 @@ Stock `llama.cpp` HIP on `gfx900`, meanwhile, was actually *slower* than Vulkan 
 
 [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) already proved how fast custom HIP kernels can be on `gfx906` (MI50 / MI60 / Radeon VII). Porting it to `gfx900` meant working around everything Vega 10 lacks compared to Vega 20:
 
-* **No `v_dot4` (`dp4a`):** Emulated `sdot4` in inline GCN assembly (`bad719e`) plus `--fp-contract=off` correctness fixes so KLD stayed clean.
+* **No `v_dot4` (`dp4a`):** Emulated `sdot4` in inline GCN assembly (`34e0158`) plus `--fp-contract=off` correctness fixes so KLD stayed clean.
 * **Instruction-fetch stalls on unrolled K-quant loops:** Rolling the inner loops in `k_ffn`, `k_hcfn`, and `k_q4_hcf` shrank hot kernel footprints and immediately freed decode throughput.
 * **One cross-card exchange per layer:** Cutting `attn_output` / `ssm_out` (`G9_RS_KO`) and routed expert `down` projections (`G9_RS_FFN_COL`) by columns eliminated redundant PCIe all-reduces across the two cards.
-* **Narrow MTP `eh_proj` matvecs (`0d3d6fd`):** During speculative decode, the MTP head runs `eh_proj` on `≤ 8` columns. Routing those through matvecs instead of the prefill GEMM cut draft step time from `1.18 ms → 0.98 ms`.
+* **Narrow MTP `eh_proj` matvecs (`49eea37`):** During speculative decode, the MTP head runs `eh_proj` on `≤ 8` columns. Routing those through matvecs instead of the prefill GEMM cut draft step time from `1.18 ms → 0.98 ms`.
 * **196K context via pinned host KV (`G9_KV_HOST=1`):** Both cards sit at **14.2 GiB / 16 GiB VRAM** with KV spilled to pinned host DDR4 (~5.6 GiB GTT at 196K ctx), which costs little decode speed (Claude Code edits: `467.4 tok/s` at 32K, `457.2` at 196K, measured just before the decode graphs).
-* **Wave 7 (`bef194a`, `647d690`, `ced33b5`) — breaking 300+ tok/s on edits:**
+* **Wave 7 (`d21dd8a`, `10427ff`, `77811b2`) — breaking 300+ tok/s on edits:**
   * Rolled `rs::k_ffn<*, Q6_K>` down-proj under Vega 10's 32 KiB I-cache (`47.4 → 32.7 KB`, VGPR `128 → 114`, **6 → 0 register spills**).
   * Widened speculative verification (`NMAX 8 → 16`, only +32 MiB VRAM/card), gating wide runs on contiguous matches `≥ 24` tokens so long lookup spans verify up to **13.97 tokens per cycle**.
   * Split `k_hcfn` columns across both cards from `5..16` columns (`G9_HC_CS=5`, bit-identical `8+8` split at `nt=16`).
-* **Wave 8 (`7070798`..`ccfbee0`) — breaking 400+ tok/s on edits & 1,270 tok/s prefill:**
+* **Wave 8 (`4b20eea`..`b51577b`) — breaking 400+ tok/s on edits & 1,270 tok/s prefill:**
   * **Single-read 1–16 column `Q8_0`/`BF16` matvecs & wide `Q6_K` `lm_head` (`mv_gfx900.hip`, `66d616a`):** Reads weights once across all active verification columns, cutting 16-column `lm_head` time from `~3,900 → 1,141 µs` and merging 5 attention matrices (`364 → 94 µs`) with 0 VGPR spills.
-  * **Fused side-by-side mixers & multi-column packed MoE (`7070798`, `61c940a`, `d8bc267`):** `k_hcw<1..4>` runs mixer norms and the down-projection side by side; `rs::k_ffm` reads each expert once across multiple verification columns using exact packed 16-bit `v_pk_mad_u16`/`v_sad_u16`; `g9_code_pf` + `g9_lsync` keep memory loads in flight across LDS barriers and prefetch kernel code.
-  * **Packed 16-bit MoE prefill & row-split MTP (`ccfbee0`):** `mmqk_pk.inc` doubles MoE prefill MAC throughput on Vega 10 (`pp4096`: `1,012 → 1,269 tok/s`, **+25.3%**), paired with vectorized FP16 depthwise conv, long-sum P2P exchange, and row-split MTP drafting.
-* **Wave 9 (`ab34c32`..`9f9ca01`), 50% faster prefill and edits past 450 tok/s:**
-  * **FP16 prefill (`df7bb06`, `b5a41d3`, `4fc64c9`):** the prefill GEMMs run in FP16 through rocBLAS, the mixers' down-projection in a kernel of our own that folds into fp32, and the cards exchange FP16 sums. The shared expert and the mixers each take half of the tokens per card. `pp4096` went from `1,166` to `1,807 tok/s` in the same session (Wave 8 had been published at `1,269`).
-  * **All 64 compute units (`c5d61e8`, `65a8336`, `b21483a`, `5bd5546`, `86d1eb4`):** the FFN and wide mixer kernels run as 64 blocks, the KV on the host gets the batched dense attention, and each card keeps its own columns of the residual, which halves two exchanges.
-  * **Lookup and drafting (`2fa9db7`, `517e95b`, `1ee152f`):** a long lookup match now picks up again after an edited line and reads `grep -n` and `diff` output; the MTP head drafts on while the whole chain is likely to hold, up to 6 tokens; a lookup pass checks up to 24 tokens.
-  * **Decode graphs (`9f9ca01`):** each card captures a decode pass as a HIP graph and replays it. This is worth 1–2%: no-draft decode went from `108.3` to `110.0 tok/s`, and up to 0.8% is lost with the graphs off. Details in [`docs/dev/decode-graphs.md`](dev/decode-graphs.md).
+  * **Fused side-by-side mixers & multi-column packed MoE (`4b20eea`, `61c940a`, `d8bc267`):** `k_hcw<1..4>` runs mixer norms and the down-projection side by side; `rs::k_ffm` reads each expert once across multiple verification columns using exact packed 16-bit `v_pk_mad_u16`/`v_sad_u16`; `g9_code_pf` + `g9_lsync` keep memory loads in flight across LDS barriers and prefetch kernel code.
+  * **Packed 16-bit MoE prefill & row-split MTP (`b51577b`):** `mmqk_pk.inc` doubles MoE prefill MAC throughput on Vega 10 (`pp4096`: `1,012 → 1,269 tok/s`, **+25.3%**), paired with vectorized FP16 depthwise conv, long-sum P2P exchange, and row-split MTP drafting.
+* **Wave 9 (`518386d`..`143172f`), 50% faster prefill and edits past 450 tok/s:**
+  * **FP16 prefill (`0ba9018`, `c8f8ecd`, `0e6b139`):** the prefill GEMMs run in FP16 through rocBLAS, the mixers' down-projection in a kernel of our own that folds into fp32, and the cards exchange FP16 sums. The shared expert and the mixers each take half of the tokens per card. `pp4096` went from `1,166` to `1,807 tok/s` in the same session (Wave 8 had been published at `1,269`).
+  * **All 64 compute units (`9957d7c`, `ae049c8`, `4776e2f`, `6ec856e`, `75d4592`):** the FFN and wide mixer kernels run as 64 blocks, the KV on the host gets the batched dense attention, and each card keeps its own columns of the residual, which halves two exchanges.
+  * **Lookup and drafting (`5208b68`, `1f45ea1`, `0be2596`):** a long lookup match now picks up again after an edited line and reads `grep -n` and `diff` output; the MTP head drafts on while the whole chain is likely to hold, up to 6 tokens; a lookup pass checks up to 24 tokens.
+  * **Decode graphs (`143172f`):** each card captures a decode pass as a HIP graph and replays it. This is worth 1–2%: no-draft decode went from `108.3` to `110.0 tok/s`, and up to 0.8% is lost with the graphs off. Details in [`docs/dev/decode-graphs.md`](dev/decode-graphs.md).
   * **What did not get faster:** one short greedy prompt on our server bench (`182.5` at 32K in Wave 8, `176.1` now). FP16 prefill rounds it onto another answer that drafts less well. On identical text, decode is 7–13% faster.
 
 Just porting the engine—**with speculative decoding completely turned off (`--mtp 0`)**—jumped decode from `78.7` (Vulkan *with* MTP) to **110.0 tok/s** pure HIP. Turning `--mtp auto` back on takes greedy code to **179–230 tok/s** (**189–204 tok/s** sampled `t=1`) and lookup edits to **453–485 tok/s**.
@@ -76,9 +76,9 @@ Prompt-lookup speculative decoding *should* crush this workload—except Claude 
 
 When the model writes the edited file back out *without* those line numbers, verbatim n-gram prompt lookup breaks on every single newline.
 
-Commit `8cd7120` (`G9_LOOKUP_STRIP`, enabled by default) + Wave 7's `NMAX=16` (`647d690`) + `G9_HC_CS=5` (`ced33b5`) solve this cleanly:
+Commit `9aff9be` (`G9_LOOKUP_STRIP`, enabled by default) + Wave 7's `NMAX=16` (`10427ff`) + `G9_HC_CS=5` (`77811b2`) solve this cleanly:
 1. On the HTTP request thread before queueing, `G9_LOOKUP_STRIP` builds a **line-number-stripped shadow copy** of the prompt token stream (`1.1 ms` overhead for a 2.5K-token prompt, `8.7 ms` for a 28K-token prompt).
-2. Combined with `G9_LOOKUP_RUN` (`3f25b8d`) and `NMAX=24` (16 until Wave 9), long contiguous lookup matches verify up to 24 tokens in a single pass without invoking the MTP head.
+2. Combined with `G9_LOOKUP_RUN` (`c565200`) and `NMAX=24` (16 until Wave 9), long contiguous lookup matches verify up to 24 tokens in a single pass without invoking the MTP head.
 3. Verification is still 100% exact against the base model—every pass gives the logits that one-token decode gives (`--check-n`).
 
 On real Claude Code `Read → Write` workloads, decode jumped from **216 → 266 tok/s** in Wave 6, **311.9 tok/s** in Wave 7, and **413.7 tok/s** (32K) / **408.3 tok/s** (196K host-KV) in Wave 8, and **468.1 tok/s** (196K host-KV) in Wave 9, with **484.8 tok/s** on 28K-token numbered edits and **471.9 tok/s** on plain unnumbered edits. The official Anthropic SDK, timing from the client, reads **452.9 tok/s** for a `Read → Write` edit.
@@ -89,7 +89,7 @@ On real Claude Code `Read → Write` workloads, decode jumped from **216 → 266
 
 ## 5. Correctness Gates (No Broken Quants)
 
-Speed numbers without parity checks are meaningless, so Wave 9 (`9f9ca01`) had to pass:
+Speed numbers without parity checks are meaningless, so Wave 9 (`143172f`) had to pass:
 * **`g9-gen --check-n --ctx 8192`:** `0 / 2,732` columns differ (`max |diff| = 0`) with `G9_HC_CS=5` and `0`, and with the KV on the host and on the cards
 * **KLD (4×512):** decode `0.0265 ± 0.0032` (`94.90%` same top-1, PPL `5.365` vs `5.298` reference, bit-identical to Waves 7 and 8); prefill, now in FP16, `0.0181 ± 0.0016` (`95.10%`, PPL `5.295`)
 * **Output parity:** 6/6 official Anthropic SDK edit runs match Waves 7 and 8 bit for bit. FP16 prefill rounds differently, so 6 of our 10 server workloads write different text from Wave 8. The decode graphs changed none of the 10. No GPU faults in the kernel log during the gates and benchmarks

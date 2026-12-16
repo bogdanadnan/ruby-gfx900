@@ -19,7 +19,7 @@
 
 ## 1. Test Environment & Hardware Proof
 
-Captured live on **2026-12-16 UTC** against production `g9-server` built from **Wave 9** commit **`9f9ca01`** (`G9_RSPLIT=0,1`, `G9_KV_HOST=1`, `--ctx 196608`, `--mtp auto`, `Qwen4-35B-A3B-UD-Q4_K_XL` + `mtp-Qwen4-35B-A3B-1207-Q8_0.gguf`):
+Captured live on **2026-12-16 UTC** against production `g9-server` built from **Wave 9** commit **`143172f`** (`G9_RSPLIT=0,1`, `G9_KV_HOST=1`, `--ctx 196608`, `--mtp auto`, `Qwen4-35B-A3B-UD-Q4_K_XL` + `mtp-Qwen4-35B-A3B-1207-Q8_0.gguf`):
 
 * **Host:** Dell Precision 5820, Intel Xeon W-2125 (4C/8T @ 4.0 GHz), 64 GiB ECC DDR4, Ubuntu Linux `7.0.0-48-generic`
 * **GPUs (`rocminfo`):** `Agent 2` & `Agent 3` — `Name: gfx900` (`amdgcn-amd-amdhsa--gfx900:xnack-`), `64 Compute Units`, `16,760,832 KB` HBM2 each (`2× AMD Instinct MI25` flashed to signed `Radeon Pro WX 9100` VBIOS, PCI `1002:6861`)
@@ -75,7 +75,7 @@ Run directly against `http://127.0.0.1:10006/v1` with `--no-cache`, `--latency-m
 
 ## 4. Exactness, KLD Parity & API Compliance Gates
 
-The Wave 9 (`9f9ca01`) gate logs are stored under [`bench/verification/`](../bench/verification/):
+The Wave 9 (`143172f`) gate logs are stored under [`bench/verification/`](../bench/verification/). Commit ids in these logs were updated after the repository's history was rewritten on 2026-12-16; the rewrite changed no engine code:
 
 * **`g9-gen --check-n --ctx 8192`** ([`w9-gates.txt`](../bench/verification/w9-gates.txt), with `G9_KV_HOST=1` and `0`):
   * `code.txt (G9_HC_CS=5)`: **`0 of 45 columns differ from decode() (max |diff| 0) -> PASS`**
@@ -88,7 +88,7 @@ The Wave 9 (`9f9ca01`) gate logs are stored under [`bench/verification/`](../ben
   * With `--prefill` (the FP16 path, [`w9-kld-prefill.txt`](../bench/verification/w9-kld-prefill.txt)): **`0.018088 ± 0.001590`**, same top **`95.098 %`**, **`PPL 5.2947`**
   * *Transparency note:* `g9-kld` prints `KLD GATE FAIL` against Ruby's strict `<= 0.01 / >= 95%` dense-model threshold because `Qwen4-35B-A3B` MoE routing + `gfx900` emulated `sdot4` / `--fp-contract=off` sits at `0.0265` mean with near-identical perplexity (`5.365` vs `5.298`) and `0 / 2,732` speculative decode diffs.
 * **`g9-api-test`** ([`g9-api-test.log`](../bench/verification/g9-api-test.log)): **`PASS: 58 checks, 0 failed`** (covering Anthropic `/v1/messages`, `tool_reference`, `output_config.effort`, `system`/`developer` roles, OpenAI `/v1/chat/completions`, and Ollama routes).
-* **Kernel faults:** **`0`** page faults, ring timeouts or GPU resets in the kernel log during the gates, the SDK runs and the `llama-benchy` sweeps. Earlier the same day a development build of the decode graphs, replaced before `9f9ca01`, caused three page faults; they are listed in `w9-gates.txt`.
+* **Kernel faults:** **`0`** page faults, ring timeouts or GPU resets in the kernel log during the gates, the SDK runs and the `llama-benchy` sweeps. Earlier the same day a development build of the decode graphs, replaced before `143172f`, caused three page faults; they are listed in `w9-gates.txt`.
 
 ---
 

@@ -1,4 +1,4 @@
-Wave 9 production gates: commit 9f9ca01, build/bin binaries, 2026-12-16 12:08-12:15 UTC
+Wave 9 production gates: commit 143172f, build/bin binaries, 2026-12-16 12:08-12:15 UTC
 
 === 1. g9-api-test ===
 PASS required: tool-call? -> tool-call
@@ -30,4 +30,4 @@ amdgpu page faults since boot:
 2026-12-16T09:25:17,732345+00:00 amdgpu 0000:19:00.0: [gfxhub0] no-retry page fault (src_id:0 ring:24 vmid:8 p
 2026-12-16T09:36:03,223369+00:00 amdgpu 0000:19:00.0: [gfxhub0] no-retry page fault (src_id:0 ring:24 vmid:8 p
 amdgpu page faults, ring timeouts or GPU resets since 2026-12-16T12:08 (start of these gates): 0
-The faults since boot came from h1, a development build of the decode graphs that was replaced before 9f9ca01.
+The faults since boot came from h1, a development build of the decode graphs that was replaced before 143172f.

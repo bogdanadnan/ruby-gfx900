@@ -95,7 +95,7 @@ mclk:         945 MHz
 
 
 === RUBY-GFX900 GIT COMMIT & SERVER ===
-commit 9f9ca01399b1b83397f0b7a8ffcb0d3158e03c8d (2026-12-16 11:33:42 +0000) qwen4 rsplit: decode and draft checks as hipGraphs, each card its own (G9_Q4_GRAPH)
+commit 143172f02d16f7058b3c549dd7590604f6365a8e (2026-12-16 11:33:42 +0000) qwen4 rsplit: decode and draft checks as hipGraphs, each card its own (G9_Q4_GRAPH)
  760207 docker exec -e G9_RSPLIT=0,1 -e G9_KV_HOST=1 ruby-gfx900 /home/bryan/src/ruby-gfx900/build/bin/g9-server /home/bryan/src/ruby-models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --alias qwen4-35b-a3b-q4 --mtp-file /home/bryan/src/ruby-models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf --mtp auto --ctx 196608 --mmproj /mnt/nvme/models/qwen4/Qwen4-35B-A3B-mmproj-BF16.gguf --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --host 127.0.0.1 --port 10006
  760230 /home/bryan/src/ruby-gfx900/build/bin/g9-server /home/bryan/src/ruby-models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --alias qwen4-35b-a3b-q4 --mtp-file /home/bryan/src/ruby-models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf --mtp auto --ctx 196608 --mmproj /mnt/nvme/models/qwen4/Qwen4-35B-A3B-mmproj-BF16.gguf --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --host 127.0.0.1 --port 10006
 
