@@ -41,6 +41,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_NORM_BS` | `1024` | Block size of the fused add + RMS norm + q8 kernel: 256, 512 or 1024. | Tuning. | debug |
 | `G9_NORM_PF` | 1 | Qwen only: the fused add + RMS norm + q8 kernel loads its strides before the sum of squares. Covers the 1024-thread launch only (the other block sizes keep the plain loop). `0`: the plain loop (same results). | A/B. | stable |
 | `G9_GDN_PF` | 1 | Qwen GDN decode head kernel loads its state rows at kernel start (in flight during the gate and norm steps). `0`: loaded in the update step (same results). | A/B. | stable |
+| `G9_OUT_YF` | 1 | gfx900, 3 or more columns (`mv9`): the kernels that make the rows `ssm_out` and `attn_output` read also write them unpacked, so `mv9` skips its unpacking launch. UD-Q4_K_XL on two MI25s: 8 columns 18.30 -> 18.20 ms a pass, 16 27.79 -> 27.67. Same numbers. `0`: off. | A/B only. | default |
+| `G9_LM9_P2` | 9 | gfx900: from this many columns the Q6_K lm head runs two blocks a row group. Same numbers. | A/B only. | default |
+| `G9_MV9_P2` | 99 (off) | gfx900: from this many columns `mv9` also cuts matrices of 32 to 63 row groups in two. No gain measured at 4 to 16 columns. Same numbers. | Kernel tuning. | debug |
 
 ## Attention and KV cache
 
@@ -57,7 +60,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_ATTN_PF_MB` | `512` | MiB budget for the prefill attention scores + probabilities (sets query tiles a pass). | Lower it if a long prefill runs out of memory. | opt-in |
 | `G9_KV_HOST` | unset | Qwen4: `1` keeps the full K/V (and the raw indexer keys) in pinned host RAM. VRAM holds a ring of the newest rows and a cache of `G9_KV_SLOTS` selected blocks a layer; attention reads only the selected blocks. Same output as the in-VRAM path. Same as `--kv-host` / the `kv_host` option. Context up to 1,048,576 on one MI50 (24 GB host RAM at 1M). See [qwen4-long-context.md](qwen4-long-context.md). | Qwen4 contexts that do not fit in VRAM. | opt-in |
 | `G9_KV_HOST_MOVABLE` | 0 | Qwen4 host KV: `1` keeps it out of the pool of pinned memory (half of the RAM, all cards and programs). By default only what does not fit the pool is movable, and the log says how much. When Linux moves such pages (low or fragmented memory) the driver stops the GPU, at times for seconds. | Two engines with large host KV on one machine. | debug |
-| `G9_KV_SLOTS` | `8192` | Qwen4 host KV: cached blocks a layer in VRAM (minimum 4096; one block is 4 tokens). | Tuning the host-KV cache. | debug |
+| `G9_KV_SLOTS` | `12288` | Qwen4 host KV: cached blocks a layer in VRAM (minimum 4096; one block is 4 tokens). | Tuning the host-KV cache. | debug |
 | `G9_DFLASH` | unset | Qwen4-35B-A3B: a DFlash2 drafter GGUF, up to 7 drafts a pass for a reply that writes alone, beside the MTP head (same as `--dflash`; needs `--mtp` on). Replies are the same as without it. One card, `--cards` or the row split; not with the layer split. | Code, edits and tool calls with one chat. | opt-in |
 | `G9_DFLASH_SWITCH` | `1` | With `G9_DFLASH`: use the MTP head or DFlash2, whichever made more tokens a second lately in this reply. `0`: DFlash2 only. | A/B. | debug |
 | `G9_DFLASH_LOOKUP` | `1` | With `G9_DFLASH`: take the prompt-lookup drafts when they start like the drafter's and go further. `0`: off. | A/B. | debug |
@@ -75,6 +78,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_QSA_QG` | `64` | Qwen4 QSA prefill: query tokens scored and selected per group. | Tuning prefill memory. | debug |
 | `G9_QSA_RD` | `512` | Qwen4 prompts past 2K, f16 KV: queries a launch of the attention kernels without partials (same bits). `0`: the kernels before them. Measured on one MI50 against `0`, alternated runs: a 31K prompt with host KV 9 % faster, server chats with KV in VRAM about 13 %, server chats with host KV about 8 %. | Comparing the two. | debug |
 | `G9_QSA_SC` | `1` | Qwen4 prompts past 2K: the indexer scores without LDS (same bits). `0`: the kernel decoding uses. With host KV, against `0`: 1 % faster at 43K tokens, 2 to 3 % at 77K and 117K. | Comparing the two. | debug |
+| `G9_KVH_ID` | 1 | Qwen4 host KV: while the whole context fits the cached blocks in VRAM (`G9_KV_SLOTS` x 4 tokens), each block sits in the slot of its own number, so a step looks nothing up and copies nothing back from host RAM. Same numbers. `0`: off. | A/B only. | default |
+| `G9_QSA_TK` | 1 | Qwen4: the QSA block selection keeps its scores in registers (`k_qsa_topk_r`). Same selection. `0`: the old kernel. | A/B only. | default |
 
 ## Prefill (GEMM path)
 
@@ -94,6 +99,9 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_GEMM_PROF` | unset | Prints a prefill time split (dequant vs GEMM); serialises like `G9_GEMM_SYNC`. | Profiling. | debug |
 | `G9_DQ_UNTILED` | unset | The untiled dequant kernel for every type (Q3_K always uses it). | A/B, correctness. | debug |
 | `G9_GDN_PF_OLD` | unset | Prefill: the old GDN recurrence kernel. | A/B. | debug |
+| `G9_GEMM_F16` | 4096 on gfx900, else 0 | Prefill matmuls with K up to this value compute in fp16 (two products a lane and clock), not fp32. `1`: every K. `0`: off. Other rounding: Qwen3.8-27B UD-Q6_K pp2048 157.5 -> 227 tok/s, KLD against decode 0.00082 -> 0.00088. | A/B, or the older rounding. | default |
+| `G9_GEMM_KC` | 1024 on gfx900, else 0 | A matmul with a longer K than `G9_GEMM_F16` runs as fp16 pieces of this many k, their outputs added in fp32. `0`: one fp32 matmul. | A/B only. | default |
+| `G9_GEMM_HK` | 1 | Those pieces in one launch (`k_gemm_hk`) when the matrix has at most 1024 rows. `0`: a rocBLAS call a piece. | A/B only. | default |
 
 ## Inkling 2 Mini
 
@@ -164,6 +172,18 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_VISION_GPU` | unset (CPU) | g9-server with `--mmproj` (Qwen4, Qwen3.8): where the image and video encoder runs. Unset or `0`: the CPU (the 2.0 default). `1`: always the GPU (needs a build with `-DGGML_HIP=ON`, as the Docker image is; 2-9x faster per image, but its replies are worded differently from the CPU encoder's and it is not yet checked numerically). `auto`: the GPU when, after the model is loaded, the free VRAM holds the projector file plus about 2 GB, else the CPU with a note in the log. See [qwen4-vision.md](qwen4-vision.md). | GPU: time to first token on an image 4 to 15 times shorter (MI50, 512² to 1080p). | default |
 | `G9_VISION_FA72` | unset | With the encoder on the GPU: gfx906 Flash Attention kernel for the encoder's head size 72 on large images (4096+ patches). | A few % off image encoding. | opt-in |
 | `G9_NO_TOPK` | unset | Sampler: no GPU top-k shortcut (the full vocabulary goes to the host). | Sampler correctness checks. | debug |
+| `G9_LOOKUP_ANCHOR` | 1 (2 tokens) | g9-server, Qwen4 long lookups: after a copy broke off (the reply changed something), this many matching tokens near the break are enough to go on with it, not 6. `1` means 2; `0`: off. With the next two, edit and rewrite replies +3 to +9 %, a file shown by `grep -n` or as a diff +48 to +51 %. Same replies. | Edits and rewrites; `0` for A/B. | default |
+| `G9_LOOKUP_SUBST` | 1 | What the reply wrote at such a break in place of the source's tokens is used in the copies that follow, so a rename breaks the copy once or twice, not at every use. Same replies. `0`: off. | A/B only. | default |
+| `G9_LOOKUP_TIE` | 1 | Of two matches of the same length, take the one in the text without line numbers (`G9_LOOKUP_STRIP`). Same replies. `0`: the one with them. | A/B only. | default |
+| `G9_LOOKUP_STRIP` | 2 | g9-server: numbered lines in the prompt (a Read tool's, `cat -n`) are also searched without their numbers. `2`: also `grep -n` prefixes and unified diffs. `1`: numbered lines only. `0`: off. Same replies. | A/B only. | default |
+| `G9_VERIFY_N` | 24 | g9-server: the most tokens one cycle of a long lookup checks (its drafts + 1), 2 to 24. Same replies. | A/B only. | default |
+| `G9_LOOKUP_FIRST` | 7 | The most drafts a lookup offers outside a run (`G9_LOOKUP_RUN`). Same replies. | Tuning. | default |
+| `G9_LOOKUP_WIDE_LEN` | 24 | A lookup run goes past `G9_LOOKUP_FIRST` drafts only on a match of at least this many tokens. Same replies. | Tuning. | default |
+| `G9_LOOKUP_RUN_MIN` | 7 | The fewest drafts a lookup run goes on with. Same replies. | Tuning. | default |
+| `G9_SPEC_TRACE` | unset | g9-server: appends each request's prompt tokens and each cycle's drafts, times and accepted count to this file. It holds the text of your chats as token ids. | Tuning the draft rules off the GPU. | debug |
+| `G9_MTP_JOINT` | 1 | Qwen4 with a head file that records a gap (the 12-07 head): drafting goes on by the chance that all drafts of the cycle hold, to depth 6. `0`: the head file's gap, to depth 4. `--mtp-gap` or `G9_MTP_GAP` also turns it off. UD-Q4_K_XL on two MI25s: greedy +2 %, sampled +1.8 %. Greedy replies are the same. | A/B only. | default |
+| `G9_MTP_PMIN` | 0.5 | With `G9_MTP_JOINT`: below this chance a draft is checked but is the cycle's last. | Tuning. | default |
+| `G9_MTP_PDROP` | 0.3 | With `G9_MTP_JOINT`: below this chance a draft is left out. | Tuning. | default |
 
 ## Two GPUs
 
@@ -190,6 +210,16 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_CARDS_SHARE` | `3000` | `--cards`: how many prompt tokens a request already running on a card counts for when the next one is placed. Higher: chats move to the free card sooner. | Tuning. | debug |
 | `G9_PIPE_STEPS` | `16` | Decode steps one pipelined call runs before it returns. | Tuning. | debug |
 | `G9_MOE_DEV` | on with the layer split, off on one card | Qwen4 MoE prefill: build the expert rows on the device, no readback a layer. `0` / `1` forces it. | A/B only. | default |
+| `G9_HC_CS` | 5 on gfx900, else 0 | Row split, Qwen4: from this many columns each card runs the hyper-connection mixers of half of the columns. Same numbers. `0`: both cards run all of them. | A/B only. | default |
+| `G9_HC_OWN` | 1 | Row split, Qwen4, where `G9_HC_CS` applies: a card also keeps only its own columns of the residual from the PLE layer on, so each exchange of a block's output is half as long. Off with a DFlash2 drafter. UD-Q4_K_XL on two MI25s: 8 columns 18.56 -> 18.24 ms a pass, 16 28.60 -> 27.73; edit replies +2.4 to +3.6 %. Same numbers. `0`: off. | A/B only. | default |
+| `G9_HC_X` | 1 | Row split, Qwen4: the mixers of 9 or more columns run in `k_hcx` (64 blocks, two groups of waves). Same numbers. `0`: `k_hcfn`. | A/B only. | default |
+| `G9_HC_YF` | 1 | Qwen4 on gfx900: the mixers also write their output unpacked, so the `mv9` launch that follows skips its unpacking. Same numbers. `0`: off. | A/B only. | default |
+| `G9_HC_PF` | 1 | Row split, Qwen4 prompt reading: each card runs the mixers of half of a chunk's tokens. UD-Q4_K_XL on two MI25s: pp2048 1715 -> 1901 tok/s, pp8192 1573 -> 1742. Other rounding than `0` (both cards run all tokens). | A/B only. | default |
+| `G9_HC_X16` | 1 | With `G9_HC_PF`: the mixers' outputs cross the bus as fp16. `0`: fp32. | A/B only. | default |
+| `G9_RS_BF16` | 1 | Row split, Qwen4: `k_ffn` / `k_ffm` read a BF16 copy of the router's rows (1 MB a layer and card), used only where no value loses a bit. Same numbers. `0`: the fp32 rows. | A/B only. | default |
+| `G9_RS_FFM` | 1 | Row split, Qwen4: from this many columns the FFN runs in `k_ffm`, which reads an expert that several columns picked once. Same numbers. `0`: `k_ffn` always. | A/B only. | default |
+| `G9_RS_SHX` | 1 | Row split, Qwen4 prompt reading: each card runs the shared expert of half of a chunk's tokens. `0`: both run all of them. | A/B only. | default |
+| `G9_TS_F16` | 2 on gfx900, else 0 | Row split, prompt reading: the long sums cross the bus as fp16. `1`: only outputs that are fp16 already (same numbers). `2`: the FFN's outputs too (rounded; both cards add the same values). `0`: fp32. | A/B only. | default |
 
 ## Script variables (scripts/run.sh)
 
