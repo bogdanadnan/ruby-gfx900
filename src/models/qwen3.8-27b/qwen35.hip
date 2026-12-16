@@ -1205,7 +1205,7 @@ __global__ void __launch_bounds__(SV) k_gdn_pf_post(const float * __restrict__ s
     if (i % 32 == 0) bq->ds = ds;
     if (yf) {
         float * o = yf + (size_t) ((h * SV + t) / 32) * lpb * 16;
-        o[16 + 32 * tk + t % 32] = (float) (int) q;
+        o[(lpb & 1 ? 16 : 32) + 32 * tk + t % 32] = (float) (int) q;   // mv9_v0(lpb)
         if (t % 32 == 0) o[tk] = __half2float(ds.x);
     }
 }
@@ -2900,7 +2900,7 @@ __global__ void __launch_bounds__(256) k_quant_yf(const float * __restrict__ x, 
     const __half2 ds = make_half2(d, d * sum);
     block_q8_1 * r = y + (size_t) t * (K / 32) + b;
     float * l = yf + (size_t) b * lpb * 16;
-    r->qs[k] = q; l[16 + 32 * t + k] = (float) (int) q;
+    r->qs[k] = q; l[mv9_v0(lpb) + 32 * t + k] = (float) (int) q;
     if (k == 0) { r->ds = ds; l[t] = __half2float(ds.x); }
 }
 static bool mv9_q8_on(const DevMat & W, int nt) { return (mv9_mask() & 1) && nt >= (W.L.n_rg < 64 ? 3 : 5) && nt <= MV9_COLS && mv9_ok_q8(W); }
@@ -3601,12 +3601,13 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
         k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
         float * yf = nullptr;
+        int lpb = 0;
 #ifdef G9_GFX900
         const DevMat & Wo = M(L(il, "ssm_out.weight"));
-        if (out_yf_on() && Wo.L.K == H * SV && mv9_q8_on(Wo, nt)) { m9_.alloc(); yf = m9_.yf.as<float>(); m9_.pre = Mv9Buf::tag(q8b_.p, H * SV, nt); }
+        if (out_yf_on() && Wo.L.K == H * SV && mv9_q8_on(Wo, nt)) { m9_.alloc(); yf = m9_.yf.as<float>(); lpb = mv9_lpb(nt); m9_.pre = Mv9Buf::tag(q8b_.p, H * SV, nt); }
 #endif
         k_gdn_pf_post<128><<<dim3(H, nt), 128, 0, st_>>>(so, zp, Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, H, c.eps, zst,
-                                                         yf, 1 + 2 * nt);
+                                                         yf, lpb);
     } else {
     auto * kern = (ff32 ? k_gdn_head_n<128, 2> : fbf ? k_gdn_head_n<128, 1> : k_gdn_head_n<128, 0>);
     for (int o = 0; o < nt; o += slots ? C : nt) {   // verify_batch: a launch a slot on its own state and columns

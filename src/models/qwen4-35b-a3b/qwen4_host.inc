@@ -44,6 +44,17 @@ static int q4_hc_cs() {
     return cs;
 }
 
+// G9_HC_W (gfx900 default: 4): up to this many columns on a card k_hcw (two groups of waves a block); 0: k_q4_hcf / k_hcfn
+static int q4_hc_w() {
+    static const int w = getenv("G9_HC_W") ? atoi(getenv("G9_HC_W")) : [] {
+        int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
+        return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 4 : 0;
+    }();
+    return w;
+}
+// G9_HC_X=0: k_hcfn for 5 .. 8 columns a card (9 .. 16 a pass; wider passes then take the C-column launches)
+static bool q4_hc_x() { static const bool on = !getenv("G9_HC_X") || atoi(getenv("G9_HC_X")) != 0; return on && q4_hc_w() >= 4; }
+
 void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, HW = c.hcw(), RK = c.hc_rank;
@@ -74,13 +85,9 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                              else { Q4_HC_CASE(M_, 1) } break;
         // G9_HC_P=2: nt > 1 columns side by side, 2 a block (k_q4_hcdown_p / k_q4_hcup_p; each column's numbers are C = 1's)
         static const int hp = getenv("G9_HC_P") ? atoi(getenv("G9_HC_P")) : 0;
-        // G9_HC_W (gfx900 default: 4): up to this many columns on a card k_hcw (two groups of waves a block); 0: k_q4_hcf / k_hcfn
-        static const int hcw = getenv("G9_HC_W") ? atoi(getenv("G9_HC_W")) : [] {
-            int d = 0; hipDeviceProp_t pr; G9_CK(hipGetDevice(&d)); G9_CK(hipGetDeviceProperties(&pr, d));
-            return strncmp(pr.gcnArchName, "gfx900", 6) == 0 ? 4 : 0;
-        }();
+        const int hcw = q4_hc_w();
         // the launch for n columns from c0, X: the column split (off: {}); G9_HCF_TS (debug): times since each block's start
-        // hx: k_hcx (64 blocks, 4 .. 8 columns)
+        // hx: k_hcx (64 blocks, 4 .. 12 columns)
         auto run_w = [&](int n, int c0, const HcCs & X, bool hx = false) {
             HcwArgs A{};
             A.Wd = Wd.mat(0); A.Wu = Wu.mat(0); A.rg = Wd.L.rg_bytes; A.rgu = Wu.L.rg_bytes;
@@ -96,8 +103,8 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
 #endif
             static const bool ton = getenv("G9_HCF_TS") != nullptr;
             static const long tev = ton && atoi(getenv("G9_HCF_TS")) > 1 ? atoi(getenv("G9_HCF_TS")) : 8000;
-            static unsigned long long * tb[16][3][9] = {};
-            static long tn[16][3][9] = {};
+            static unsigned long long * tb[16][3][13] = {};
+            static long tn[16][3][13] = {};
             const bool tsn = ton && ts_dev_ < 16;
             auto & tbp = tb[ts_dev_ & 15][hx ? 2 : X.on ? 1 : 0][n];
             auto & tnp = tn[ts_dev_ & 15][hx ? 2 : X.on ? 1 : 0][n];
@@ -110,7 +117,11 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 case 5: k_hcx<5><<<64, 512, 0, st_>>>(A, X); break;
                 case 6: k_hcx<6><<<64, 512, 0, st_>>>(A, X); break;
                 case 7: k_hcx<7><<<64, 512, 0, st_>>>(A, X); break;
-                default: k_hcx<8><<<64, 512, 0, st_>>>(A, X);
+                case 8: k_hcx<8><<<64, 512, 0, st_>>>(A, X); break;
+                case 9: k_hcx<9><<<64, 512, 0, st_>>>(A, X); break;
+                case 10: k_hcx<10><<<64, 512, 0, st_>>>(A, X); break;
+                case 11: k_hcx<11><<<64, 512, 0, st_>>>(A, X); break;
+                default: k_hcx<12><<<64, 512, 0, st_>>>(A, X);
             } else switch (n) {
                 case 1: k_hcw<1><<<60, 512, 0, st_>>>(A, X); break;
                 case 2: k_hcw<2><<<60, 512, 0, st_>>>(A, X); break;
@@ -181,7 +192,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 fprintf(stderr, "hcf-ts dev %d, %llu calls (us: min/mean/max over blocks):%s\n", ts_dev_, h[7], l.c_str());
             }
         } else if (const bool fnk = nt <= q4_hc_fn() && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5;
-                   q4_cols() && nt > 1 && m == 3 && q4_hc_b() && (nt <= 8 || (nt <= NMAX && fnk))) {
+                   q4_cols() && nt > 1 && m == 3 && q4_hc_b() && (nt <= 8 || (nt <= 16 && fnk) || (nt <= NMAX && fnk && q4_hc_x() && q4_hc_cs() >= 4 && nt >= q4_hc_cs() && rs_ && comm_))) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             // (2 .. 8 columns; 9 .. NMAX: k_hcfn only, else the C-column launches below)
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
@@ -191,8 +202,9 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 // order, bit-identical. Two MI25s, UD-Q4_K_XL: G9_HC_CS=N switches it on from N columns (N >= 4), 0: off;
                 // default 5 on gfx900 (4 loses to swap overhead; 5..16 win), off on other GPUs (untested).
                 const int cs = q4_hc_cs();
-                static_assert(Qwen35::NMAX == 16 && HC_FS == TS_FS && HC_OFF >= 60 * 1024 && (1 << 17) - HC_OFF >= 32 * HC_CAP
-                              && ((Qwen35::NMAX + 1) / 2) * 64 + ((Qwen35::NMAX + 1) / 2) * Q4_HC <= HC_CAP, "k_hcfn swap slots");
+                // k_hcfn: at most 8 columns a block (16 a pass), their injects behind them; k_hcx: at most 6 (12 a card), injects from 512
+                static_assert(Qwen35::NMAX <= 24 && HC_FS == TS_FS && HC_OFF >= 64 * 1024 && (1 << 17) - HC_OFF >= 64 * HC_CAP
+                              && 8 * 64 + 8 * Q4_HC <= HC_CAP, "the mixers' swap slots");
                 HcCs X{};
                 int nr = nt, c0 = 0;
                 if (cs >= 4 && nt >= cs && rs_ && comm_) {
@@ -204,9 +216,12 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     X.mine = CM.rb[r][r]; X.other = CM.rb[r][r ^ 1]; X.fm = CM.rf[r][r]; X.fo = CM.rf[r][r ^ 1];
                     X.err = CM.derr[r]; X.lim = CM.limit[r];
                 }
-                // G9_HC_X=0: k_hcfn for 5 .. 8 columns a card. Both cards take the same kernel: k_hcx cuts the swap by blocks of 4 columns
-                static const bool hx = !getenv("G9_HC_X") || atoi(getenv("G9_HC_X")) != 0;
-                if (hx && hcw >= 4 && X.on && nt > 8) {
+                // both cards take the same kernel: k_hcx cuts the swap by blocks of half of a card's columns
+                if (q4_hc_x() && X.on && nt > 8) {
+                    if (nt > 16 && X.on == 1 && bo) {   // no blocks left for the other card's combines
+                        k_hc_post<<<dim3((E + 255) / 256, X.np), 256, 0, st_>>>(R + (size_t) X.p0 * HW, bo + (size_t) X.p0 * E, io + (size_t) X.p0 * Q4_HC, E, c.hc);
+                        X.on = 2;
+                    }
                     run_w(nr, c0, X, true);
                     hinj_p_ ^= 1;
                     q8_src_ = xn_.as<float>();
@@ -525,7 +540,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
     // other (half of the bytes: TsComm::sum_own, k_ffm), and R's halves cross once before the final mixer. The same sums, bit for bit.
     static const bool own_on = !getenv("G9_HC_OWN") || atoi(getenv("G9_HC_OWN")) != 0;
     const bool own = own_on && mode == 1 && rs_ && comm_ && comm_->lbuf[0] && !dfl_ && !split_ && !card_shared && q4_hc_cs() >= 4 && nt >= q4_hc_cs() &&
-                     nt <= std::min(q4_hc_fn(), (int) NMAX) && q4_cols() && q4_hc_b() && q4_hc_fuse() && q4_hc_dm() == 3 && !getenv("G9_HC_SLOW") &&
+                     nt <= std::min(q4_hc_fn(), q4_hc_x() ? (int) NMAX : 16) && q4_cols() && q4_hc_b() && q4_hc_fuse() && q4_hc_dm() == 3 && !getenv("G9_HC_SLOW") &&
                      rs_ko(c) && c.ple_layer >= 0;
     struct Own { bool & f; ~Own() { f = false; } } own_end{hc_own_};
     part(-nt);

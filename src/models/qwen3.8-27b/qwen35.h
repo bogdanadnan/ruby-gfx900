@@ -94,7 +94,7 @@ public:
     // tokens a forward_n (MTP draft depth <= 4, DFlash2 7 drafts, lookup runs up to NMAX - 1). Past CMAX columns the
     // matvecs run as launches of at most CMAX columns each (mvq8n; mv.hip's kernels are written for <= 8): each column's
     // sums are those of one column, so a forward_n of any width still matches decode() bit for bit
-    static constexpr int NMAX = 16;
+    static constexpr int NMAX = 24;
     static constexpr int CMAX = 8;
     static constexpr int VMAX = 6;                  // columns a verify_batch (2 slots x 3); the saved GDN rows hold this many
     // feed n (1..NMAX) tokens at positions n_past .. n_past + n - 1 WITHOUT committing the recurrent state: logits

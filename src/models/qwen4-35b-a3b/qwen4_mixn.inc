@@ -1,4 +1,4 @@
-// The hc mixer for NT = 2 .. 16 columns in one launch, every weight read once for all columns (G9_HC_FN=0: k_hc_norm_b + k_hc_down_b +
+// The hc mixer for NT = 2 .. 24 columns in one launch, every weight read once for all columns (G9_HC_FN=0: k_hc_norm_b + k_hc_down_b +
 // k_hc_up_h). Each number is k_q4_hcdown<3> + k_q4_hcup<12>'s, in their order. Design after quartz's 8-row mix kernels (hc_di / hc_upq,
 // https://github.com/iacopPBK/gfx906-quartz, MIT). Not while another stream uses the card: the barriers need all 60 blocks resident.
 __device__ unsigned long long g9_hcfn_arrive;
@@ -302,7 +302,7 @@ struct HcwArgs {
     float * yf; int lpb, t0;   // the block input's q8_1 values unpacked for the layer's mv9 launch (hcw_out), null: not wanted; the first column's number
     uint32_t * yr;             // k_hcx: the normed rows, [column][stream][64 blocks][HXW]
 };
-// q8_1_store_f, and with yf the same values unpacked for mv9's scalar loads (Mv9Buf::yf, column t of lpb = 2 nt + 1 lines a block)
+// q8_1_store_f, and with yf the same values unpacked for mv9's scalar loads (Mv9Buf::yf, column t of lpb = mv9_lpb(nt) lines a block)
 static __device__ __forceinline__ void hcw_out(float v, block_q8_1 * __restrict__ row, int k, float * __restrict__ yf, int lpb, int t) {
     const float amax = q4_max32(fabsf(v));
     const float d = amax / 127.0f;
@@ -314,7 +314,7 @@ static __device__ __forceinline__ void hcw_out(float v, block_q8_1 * __restrict_
     if (k % 32 == 0) b->ds = ds;
     if (yf) {
         float * o = yf + (size_t) (k / 32) * lpb * 16;
-        o[16 + 32 * t + k % 32] = (float) (int) q;
+        o[(lpb & 1 ? 16 : 32) + 32 * t + k % 32] = (float) (int) q;   // mv9_v0(lpb)
         if (k % 32 == 0) o[t] = q8_h2f(__builtin_bit_cast(uint32_t, ds) & 0xFFFFu);
     }
 }
@@ -617,8 +617,8 @@ peer:
 #undef HW_TS
 }
 
-// ---------------------------------------------------------------- k_hcx: the hc mixer of 4 .. 8 columns a card, 64 blocks (G9_HC_X)
-// For 9 .. 16 columns cut between the cards (HcCs). k_hcfn did these with 60 blocks of 4 waves, SDWA dots, the up half of all columns on
+// ---------------------------------------------------------------- k_hcx: the hc mixer of 4 .. 12 columns a card, 64 blocks (G9_HC_X)
+// For 9 .. 24 columns cut between the cards (HcCs). k_hcfn did these with 60 blocks of 4 waves, SDWA dots, the up half of all columns on
 // 32 blocks and three grid barriers. Here, with k_hcw's two groups of waves a block and its packed dots:
 //   waves 4 .. 7 norm one (column, stream) on blocks 0 .. 4 NT - 1 and apply one of the other card's injects on blocks 32 .. 63 |
 //   grid barrier | waves 0 .. 3 the down dots of all columns on blocks 0 .. 59, while waves 4 .. 7 load the up weights | grid barrier |
@@ -638,7 +638,7 @@ static __device__ __forceinline__ void hcx_bar(const HcCs & X) {   // the callin
 }
 constexpr int HCX_KB = 14;
 template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, const HcCs X) {
-    static_assert(NT >= 4 && NT <= 8, "k_hcx: 4 .. 8 columns");
+    static_assert(NT >= 4 && NT <= 12, "k_hcx: 4 .. 12 columns");
     constexpr int m = 3, ks = 12, NSB = Q4_E / 64, NI = 3, K = (NT + 1) / 2, YD = 24 * HXW, YU = Q4_RK / 32 * HY;
     const int tid = threadIdx.x, lane = tid % 64, sw = __builtin_amdgcn_readfirstlane(tid / 64), b = blockIdx.x;
     const uint32_t cpf = g9_code_pf<HCX_KB>(b * 512 + tid);
@@ -658,18 +658,19 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, 
     bias = 0x80008000u;
 #endif
     // the normed rows of the streams a down block needs: every thread some float4s of them
-    static_assert(NT * YD / 4 <= 1024, "k_hcx: two float4s a thread");
-    auto st_load = [&](uint4 (&v)[2]) {
+    constexpr int SH = NT * YD / 4 <= 1024 ? 2 : 3;
+    static_assert(NT * YD / 4 <= 512 * SH, "k_hcx: SH float4s a thread");
+    auto st_load = [&](uint4 (&v)[SH]) {
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
+        for (int h = 0; h < SH; ++h) {
             const int k0 = tid + 512 * h, k = k0 < NT * YD / 4 ? k0 : tid, t = k / (YD / 4), r = k % (YD / 4), bk = r / (HXW / 4), i = bk / 8,
                       j = 8 * (3 * i + p) + bk % 8;   // block j of the stream
             v[h] = ((const uint4 *) (A.yr + (size_t) ((t * Q4_HC + s) * 64 + (j < 64 ? j : 63)) * HXW))[r % (HXW / 4)];
         }
     };
-    auto st_put = [&](const uint4 (&v)[2]) {
+    auto st_put = [&](const uint4 (&v)[SH]) {
 #pragma unroll
-        for (int h = 0; h < 2; ++h) { const int k = tid + 512 * h; if (k < NT * YD / 4) ((uint4 *) yl[k / (YD / 4)])[k % (YD / 4)] = v[h]; }
+        for (int h = 0; h < SH; ++h) { const int k = tid + 512 * h; if (k < NT * YD / 4) ((uint4 *) yl[k / (YD / 4)])[k % (YD / 4)] = v[h]; }
     };
     if (sw >= 4) {
         // ================ the norms and the other card's injects, then the up weights and dots
@@ -728,7 +729,7 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, 
         float xn[K];
         {
             float x[K], sc[K];
-            uint4 sv[2];
+            uint4 sv[SH];
 #pragma unroll
             for (int q = 0; q < K; ++q) { const int t = c0 + q < NT ? c0 + q : 0; x[q] = A.R[((int64_t) t * Q4_HC + us) * Q4_E + c]; sc[q] = A.scb[t * Q4_HC + us]; }
             const float wc = A.w[(int64_t) us * Q4_E + c];
@@ -785,7 +786,7 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, 
         g9_lsync();   // 2
         g9_lsync();   // 3
         __builtin_amdgcn_buffer_wbinvl1();
-        uint4 sv[2];
+        uint4 sv[SH];
         st_load(sv);
 #pragma unroll
         for (int i = 1; i < NI; ++i) q8v4_load(base + (size_t) ((i < ni ? i : ni - 1) * 4 * m) * 17 * 256, i < ni ? wl : lane & 3, wv[i]);
@@ -823,8 +824,9 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, 
         g9_lsync();   // 7
         HX_TS(3)
         __builtin_amdgcn_buffer_wbinvl1();   // the partials were written by other CUs
-        if (sw < nc) {   // column c0 + sw: the 12 partials' sum, silu, q8_1; the new inject
-            const int t = c0 + sw;
+#pragma unroll
+        for (int h = 0; h < (K + 3) / 4; ++h) if (const int cq = sw + 4 * h; cq < nc) {   // column c0 + cq: the 12 partials' sum, silu, q8_1; the new inject
+            const int t = c0 + cq;
             const float * q0 = A.part + (int64_t) t * A.NL;
             float4 pv[ks];
             float pi[ks];
@@ -838,27 +840,28 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, 
             for (int q = 0; q < ks; ++q) { a[0] += pv[q].x; a[1] += pv[q].y; a[2] += pv[q].z; a[3] += pv[q].w; }
 #pragma unroll
             for (int k = 0; k < 4; ++k) { const float v = a[k] * (1.0f / (float) Q4_HC); y[k] = v / (1.0f + expf(-v)); }
-            hcw_q8(y, yu[sw], lane);
+            hcw_q8(y, yu[cq], lane);
             if (ub == 0 && lane < Q4_HC) {
                 float e = 0.0f;
 #pragma unroll
                 for (int q = 0; q < ks; ++q) e += pi[q];
                 e *= 1.0f / (float) Q4_HC;
-                A.inj_new[t * Q4_HC + lane] = e; ijn[sw][lane] = e;
+                A.inj_new[t * Q4_HC + lane] = e; ijn[cq][lane] = e;
             }
         }
         g9_lsync();   // 8
         HX_TS(4)
         g9_lsync();   // 9
-        if (sw < nc) {
-            const int t = c0 + sw;
+#pragma unroll
+        for (int h = 0; h < (K + 3) / 4; ++h) if (const int cq = sw + 4 * h; cq < nc) {
+            const int t = c0 + cq;
             float a = 0.0f;
 #pragma unroll
-            for (int k = 0; k < Q4_HC; ++k) a += gs[sw][k][lane];
+            for (int k = 0; k < Q4_HC; ++k) a += gs[cq][k][lane];
             a *= 1.0f / (float) Q4_HC;
             A.xo[(int64_t) t * Q4_E + c] = a;
             hcw_out(a, A.qo + (int64_t) t * (Q4_E / 32), c, A.yf, A.lpb, A.t0 + t);
-            X.mine[(X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + sw * 64 + lane] = __float_as_int(a);
+            X.mine[(X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + cq * 64 + lane] = __float_as_int(a);
         }
         HX_TS(5)
     }

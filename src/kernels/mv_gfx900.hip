@@ -1,7 +1,7 @@
-// Q8_0 (v4), BF16 (v4) and Q6_K lm-head matvecs of 1 to 16 columns for gfx900 (Vega 10 / MI25: no v_dot4), the weights read once.
+// Q8_0 (v4), BF16 (v4) and Q6_K lm-head matvecs of 1 to 24 columns for gfx900 (Vega 10 / MI25: no v_dot4), the weights read once.
 //
 // Q8_0: mv_fast.inc's kernel emulates v_dot4 a column at a time (SDWA products, 6 to 7 vector instructions and ~50 bytes of code
-// for 4 weights), and 9 to 16 columns take two launches. Here the weight bytes are converted to fp32 once, and a column is one
+// for 4 weights), and 9 or more columns take several launches. Here the weight bytes are converted to fp32 once, and a column is one
 // v_mac_f32 a weight (4 bytes of code) with the activation, unpacked to fp32 beforehand, in a scalar register: sums of 8
 // products of two int8 values are integers below 2^24, exact in fp32. Scales and the order of the float sums are
 // Fast<Q8_0>::block's and mv_fast_body's at 8 waves a row group, so the output is bit-identical to mv_q8's for every width.
@@ -38,7 +38,7 @@ __global__ void __launch_bounds__(256) k_mv9_y(const q81 * __restrict__ y, int64
         const int t = i / 32 % nt, b = i / 32 / nt, k = i % 32;
         const q81 * q = y + t * ys + b;
         float * const o = yl + (size_t) b * lpb * 16;
-        o[16 + 32 * t + k] = (float) q->qs[k];
+        o[mv9_v0(lpb) + 32 * t + k] = (float) q->qs[k];
         if (k == 0) o[t] = h2f9(q->ds & 0xFFFFu);
     }
 }
@@ -130,7 +130,7 @@ struct Mv9A {
 // wave `wave` of 8: the superblocks wave, wave + 8, .. (2 blocks of 32 weights)
 template <int NT>
 static __device__ __forceinline__ void mv9_q8_acc(const uint8_t * base, const CAS float * yl, int nsb, int wave, int lane, float (&acc)[NT]) {
-    constexpr int S = 8, LPB = mv9_lpb(NT);
+    constexpr int S = 8, LPB = mv9_lpb(NT), V0 = mv9_v0(LPB) / 8;
     u32x4 a0, a1, b0, b1; uint32_t b2;
     const uint8_t * sb = base + (size_t) wave * (Q8W * 256);
 #define G9_LA(p) a0 = __builtin_nontemporal_load((const GAS u32x4 *) (p) + lane); a1 = __builtin_nontemporal_load((const GAS u32x4 *) ((p) + 1024) + lane)
@@ -138,7 +138,7 @@ static __device__ __forceinline__ void mv9_q8_acc(const uint8_t * base, const CA
                  b2 = __builtin_nontemporal_load((const GAS uint32_t *) ((p) + 4096) + lane)
     G9_LA(sb); G9_LB(sb);
     const CAS f32x8 * q = (const CAS f32x8 *) yl + 4 * LPB * wave;
-    f32x8 n0 = q[2], n1 = q[3], n2 = q[4], n3 = q[5]; float dn = *(const CAS float *) q;   // the next column's 32 activations, its scale
+    f32x8 n0 = q[V0], n1 = q[V0 + 1], n2 = q[V0 + 2], n3 = q[V0 + 3]; float dn = *(const CAS float *) q;   // the next column's 32 activations, its scale
 #pragma clang loop unroll(disable)
     for (int j = wave; j < nsb; j += S) {
         // past the last superblock the read ahead goes to the activations (in the cache already): no branch, the loop stays one
@@ -167,7 +167,7 @@ static __device__ __forceinline__ void mv9_q8_acc(const uint8_t * base, const CA
                 // buffer has the room)
                 const int l = t + 1 < NT ? b * LPB : b == 0 ? LPB : 2 * LPB * S, u = t + 1 < NT ? t + 1 : 0;
                 dn = ((const CAS float *) (q + 2 * l))[u];
-                n0 = q[2 * l + 2 + 4 * u]; n1 = q[2 * l + 3 + 4 * u]; n2 = q[2 * l + 4 + 4 * u]; n3 = q[2 * l + 5 + 4 * u];
+                n0 = q[2 * l + V0 + 4 * u]; n1 = q[2 * l + V0 + 1 + 4 * u]; n2 = q[2 * l + V0 + 2 + 4 * u]; n3 = q[2 * l + V0 + 3 + 4 * u];
                 float s;
                 grp8<true>(f, y0, d, s); grp8<false>(f + 8, y1, d, s); grp8<false>(f + 16, y2, d, s); grp8<false>(f + 24, y3, d, s);
                 vadd(acc[t], s);
@@ -256,7 +256,7 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(mv9_wp
     }
 }
 
-// ---- the Q6_K lm head, 1 to 16 columns, the weights read once ------------------------------------------------------------
+// ---- the Q6_K lm head, 1 to 24 columns, the weights read once ------------------------------------------------------------
 // mv_row.inc's Q6_K kernel (one lane a 32-weight chunk of one row) takes at most 4 columns a launch: a 16-column check read
 // the head 4 times. Here one lane is one row, so the activations are scalar, and a wave takes one of the 8 chunks of every
 // 256-weight block. The numbers are the ROW kernel's bit for bit: a chunk's value is
@@ -440,6 +440,12 @@ void lm9_pack(const uint8_t * src, uint8_t * dst, int64_t n_rg) {   // src: 64 n
 
 bool lm9_ok(const DevMat & W) { return W.L.row && !W.L.r4 && W.L.type == GGML_TYPE_Q6_K && W.L.K == LM_K && W.L.n_mat == 1 && W.L.N % 64 == 0; }
 void lm9(Mv9Buf & b, const uint8_t * W, int64_t n_rg, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s) {
+    if (nt > 16) {
+        const int n = (nt + 1) / 2;
+        lm9(b, W, n_rg, y, ys, out, os, n, s);
+        lm9(b, W, n_rg, (const q81 *) y + n * ys, ys, out + n * os, os, nt - n, s);
+        return;
+    }
     b.alloc();
     k_lm9_y<<<std::min(64, 4 * nt), 256, 0, s>>>((const q81 *) y, ys, b.yl.as<uint32_t>(), nt);
     static const int p2 = getenv("G9_LM9_P2") ? atoi(getenv("G9_LM9_P2")) : 9;   // from this many columns 2 blocks a row group
@@ -499,7 +505,7 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
     const dim3 g(rg, parts);
     switch (nt) {
 #define C(T) case T: if (parts == 1) k_mv9<T, 1><<<g, 512, 0, s>>>(A); else k_mv9<T, 2><<<g, 256, 0, s>>>(A); return;
-        C(1) C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16)
+        C(1) C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16) C(17) C(18) C(19) C(20) C(21) C(22) C(23) C(24)
 #undef C
     }
 }

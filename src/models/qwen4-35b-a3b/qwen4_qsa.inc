@@ -23,7 +23,7 @@
 
 #define QSA_NCH 65   // attention chunks of 32 cells a query: KB = 512 blocks of 4 + a tail of <= 3 cells
 #define QSA_QT 8     // queries a score block
-#define QSA_LAG 16   // host copy lag (rows past hc_ + H): MTP drafts rewrite rows up to n_past + NMAX
+#define QSA_LAG 24   // host copy lag (rows past hc_ + H): MTP drafts rewrite rows up to n_past + NMAX
 
 // indexer queries: per (head, token) rms(q_proj . x) q_norm, then the rotation of k_idx_pool at the token's position
 // (text: all four M-RoPE components equal). Grid (heads, tokens), block DI (= 128).
@@ -538,7 +538,7 @@ int Qwen35::qsa_half(const QwenOptions & o) {
     const int run = std::max({pc, (int) NMAX, (int) BMAX}) + QSA_LAG;
     return std::max(2048, (run + 3) / 4 * 4);
 }
-int Qwen35::qsa_slots() { static const int s = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192; return s; }
+int Qwen35::qsa_slots() { static const int s = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : std::max(8192, NMAX * 512); return s; }   // a block a (query, selection): no pass of NMAX columns needs a look at the flags (kvh_get)
 int Qwen35::qsa_group() { static const int g = getenv("G9_QSA_QG") ? std::max((int) NMAX, atoi(getenv("G9_QSA_QG"))) : 64; return g; }
 
 // G9_QSA_RD: queries a launch of the prompt attention without partials (qwen4_qsread.inc); 0: k_attn_sel + k_attn_combine.

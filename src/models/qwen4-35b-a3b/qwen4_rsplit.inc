@@ -60,7 +60,8 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
     for (int i = threadIdx.x; i < n; i += BT) src[i] = A.other[o + i];
     __syncthreads();
 }
-constexpr int MR = 12;   // most rounds (items a block) of a phase
+constexpr int CM = 24;   // most columns (Qwen35::NMAX)
+constexpr int MR = 14;   // most rounds (items a block) of a phase
 
 // v4_words, or with tl plain loads that stay in L2 (more than one column: the items of an expert that several columns
 // picked run side by side, so the later reads of its words hit L2 instead of HBM)
@@ -277,7 +278,7 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
         // more than one column: the routed rows z in expert order (ties by z), so the items of an expert that several
         // columns picked run in the same round and its words, loaded plainly (tl), come from L2 after the first read.
         // Each item's sums are unchanged (the rows only move between blocks).
-        __shared__ int zo[16 * KX], sid[16 * KX];
+        __shared__ int zo[CM * KX], sid[CM * KX];
         const bool tl = C > 1 && A.ord;
         if (tl) {
             for (int z = tid; z < nz; z += BT) sid[z] = A.ids[z];
@@ -547,7 +548,7 @@ constexpr int FFM_KB = 16;   // g9_code_pf: no more than the kernel's code
 #ifndef G9_FFM_TWO
 #define G9_FFM_TWO 1
 #endif
-constexpr int YR = 20, FMC = 16 * KX + 16;   // record words; most chunks
+constexpr int YR = 20, FMC = CM * KX + 16;   // record words; most chunks
 struct FfmBuf { uint32_t * yp, * hp, * sp; float * dn, * sd; };   // records of x [C][64], routed hidden [C KX][8], shared hidden [C][8]; down values [C KX][E], [C][E]
 typedef uint32_t fm_u16 __attribute__((ext_vector_type(16), aligned(4)));
 typedef uint32_t fm_u4 __attribute__((ext_vector_type(4), aligned(4)));
@@ -805,7 +806,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned
     RS_TS(14)
     // ---- route: column t's experts on wave t % 8 of every block: ffn_route's sums and picks in its order, its 256 threads'
     // values 4 a lane
-    __shared__ int lid[16 * KX]; __shared__ float lwt[16 * KX], lsg[16];
+    __shared__ int lid[CM * KX]; __shared__ float lwt[CM * KX], lsg[CM];
 #pragma unroll 1
     for (int t = sw; t < C; t += 8) {
         static_assert(NE == 256, "k_ffm: 4 logits a lane");
@@ -847,18 +848,19 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned
     // ---- the chunks, experts ascending, an expert's slots ascending (every block the same): ce expert, cn slots, cz the slots
     __shared__ int ce[FMC], cn[FMC], cz[FMC * FM], ncs;
     {
-        __shared__ unsigned em[256][4];
+        constexpr int EW = CM * KX / 32;   // words of a set of slots
+        __shared__ unsigned em[256][EW];
         __shared__ unsigned long long lv[16][4];
-        for (int i = tid; i < 1024; i += BT) em[0][i] = 0u;
+        for (int i = tid; i < 256 * EW; i += BT) em[0][i] = 0u;
         g9_lsync();
         if (tid < nz) atomicOr(&em[lid[tid]][tid / 32], 1u << (tid % 32));
         g9_lsync();
         if (sw < 4) {
             const int L = NS;   // an expert holds at most C slots
-            unsigned m[4];
+            unsigned m[EW];
+            int cnt = 0;
 #pragma unroll
-            for (int k = 0; k < 4; ++k) m[k] = em[tid][k];
-            const int cnt = __popc(m[0]) + __popc(m[1]) + __popc(m[2]) + __popc(m[3]);
+            for (int k = 0; k < EW; ++k) { m[k] = em[tid][k]; cnt += __popc(m[k]); }
             int at = 0;
             for (int l = 0; l < L; ++l) {
                 const unsigned long long bm = __ballot(cnt > l * FM);
@@ -873,7 +875,7 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned
             if (tid == 0) ncs = nc_;
             int p = 0;
 #pragma unroll 1
-            for (int k = 0; k < 4; ++k)
+            for (int k = 0; k < EW; ++k)
                 for (unsigned rm = m[k]; rm; rm &= rm - 1u, ++p) {
                     const int c = at + p / FM;
                     cz[c * FM + p % FM] = 32 * k + __ffs((int) rm) - 1;
@@ -1032,19 +1034,21 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned
     RS_TS(8)
     // ---- the columns' sums for this row group, a column a wave; the other card's half of the hidden through xswap's protocol
     if (b % 2 < C) {
-        static_assert(16 <= 2 * (BT / 64), "k_ffm: one sum a wave");
-        const int t = pw, row = rd * 64 + lane, o = (++seq & 1) * (1 << 17) + b * 1024 + tid;
-        const bool mc = !A.oc1 || (t >= A.oc0 && t < A.oc1);   // column t is wanted here; under G9_HC_OWN the others only go out
-        float own = 0.0f;
-        if (t < C) {
-            float v[KX];
+        static_assert(CM <= 2 * 2 * (BT / 64) && 2 * BT <= 1024, "k_ffm: two sums a wave");
+        const int row = rd * 64 + lane, o = (++seq & 1) * (1 << 17) + b * 1024 + tid;
+        auto mc = [&](int t) { return !A.oc1 || (t >= A.oc0 && t < A.oc1); };   // column t is wanted here; under G9_HC_OWN the others only go out
+        float own[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) if (const int t = pw + 16 * h; t < C) {
+            float v[KX], a = 0.0f;
 #pragma unroll
             for (int k = 0; k < KX; ++k) v[k] = B.dn[(size_t) (t * KX + k) * Q4_E + row];
             const float sv = B.sd[(size_t) t * Q4_E + row], sg = lsg[t];
 #pragma unroll
-            for (int k = 0; k < KX; ++k) own += lwt[t * KX + k] * v[k];
-            own += sv * sg;
-            if (!mc || !A.oc1) A.mine[o] = __float_as_int(own);
+            for (int k = 0; k < KX; ++k) a += lwt[t * KX + k] * v[k];
+            a += sv * sg;
+            own[h] = a;
+            if (!mc(t) || !A.oc1) A.mine[o + h * BT] = __float_as_int(a);
         }
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
@@ -1057,7 +1061,8 @@ __global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned
             if (A.ts) A.ts[b * 16 + 13] += wall_clock64() - t0;
         }
         __syncthreads(); __threadfence_system();
-        if (t < C && mc) A.out[(size_t) t * Q4_E + row] = own + __int_as_float(A.other[o]);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) if (const int t = pw + 16 * h; t < C && mc(t)) A.out[(size_t) t * Q4_E + row] = own[h] + __int_as_float(A.other[o + h * BT]);
     }
     RS_TS(9)
     RS_TSW
@@ -1142,7 +1147,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     const DevMat & Wg = M(L(il, "ffn_gate_exps.weight")), & Wu = M(L(il, "ffn_up_exps.weight")), & Wd = M(L(il, "ffn_down_exps.weight"));
     const DevMat & Sg = M(L(il, "ffn_gate_shexp.weight")), & Su = M(L(il, "ffn_up_shexp.weight")), & Sd = M(L(il, "ffn_down_shexp.weight"));
     const float * ws = Vv(L(il, "ffn_gate_inp_shexp.weight"));
-    if (K != rs::KX || F != rs::FF || E != Q4_E || c.n_expert != rs::NE || !ws || nt > 16) return false;
+    if (K != rs::KX || F != rs::FF || E != Q4_E || c.n_expert != rs::NE || !ws || nt > rs::CM) return false;
     auto ok = [](const DevMat & W, int64_t K_, int64_t N_, bool shared) {
         const ggml_type t = W.L.type;
         const int sb = t == GGML_TYPE_Q8_0 ? 64 : t == GGML_TYPE_Q6_K ? 512 : 256;
@@ -1218,9 +1223,9 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     // G9_FFN_TS=N (debug): per-phase ticks, printed every N launches (N < 2: 4000) for each column count separately
     static const bool ts_on = getenv("G9_FFN_TS") != nullptr;
     static const long ts_every = ts_on && atoi(getenv("G9_FFN_TS")) > 1 ? atoi(getenv("G9_FFN_TS")) : 4000;
-    static unsigned long long * tsb[2][17] = {};
-    static long tsn[2][17] = {};
-    if (ts_on && nt <= 16) {
+    static unsigned long long * tsb[2][rs::CM + 1] = {};
+    static long tsn[2][rs::CM + 1] = {};
+    if (ts_on) {
         if (!tsb[r][nt]) { G9_CK(hipMalloc((void **) &tsb[r][nt], (64 * 16 + 1) * 8)); G9_CK(hipMemsetAsync(tsb[r][nt], 0, (64 * 16 + 1) * 8, st_)); }
         A.ts = tsb[r][nt];
     }
@@ -1236,8 +1241,8 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
 #undef G9_FFM_K
     static float * fmb[16] = {};
     if (kern2 && use_ffm && ts_dev_ < 16) {
-        constexpr size_t ny = 16 * 64 * rs::YR, nh = 16 * rs::KX * 8 * rs::YR, ns = 16 * 8 * rs::YR, nd = (size_t) 16 * rs::KX * Q4_E, nsd = (size_t) 16 * Q4_E;
-        if (!fmb[ts_dev_]) G9_CK(hipMalloc((void **) &fmb[ts_dev_], (ny + nh + ns + nd + nsd) * 4));   // 1.4 MB
+        constexpr size_t N = rs::CM, ny = N * 64 * rs::YR, nh = N * rs::KX * 8 * rs::YR, ns = N * 8 * rs::YR, nd = N * rs::KX * Q4_E, nsd = N * Q4_E;
+        if (!fmb[ts_dev_]) G9_CK(hipMalloc((void **) &fmb[ts_dev_], (ny + nh + ns + nd + nsd) * 4));   // 2.1 MB
         rs::FfmBuf B;
         B.yp = (uint32_t *) fmb[ts_dev_]; B.hp = B.yp + ny; B.sp = B.hp + nh; B.dn = (float *) (B.sp + ns); B.sd = B.dn + nd;
         // one swap a call: seq2 + 1, so the two halves of the swap buffer still alternate (the other card may be reading the last)
