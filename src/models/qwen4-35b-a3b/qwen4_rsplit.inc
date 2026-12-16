@@ -378,7 +378,11 @@ __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int 
                 for (int sb = s0b; sb < s1b; sb += 2) {
                     uint32_t wv[17], wx[17];
                     q8v4_load(base + (size_t) sb * 17 * 256, lane, wv); q8v4_load(base + (size_t) (sb + 1) * 17 * 256, lane, wx);
-                    q8v4_dot(wv, yb + sb * 2 * 9, a); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, a);
+                    if (dc) {   // a partial a superblock, added in their order, as the dcol path below does for several columns
+                        float p = 0.0f, q = 0.0f;
+                        q8v4_dot(wv, yb + sb * 2 * 9, p); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, q);
+                        a = sb == s0b ? p + q : (a + p) + q;
+                    } else { q8v4_dot(wv, yb + sb * 2 * 9, a); q8v4_dot(wx, yb + (sb + 1) * 2 * 9, a); }
                 }
                 A.shx[i * 64 + lane] = a;
                 __threadfence();
