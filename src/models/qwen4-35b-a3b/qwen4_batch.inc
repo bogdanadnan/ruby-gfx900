@@ -24,12 +24,12 @@ __global__ void k_attn_prep_b(AttnBTab tab, const float * __restrict__ qg, const
 
 template <int G>
 __global__ void __launch_bounds__(256) k_attn_split_b(AttnBTab tab, const float * __restrict__ q, float * __restrict__ part,
-        int64_t qs, int64_t ps, int n_head_kv, float scale, int n_head) {
+        int64_t qs, int64_t ps, int n_head_kv, float scale, int n_head, QInt<&Q4Step::past> past = 0) {   // past: added to every column's n_kv
     const CodePf<156> cpf_(threadIdx.x, blockIdx.y == 0 && blockIdx.z == 0);
     const int b = blockIdx.z, ch = blockIdx.y;
     const AttnBCol & c = tab.c[b];
     if (ch >= c.nch) return;
-    attn_split_body<G>(q + b * qs, c.K, c.V, part + b * ps, c.n_kv, n_head_kv, c.CH, scale, n_head, blockIdx.x, ch, c.nch);
+    attn_split_body<G>(q + b * qs, c.K, c.V, part + b * ps, c.n_kv + past.get(), n_head_kv, c.CH, scale, n_head, blockIdx.x, ch, c.nch);
 }
 
 __global__ void __launch_bounds__(1024) k_attn_combine_b(AttnBTab tab, const float * __restrict__ part, const float * __restrict__ gate,
@@ -199,7 +199,7 @@ void Qwen35::q4_gdn_b(int il, const int * slots, int B) {
             E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv + (size_t) b * qs,
             cs + p * half, cs + (p ^ 1) * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(),
             zb + (size_t) b * zs, Vv(L(il, "ssm_norm.weight")), gn_.as<float>() + (size_t) b * SI,
-            (block_q8_1 *) q8b_.p + (size_t) b * (SI / 32), Hk, c.eps, 1.0f / sqrtf((float) SV));
+            (block_q8_1 *) q8b_.p + (size_t) b * (SI / 32), Hk, c.eps, 1.0f / sqrtf((float) SV), 0, (int64_t) 0);
     }
     use_slot(keep);
     out_gdn(il, B);
@@ -348,11 +348,12 @@ bool Qwen35::q4_attn_cols(int il, int nt, int pbase) {
         a.n_kv = pbase + b + 1;
         a.CH = 32 * (((a.n_kv + 31) / 32 + attn_nch() - 1) / attn_nch());
         a.nch = (a.n_kv + a.CH - 1) / a.CH;
+        if (q4g_on()) { a.n_kv = b + 1; a.CH = 32; a.nch = q4g_nch(); }   // past the last key: empty chunks, which the combine skips
     }
     const int64_t qs = (int64_t) nh * hd, ps = (int64_t) attn_nch() * nh * (hd + 2);
     int ncm = 1;
     for (int b = 0; b < nt; ++b) ncm = std::max(ncm, tab.c[b].nch);
-    k_attn_split_b<8><<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh);
+    k_attn_split_b<8><<<dim3(nkv, ncm, nt), 256, 0, st_>>>(tab, q_.as<float>(), attn_part_.as<float>(), qs, ps, nkv, c.attn_scale, nh, q4g_v<&Q4Step::past>());
     k_attn_combine_b<<<dim3(nh, 4, nt), 1024, 0, st_>>>(tab, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), qs, ps, nh);
     return true;
 }
@@ -394,6 +395,6 @@ void Qwen35::q4_attn_col(int il, int col) {
     const int nbm = (pb + 1) / P;
     k_qsa_score<4><<<dim3((nbm + 255) / 256, 1), 256, 0, st_>>>(qiq_.as<float>(), ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, 1, pb, P,
                                                                1.0f / sqrtf((float) DI));
-    qsa_topk(1, qsc_.as<float>(), qsa_ldsc_, pb, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_, st_);
+    qsa_topk(1, qsc_.as<float>(), qsa_ldsc_, pb, nbm, P, qsa_kb_, qsel_.as<int>(), qsa_ldsel_, st_);
     qsa_attn_q(il, col, 0, 1);
 }

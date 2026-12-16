@@ -254,7 +254,9 @@ static __device__ __forceinline__ void ffn_route(const FfnArgs & A, int C) {
     }
 }
 template <ggml_type TG, ggml_type TD>
-__global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, unsigned gen, int seq) {
+__global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen> gen_, QInt<&Q4Step::seq2> seq_) {
+    unsigned gen = (unsigned) gen_.get();
+    int seq = seq_.get();
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
     const uint32_t cpf = g9_code_pf<28>(b * 64 + tid);
     RS_TS0
@@ -747,7 +749,9 @@ static __device__ __forceinline__ void flag_wait(const FfnArgs & A, int i, unsig
 // front of their use: the shared expert's first words while the block waits for the router, an item's up words with its gate
 // words, the next item's words before this one's sums, the first down words before the block waits for the others' hidden.
 template <ggml_type TG, ggml_type TD, int FM>
-__global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, unsigned gen, int seq) {
+__global__ void __launch_bounds__(BT) k_ffm(FfnArgs A, FfmBuf B, int C, QInt<&Q4Step::gen> gen_, QInt<&Q4Step::seq2> seq_) {
+    unsigned gen = (unsigned) gen_.get();
+    int seq = seq_.get();
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
     const uint32_t cpf = g9_code_pf<FM == 1 ? 20 : FM == 2 ? 23 : 27>(b * 64 + tid);
     RS_TS0
@@ -1119,6 +1123,7 @@ __global__ void __launch_bounds__(256) k_rs_copy(const int * __restrict__ src, i
 // shares TsComm::sum's buffers, flags and sequence numbers. From G9_RS_DMA KiB (default 128; 0: never) the halves move with
 // the copy engine: a kernel writes host memory at a third of the link's rate
 void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s) {
+    nog[r] = true;
     const int step = (int) (TS_FLOATS / w);
     for (int o = 0; o < n; o += step) {
         const int m = std::min(step, n - o);
@@ -1192,7 +1197,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     if (rb16 && ts_dev_ < 16 && il < 64) {
         RouterB16 & q = rb[ts_dev_][il];
         if (!q.st || q.src != A.Wr) {
-            q.src = A.Wr; q.st = -1;
+            q.src = A.Wr; q.st = -1; ++q4_rb_gen[ts_dev_];
             if (q.d || hipMalloc((void **) &q.d, (size_t) (rs::NE + 1) * Q4_E * 2 + 256) == hipSuccess) {
                 int * bad = (int *) (q.d + (size_t) (rs::NE + 1) * (Q4_E / 8)), hb = 1;
                 G9_CK(hipMemsetAsync(bad, 0, 4, st_));
@@ -1250,10 +1255,10 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
         rs::FfmBuf B;
         B.yp = (uint32_t *) fmb[ts_dev_]; B.hp = B.yp + ny; B.sp = B.hp + nh; B.dn = (float *) (B.sp + ns); B.sd = B.dn + nd;
         // one swap a call: seq2 + 1, so the two halves of the swap buffer still alternate (the other card may be reading the last)
-        kern2<<<rs::RS_G, rs::BT, 0, st_>>>(A, B, nt, rs_gen_ + 1, (int) C.seq2[r]);
+        kern2<<<rs::RS_G, rs::BT, 0, st_>>>(A, B, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r]));
         rs_gen_ += 2; C.seq2[r] += 1;
     } else {
-    kern<<<rs::RS_G, rs::BT, 0, st_>>>(A, nt, rs_gen_ + 1, (int) (C.seq2[r] + 1));
+    kern<<<rs::RS_G, rs::BT, 0, st_>>>(A, nt, q4g_gen(rs_gen_ + 1), C.sq<&Q4Step::seq2>(r, C.seq2[r] + 1));
     rs_gen_ += 3; C.seq2[r] += 2;
     }
     if (A.ts && ++tsn[r][nt] % ts_every == 0) {

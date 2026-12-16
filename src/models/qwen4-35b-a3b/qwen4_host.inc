@@ -211,7 +211,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                     const int r = ts_rank_, n0 = (nt + 1) / 2;
                     TsComm & CM = *comm_;
                     c0 = r ? n0 : 0; nr = r ? nt - n0 : n0;
-                    X.on = hc_own_ ? 2 : 1; X.p0 = r ? 0 : n0; X.np = nt - nr; X.seq = (int) ++CM.seq2[r];
+                    X.on = hc_own_ ? 2 : 1; X.p0 = r ? 0 : n0; X.np = nt - nr; X.seq = CM.sq<&Q4Step::seq2>(r, ++CM.seq2[r]);
                     X.R = R; X.bo = bo; X.inj = io; X.xo = xo; X.qo = qo; X.inj_new = inn;
                     X.mine = CM.rb[r][r]; X.other = CM.rb[r][r ^ 1]; X.fm = CM.rf[r][r]; X.fo = CM.rf[r][r ^ 1];
                     X.err = CM.derr[r]; X.lim = CM.limit[r];
@@ -332,7 +332,8 @@ void Qwen35::q4_embed(const float * rows, int nt) {
         G9_CK(hipMemcpyAsync(xn_.p, pin, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
         G9_CK(hipEventRecord(pin_ev_, st_));
     } else G9_CK(hipMemcpyAsync(xn_.p, rows, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
-    k_hc_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc);
+    if (q4g_on()) k_q4g_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc, q4g_->m9, q4g_->v);
+    else k_hc_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc);
     q8_src_ = nullptr;
 }
 
@@ -464,15 +465,21 @@ void Qwen35::ple_gather() {
     } else G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
 }
 
-void Qwen35::ple_apply(int nt, const int * slots) {
-    const QwenConfig & c = c_;
-    const int E = c.n_embd, HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
-    const std::string p = L(c.ple_layer, "ple_");
+void Qwen35::ple_in(int nt) {
+    const int E = c_.n_embd;
+    const std::string p = L(c_.ple_layer, "ple_");
     if (ple_n_ > 0) ple_gather();   // here, not in ple_prep: the GPU runs the layers before this meanwhile
     if (!ple_mv9(M(p + "key.weight"), M(p + "value.weight"), nt)) {
         mv(p + "key.weight", pemb_.as<float>(), E, pkey_.as<float>(), nt);     // BF16: mv_f32 (decode), GEMM (prefill)
         mv(p + "value.weight", pemb_.as<float>(), E, pval_.as<float>(), nt);
     }
+}
+
+void Qwen35::ple_apply(int nt, const int * slots) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
+    const std::string p = L(c.ple_layer, "ple_");
+    if (!q4g_on()) ple_in(nt);   // a decode graph's pass: q4_body did, before the graph
     k_ple_gate<256><<<dim3(c.hc, nt), 256, 0, st_>>>(pkey_.as<float>(), pval_.as<float>(), hres_.as<float>(), Vv(p + "norm_key.weight"),
         Vv(p + "norm_query.weight"), Vv(p + "norm_conv.weight"), pg_.as<float>(), pn_.as<float>(), E, c.eps);
     if (slots) {   // decode_batch: each column's conv over its own slot's history
@@ -486,8 +493,8 @@ void Qwen35::ple_apply(int nt, const int * slots) {
         use_slot(keep);
         return;
     }
-    k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>(), pg_.as<float>(), pconv_.as<float>() + (size_t) pcp_ * HN * HW,
-        Vv(p + "conv1d.weight"), hres_.as<float>(), nt, HW, c.ple_conv, c.ple_ngram);
+    k_ple_conv<<<(HW + 255) / 256, 256, 0, st_>>>(pn_.as<float>(), pg_.as<float>(), pconv_.as<float>() + (q4g_on() ? 0 : (size_t) pcp_ * HN * HW),
+        Vv(p + "conv1d.weight"), hres_.as<float>(), nt, HW, c.ple_conv, c.ple_ngram, q4g_v<&Q4Step::pcp>());
 }
 
 // after a committed tokens (decode 1, a prefill chunk, commit(a) of a forward_n): the conv history takes the last rows of
@@ -513,11 +520,14 @@ void Qwen35::qsa_index(int il, int nt, int pbase) {
     const QwenConfig & c = c_;
     const int DI = c.idx_dim, P = c.idx_pool;
     if (!(m9_att_ & 1)) mv(L(il, "indexer.k_proj.weight"), xn_.as<float>(), c.n_embd, kidx_.as<float>(), nt);   // BF16: mv_f32, q8_ untouched
-    k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), pbase, DI, qsa_W_);
+    k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), q4g_v<&Q4Step::past>(0, pbase), DI, qsa_W_);
     const int j0 = pbase / P, j1 = (pbase + nt) / P;
-    if (j1 > j0) {
+    if (j1 > j0) {   // a decode graph's pass: the same test is in its key
         RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
-        k_idx_pool<<<j1 - j0, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), j0, P, DI,
+        if (q4g_on())   // the most blocks that can end among nt rows
+            k_idx_pool<<<(nt + P - 1) / P, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), 0, P, DI,
+                                                          c.eps, rp, q4g_v<&Q4Step::poff>(), qsa_W_, nullptr, q4g_v<&Q4Step::past>(), nt);
+        else k_idx_pool<<<j1 - j0, 128, 0, st_>>>(ik_[il].as<__half>(), Vv(L(il, "indexer.k_norm.weight")), ip_[il].as<__half>(), j0, P, DI,
                                              c.eps, rp, pos_off_, qsa_W_, q4_pool_pos_.as<int>());
     }
     // the selection itself: q4_attn (qwen4_qsa.inc)
@@ -525,7 +535,7 @@ void Qwen35::qsa_index(int il, int nt, int pbase) {
 
 #include "qwen4_hcpf.inc"
 
-void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
+void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
     const QwenConfig & c = c_;
     const int HW = c.hcw();
     const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx;   // dense == upstream's selection up to here
@@ -544,14 +554,17 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
                      rs_ko(c) && c.ple_layer >= 0;
     struct Own { bool & f; ~Own() { f = false; } } own_end{hc_own_};
     part(-nt);
-    for (int il = 0; il < c.n_layer; ++il) {
+    auto want = [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        q4_ple_want(c, *pemb_t_, (pf_ ? *pf_ : f_).data(*pemb_t_), ple_all_.data(), 0, g_q4_ple_due);
+        q4_table_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        g_q4_ple_due = 0;
+    };
+    // layers [l0, l1) of the pass, and what follows the last one. A decode graph's pass (q4g_on) is cut at ple_layer, the graph starts there
+    auto run = [&](int l0, int l1) {
+    for (int il = l0; il < l1; ++il) {
         if (il && mode == 2) pf_yield(true);
-        if (g_q4_ple_due && (il == 1 || il == c.ple_layer)) {
-            const auto t0 = std::chrono::steady_clock::now();
-            q4_ple_want(c, *pemb_t_, (pf_ ? *pf_ : f_).data(*pemb_t_), ple_all_.data(), 0, g_q4_ple_due);
-            q4_table_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
-            g_q4_ple_due = 0;
-        }
+        if (g_q4_ple_due && (il == 1 || il == c.ple_layer)) want();
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
         if (own && il >= c.ple_layer) hc_own_ = true;   // no combine is pending at ple_layer: R is whole there
         if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
@@ -585,6 +598,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         pend = t_.as<float>();
     }
+    if (l1 < c.n_layer) { if (pend) hc_post(nt); pend = nullptr; return; }   // the PLE layer needs the combine first
     if (own) {   // R's columns of the other card
         const int n0 = (nt + 1) / 2, r = ts_rank_;
         const size_t a = (size_t) n0 * HW, b = (size_t) (nt - n0) * HW;
@@ -593,8 +607,21 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode) {
         part(PJOIN);
     }
     hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);   // the final mixer is the output norm -> xn_ (R combined in place)
-    G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));   // the MTP h (the final residual)
+    // the MTP h (the final residual)
+    if (q4g_on()) k_q4g_copy<<<std::min(240, nt * HW / 1024), 256, 0, st_>>>(hres_.as<float4>(), hbuf_.as<float4>(), nt * HW / 4);
+    else G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));
     part(PMIX, true);
+    if (!lm) return;
+    if (prof_lm && mode == 1) G9_CK(hipEventRecord(prof_lm, st_));
+    mv(q4_lm(f_), xn_.as<float>(), c.n_embd, logits_.as<float>(), nt);
+    };
+    const int cut = c.ple_layer;
+    if (!q4g_on() || cut < 0) { q4g_run([&] { run(0, c.n_layer); }); return; }
+    run(0, cut);
+    pend = nullptr;
+    if (g_q4_ple_due) want();
+    ple_in(nt);
+    q4g_run([&] { pend = nullptr; run(cut, c.n_layer); });
 }
 
 // G9_HC_CV (default 1): hc mixer columns a block in the MTP verify (forward_n) and a multi-pair draft step: the weights
@@ -604,17 +631,18 @@ struct HcCols { int & m; int v; HcCols(int & m_, int nv) : m(m_), v(m_) { m = nv
 
 const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4in) {
     const QwenConfig & c = c_;
-    const int E = c.n_embd;
     if (n_past_ + 1 > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
     go_far();
+    struct End { Qwen35 & m; ~End() { m.q4g_end(); } } end{*this};
+    if (!pos4in) (void) q4g_begin(0, 1, n_past_);
     q4_embed(embd, 1);
     int pos4[4] = {n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
     const int32_t tk = token;
     if (c.ple_layer >= 0) ple_prep(&tk, 1);
-    q4_body(1, pos4, n_past_, 0);
-    mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>());
+    q4_body(1, pos4, n_past_, 0, true);
+    q4g_end();
     if (c.ple_layer >= 0) ple_commit(&tk, 1);
     dfl_feed(0, 1, n_past_);
     ++n_past_;
@@ -629,6 +657,8 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen4: context full");
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     go_far();
+    struct End { Qwen35 & m; ~End() { m.q4g_end(); } } end{*this};
+    (void) q4g_begin(1, n, n_past_);
     q4_embed(hrow_.data(), n);
     fwd_toks_.assign(toks, toks + n);
     if (c.ple_layer >= 0) ple_prep(toks, n);
@@ -636,10 +666,8 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     int pos4[4] = {pp0, pp0, pp0, pp0};
     {
         HcCols hc(hcc_, q4_hc_cv());
-        q4_body(n, pos4, n_past_, 1);
+        q4_body(n, pos4, n_past_, 1, true);
     }
-    if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
-    mv(q4_lm(f_), xn_.as<float>(), E, logits_.as<float>(), n);
     last_n_ = n;
 }
 

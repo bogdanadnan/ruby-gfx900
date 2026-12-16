@@ -15,8 +15,11 @@ constexpr int TS_FS = 16;                       // ints between flags (a cache l
 constexpr size_t TS_FLOATS = (size_t) 1 << 18;  // floats a launch (1 MiB); longer sums take several
 
 __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
-        int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+        int n, int * f_mine, const int * f_other, QInt<&Q4Step::seq> sq, int * err, unsigned long long limit) {
     const CodePf<10> cpf_(threadIdx.x, blockIdx.x == 0);
+    const int seq = sq.get();
+    const int sl = seq & 1;
+    mine += sl * TS_FLOATS; other += sl * TS_FLOATS; f_mine += sl * (TS_NB * TS_FS); f_other += sl * (TS_NB * TS_FS);
     const int gt = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256, n4 = n / 4;
     for (int i = gt; i < n4; i += gn) ((float4 *) mine)[i] = ((const float4 *) x)[i];
     if (gt < n - 4 * n4) mine[4 * n4 + gt] = x[4 * n4 + gt];
@@ -44,8 +47,11 @@ __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * 
 // k_ts_sum where each card keeps only its own columns: ns floats at xs (this card's partial of the other card's columns) go out, the other
 // card's partial of this card's nr floats is added to xr. The same float sums as k_ts_sum's, half of its bytes (G9_HC_OWN). ns, nr: multiples of 4
 __global__ void __launch_bounds__(256) k_ts_sum_own(const float * __restrict__ xs, int ns, float * __restrict__ xr, int nr, float * __restrict__ mine,
-        const float * __restrict__ other, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+        const float * __restrict__ other, int * f_mine, const int * f_other, QInt<&Q4Step::seq> sq, int * err, unsigned long long limit) {
     const CodePf<10> cpf_(threadIdx.x, blockIdx.x == 0);
+    const int seq = sq.get();
+    const int sl = seq & 1;
+    mine += sl * TS_FLOATS; other += sl * TS_FLOATS; f_mine += sl * (TS_NB * TS_FS); f_other += sl * (TS_NB * TS_FS);
     const int gt = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256;
     for (int i = gt; i < ns / 4; i += gn) ((float4 *) mine)[i] = ((const float4 *) xs)[i];
     __threadfence_system();
@@ -76,10 +82,14 @@ static __device__ __forceinline__ float ts_r(float a) { return __half2float(__fl
 static __device__ __forceinline__ uint32_t ts_h2(float a, float b) { return __builtin_bit_cast(uint32_t, __floats2half2_rn(a, b)); }
 constexpr int TSL_PC = 1024;                     // floats a piece
 constexpr size_t TSL_FLOATS = (size_t) 1 << 21;  // floats a launch (8 MiB)
+constexpr size_t TSL_FLAGS = TSL_FLOATS / TSL_PC * TS_FS;   // ints of a slot's flags
 // H: the pieces cross as fp16 (half the bytes) and both cards add the rounded halves, so they still hold the same sum; exact when x is
 // fp16 widened (a prefill GEMM's output).
 template <bool H> __global__ void __launch_bounds__(256) k_ts_suml(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
-        int np, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+        int np, int * f_mine, const int * f_other, QInt<&Q4Step::seq3> sq, int * err, unsigned long long limit) {
+    const int seq = sq.get();
+    const int sl = seq & 1;
+    mine += sl * TSL_FLOATS; other += sl * TSL_FLOATS; f_mine += sl * TSL_FLAGS; f_other += sl * TSL_FLAGS;
     __shared__ int done_[2];
     volatile int * done = done_;
     const int w = threadIdx.x >> 6, lane = threadIdx.x & 63, pr = w & 1, P = gridDim.x * 2;
@@ -143,7 +153,10 @@ template <bool H> __global__ void __launch_bounds__(256) k_ts_suml(float * __res
 // k_ts_suml between two ranges that do not overlap: this card's np pieces of src go out while the other card's nq pieces come in to dst
 // (ADD: added to it). H: as fp16; without ADD the sender then keeps the rounded values too, the same rows on both cards
 template <bool H, bool ADD> __global__ void __launch_bounds__(256) k_ts_xch(float * __restrict__ src, int np, float * __restrict__ dst, int nq,
-        float * __restrict__ mine, const float * __restrict__ other, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+        float * __restrict__ mine, const float * __restrict__ other, int * f_mine, const int * f_other, QInt<&Q4Step::seq3> sq, int * err, unsigned long long limit) {
+    const int seq = sq.get();
+    const int sl = seq & 1;
+    mine += sl * TSL_FLOATS; other += sl * TSL_FLOATS; f_mine += sl * TSL_FLAGS; f_other += sl * TSL_FLAGS;
     const int w = threadIdx.x >> 6, lane = threadIdx.x & 63, P = gridDim.x * 2;
     const int n = w < 2 ? np : nq;
     for (int b = blockIdx.x * 2 + (w & 1); b < n; b += P) {
@@ -201,7 +214,8 @@ template <bool H, bool ADD> __global__ void __launch_bounds__(256) k_ts_xch(floa
     }
 }
 
-// the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags
+// the pinned buffers of the all-reduce: per rank 2 slots (a rank is at most one sum ahead of its peer) and their flags. The kernels take slot
+// 0's pointers and the sequence number (QInt: a decode graph's comes from the device), whose low bit is the slot
 struct TsComm {
     int dev[2] = {0, 1};
     float * buf[2] = {};      // host pointers: 2 slots of TS_FLOATS a rank
@@ -219,10 +233,18 @@ struct TsComm {
     float * stg[2] = {};      // join through the copy engine: per rank [its packed half][the other half], TS_FLOATS each
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * TS_NB * TS_FS;
     // long sums (k_ts_suml): per rank 2 slots of TSL_FLOATS and of a flag a piece; their own sequence. G9_TS_LONG: blocks of the kernel (0: off)
-    static constexpr size_t LF_INTS = TSL_FLOATS / TSL_PC * TS_FS;
+    static constexpr size_t LF_INTS = TSL_FLAGS;
     float * lbuf[2] = {}, * lb[2][2] = {};
     int * lflg[2] = {}, * lf[2][2] = {};
     uint32_t seq3[2] = {0, 0};
+    // a decode graph's pass (qwen4_graph.inc): rank r's numbers count from these, its seq, seq2, seq3 at the pass's start, which are in its card's Q4Step
+    bool dg[2] = {};
+    uint32_t q0[2][3] = {};
+    bool nog[2] = {};   // set by what has no graph form (join: its slot is in host pointers): the pass may run, not be captured
+    template <int Q4Step::*N> QInt<N> sq(int r, uint32_t q) const {
+        const int k = N == &Q4Step::seq ? 0 : N == &Q4Step::seq2 ? 1 : 2;
+        return dg[r] ? DInt::rel((int) (q - q0[r][k])) : DInt((int) q);
+    }
     // G9_TS_F16: long sums cross the bus as fp16: 1 only those of fp16 values (a prefill GEMM's outputs: the same bits), 2 a prefill chunk's FFN
     // outputs too (the default on gfx900), 0 none
 #ifdef G9_GFX900
@@ -284,11 +306,10 @@ struct TsComm {
     void xch(int r, float * src, size_t ns, float * dst, size_t nd, hipStream_t s, bool half, bool add) {
         for (size_t o = 0; o < std::max(ns, nd); o += TSL_FLOATS) {
             const uint32_t q = ++seq3[r];
-            const size_t bo = (q & 1) * TSL_FLOATS, fo = (q & 1) * LF_INTS;
             auto np = [&](size_t n) { return o < n ? (int) (std::min(TSL_FLOATS, n - o) / TSL_PC) : 0; };
             auto * kern = half ? (add ? k_ts_xch<true, true> : k_ts_xch<true, false>) : (add ? k_ts_xch<false, true> : k_ts_xch<false, false>);
-            kern<<<(unsigned) lblk(), 256, 0, s>>>(src + o, np(ns), dst + o, np(nd), lb[r][r] + bo, lb[r][r ^ 1] + bo, lf[r][r] + fo, lf[r][r ^ 1] + fo,
-                                                   (int) q, derr[r], limit[r]);
+            kern<<<(unsigned) lblk(), 256, 0, s>>>(src + o, np(ns), dst + o, np(nd), lb[r][r], lb[r][r ^ 1], lf[r][r], lf[r][r ^ 1],
+                                                   sq<&Q4Step::seq3>(r, q), derr[r], limit[r]);
         }
     }
     // half: cross as fp16 (long sums only)
@@ -302,22 +323,20 @@ struct TsComm {
             for (size_t o = 0; o < n; o += TSL_FLOATS) {
                 const size_t m = std::min(TSL_FLOATS, n - o);
                 const uint32_t q = ++seq3[r];
-                const size_t bo = (q & 1) * TSL_FLOATS, fo = (q & 1) * LF_INTS;
                 auto * kern = half ? k_ts_suml<true> : k_ts_suml<false>;
-                kern<<<(unsigned) lblk(), 256, 0, s>>>(x + o, lb[r][r] + bo, lb[r][r ^ 1] + bo, (int) (m / TSL_PC), lf[r][r] + fo, lf[r][r ^ 1] + fo,
-                                                       (int) q, derr[r], limit[r]);
+                kern<<<(unsigned) lblk(), 256, 0, s>>>(x + o, lb[r][r], lb[r][r ^ 1], (int) (m / TSL_PC), lf[r][r], lf[r][r ^ 1],
+                                                       sq<&Q4Step::seq3>(r, q), derr[r], limit[r]);
             }
             return;
         }
         for (size_t o = 0; o < n; o += TS_FLOATS) {
             const int m = (int) std::min(TS_FLOATS, n - o);
             const uint32_t q = ++seq[r];
-            const int slot = q & 1;
             static const int g = getenv("G9_TS_G") && atoi(getenv("G9_TS_G")) >= 64 ? atoi(getenv("G9_TS_G")) : 256;   // floats a block (PCIe latency: more blocks for short sums)
             const int nb = std::max(1, std::min(TS_NB, (m + g - 1) / g));
-            int * fm = dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS;
-            int * fo = dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
-            k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r] + slot * TS_FLOATS, dbuf[r][r ^ 1] + slot * TS_FLOATS, m, fm, fo, (int) q,
+            int * fm = dflags[r] + (size_t) (r * 2) * TS_NB * TS_FS;
+            int * fo = dflags[r] + (size_t) ((r ^ 1) * 2) * TS_NB * TS_FS;
+            k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, fm, fo, sq<&Q4Step::seq>(r, q),
                                         derr[r], limit[r]);
         }
     }
@@ -326,10 +345,10 @@ struct TsComm {
     void sum_own(int r, float * x, int nt, int E, hipStream_t s) {
         const int n0 = (nt + 1) / 2, c0 = r ? n0 : 0, nr = r ? nt - n0 : n0, p0 = r ? 0 : n0, np = nt - nr;
         const uint32_t q = ++seq[r];
-        const int slot = q & 1, nb = std::max(1, std::min(TS_NB, (n0 * E + 255) / 256));
-        int * fm = dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS, * fo = dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
-        k_ts_sum_own<<<nb, 256, 0, s>>>(x + (size_t) p0 * E, np * E, x + (size_t) c0 * E, nr * E, dbuf[r][r] + slot * TS_FLOATS,
-                                        dbuf[r][r ^ 1] + slot * TS_FLOATS, fm, fo, (int) q, derr[r], limit[r]);
+        const int nb = std::max(1, std::min(TS_NB, (n0 * E + 255) / 256));
+        int * fm = dflags[r] + (size_t) (r * 2) * TS_NB * TS_FS, * fo = dflags[r] + (size_t) ((r ^ 1) * 2) * TS_NB * TS_FS;
+        k_ts_sum_own<<<nb, 256, 0, s>>>(x + (size_t) p0 * E, np * E, x + (size_t) c0 * E, nr * E, dbuf[r][r],
+                                        dbuf[r][r ^ 1], fm, fo, sq<&Q4Step::seq>(r, q), derr[r], limit[r]);
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
     void check() const {

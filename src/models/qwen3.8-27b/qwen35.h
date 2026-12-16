@@ -17,6 +17,7 @@
 #include "model.h"
 #include "ckpt.h"
 #include "mv_gfx900.h"
+#include "dgraph.h"
 
 namespace g9 {
 
@@ -42,6 +43,18 @@ class Gemm;
 bool qwen35_is_mat(const TensorInfo & t, bool qwen4);   // the tensors Qwen35 uploads as matrices (Weights::load is_mat)
 struct TsGroup;
 struct TsComm;
+
+// a pass's values on the device, for the kernels of a decode graph (qwen4_graph.inc)
+struct Q4Step {
+    int seq, seq2, seq3;    // TsComm's counters of this card as the pass starts
+    int gen, m9, kstep;     // rs_gen_, Mv9Buf::seq, kstep_
+    int past, row, pos, poff;   // the pass's first KV row, the same in the ring, its RoPE position, pos_off_
+    int conv, pcp;          // the halves in use of the GDN conv windows and of the PLE conv history
+    int hcb;                // host KV: blocks below are in host RAM
+};
+template <int Q4Step::*N> struct QInt;   // an argument that counts from field N (qwen35.hip)
+struct Q4Graphs;
+struct Q4GraphsDel { void operator()(Q4Graphs * p) const; };
 
 class Qwen35 {
 public:
@@ -196,6 +209,18 @@ private:
     DevBuf rs_bar_;                        // its kernels' grid barrier counter, and the next arrival round
     unsigned rs_gen_ = 0;
     bool q4_moe_rs(int il, int nt);
+    // decode graphs (qwen4_graph.inc)
+    std::unique_ptr<Q4Graphs, Q4GraphsDel> q4g_;
+    bool q4g_begin(int mode, int n, int row);
+    void q4g_end();
+    template <class F> void q4g_run(F f);
+    bool q4g_on() const;                                         // between q4g_begin and q4g_end of a pass with a graph form
+    template <int Q4Step::*N> QInt<N> q4g_v(int off = 0, int plain = 0) const;   // the pass's value N + off, from the device; outside a graph's pass: plain
+    QInt<&Q4Step::gen> q4g_gen(unsigned g) const;                // the host's value as it is, or as an offset from the pass's
+    QInt<&Q4Step::kstep> q4g_kstep() const;
+    QInt<&Q4Step::hcb> q4g_hcb() const;
+    int q4g_nch() const;
+    int q4g_nblk() const;
     // row split: the lm head's rows are cut too; each card has its half of every logits row, at its place in the row
     // the head's rows are dealt out in runs of RS_RUN (so the draft's first mtp_vocab ids are halved too): rank r's j-th logit is
     // id rs_id(r, j); in a logits row it sits at r V / 2 + j
@@ -387,7 +412,7 @@ private:
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
     const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
-    void q4_body(int nt, const int pos4[4], int pbase, int mode); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill):
+    void q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm = false); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill; lm: the logits too):
                                                                  // h -> hbuf_, the final mixer's output -> xn_
     bool hcp_on(int nt);                                         // qwen4_hcpf.inc: a prefill chunk's mixers split by tokens over the two cards
     void q4_body_pf(int nt, const int pos4[4], int pbase);       // q4_body's mode 2 with them
@@ -414,6 +439,7 @@ private:
     std::vector<int64_t> ple_all_;                               // ngram - 1 history tokens + the ple_n_ pending ones
     int ple_n_ = 0;
     void ple_apply(int nt, const int * slots = nullptr);         // pemb_ -> hres_ (gate, dilated causal conv); slots: decode_batch columns
+    void ple_in(int nt);                                         // its first part: the rows gathered, uploaded and multiplied
     void ple_commit(const int32_t * toks, int a, int col = 0);   // conv history + token history after a committed tokens (pn_ from column col)
     const float * q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs);
     void q4_record_pool_positions(int pbase, int nt);

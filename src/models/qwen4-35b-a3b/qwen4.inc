@@ -126,10 +126,11 @@ __global__ void __launch_bounds__(BS) k_ple_gate(const float * __restrict__ key,
 // y[t] = sum_k w[c KC + k] x[t - (KC - 1 - k) D], x = pn (this chunk) or hist (the HN = (KC - 1) D rows before it, oldest
 // first); R[t][c] += pg[t][c] + silu(y). One thread a channel, the chunk's tokens in order.
 __global__ void k_ple_conv(const float * __restrict__ pn, const float * __restrict__ pg, const float * __restrict__ hist,
-                           const float * __restrict__ w, float * __restrict__ R, int nt, int C, int KC, int D) {
+                           const float * __restrict__ w, float * __restrict__ R, int nt, int C, int KC, int D, QInt<&Q4Step::pcp> par = 0) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= C) return;
     const int HN = (KC - 1) * D;
+    hist += (int64_t) par.get() * HN * C;   // a decode graph: the half of the history in use
     for (int t = 0; t < nt; ++t) {
         float y = 0.0f;
         for (int k = 0; k < KC; ++k) {
@@ -159,7 +160,8 @@ __global__ void k_ple_hist(const float * __restrict__ hist, const float * __rest
 // kept (open question 4 of the plan, resolved this way).
 
 // raw keys of nt tokens at rows pbase .. : f16, row r at r % R (host KV: a ring). Grid nt, block DI.
-__global__ void k_idx_raw(const float * __restrict__ kr, __half * __restrict__ ik, int pbase, int DI, int R) {
+__global__ void k_idx_raw(const float * __restrict__ kr, __half * __restrict__ ik, QInt<&Q4Step::past> pb, int DI, int R) {
+    const int pbase = pb.get();
     const int t = blockIdx.x, i = threadIdx.x;
     ik[(int64_t) ((pbase + t) % R) * DI + i] = __float2half(kr[(int64_t) t * DI + i]);
 }
@@ -168,7 +170,11 @@ __global__ void k_idx_raw(const float * __restrict__ kr, __half * __restrict__ i
 // The position is the first row in the pool, from the image position table when present. The mean is a sum in
 // member order, then / P (ggml_mean / pool_1d avg: to check against upstream's op, open question 6).
 __global__ void __launch_bounds__(128) k_idx_pool(const __half * __restrict__ ik, const float * __restrict__ kn, __half * __restrict__ ip,
-                                                  int j0, int P, int DI, float eps, RopeP rp, int pos_off, int R, const int * pool_pos) {
+                                                  int j0, int P, int DI, float eps, RopeP rp, QInt<&Q4Step::poff> poff, int R, const int * pool_pos,
+                                                  QInt<&Q4Step::past> pb = 0, int nt = 0) {
+    // nt > 0 (a decode graph): the blocks that end among the nt rows from pb on; the grid has the most there can be
+    if (nt) { const int p = pb.get(); j0 = p / P; if (j0 + (int) blockIdx.x >= (p + nt) / P) return; }
+    const int pos_off = poff.get();
     __shared__ float sh[128 + 8];
     const int j = j0 + blockIdx.x, t = threadIdx.x;
     float m = 0.0f;

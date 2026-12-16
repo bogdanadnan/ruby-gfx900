@@ -30,7 +30,8 @@ static __device__ __forceinline__ void hcfn_wait(unsigned long long target) {
 // card's columns' inject to R (bo w, as a norm block does), and each up block swaps its xo values with the other card's
 // block of the same index through the row split's buffers (block 0 the new injects too). Every number is one card's.
 struct HcCs {
-    int on, np, p0, seq;                             // on 2: the other card's columns of R are not kept (G9_HC_OWN)
+    int on, np, p0, pad;                             // on 2: the other card's columns of R are not kept (G9_HC_OWN)
+    QInt<&Q4Step::seq2> seq;
     float * R; const float * bo, * inj;              // column 0 of all columns
     float * xo; block_q8_1 * qo; float * inj_new;    // column 0 of all columns
     int * mine; const int * other; int * fm; const int * fo; int * err; unsigned long long lim;
@@ -42,6 +43,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj, float * __restrict__ inj_new, const float * __restrict__ w,
         block_q8_1 * yq, float * part, int64_t ps, int NL, float * scb, float eps, block_q8_1 * yl8, float * __restrict__ xo, block_q8_1 * __restrict__ qo,
         const HcCs X) {
+    const int xsq = X.seq.get();
     constexpr int m = 3, ks = 12, NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m), NY = Q4_RK / 32 * 9;
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, b = blockIdx.x;
     const uint32_t cpf = g9_code_pf<17>(b * 256 + tid);
@@ -260,17 +262,17 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         a *= 1.0f / (float) Q4_HC;
         xo[(int64_t) t * Q4_E + c] = a;
         q8_1_store_f(a, qo + (int64_t) t * (Q4_E / 32), c);
-        if constexpr (NT <= 8) if (X.on) X.mine[(X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + t * 64 + lane] = __float_as_int(a);
+        if constexpr (NT <= 8) if (X.on) X.mine[(xsq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + t * 64 + lane] = __float_as_int(a);
     }
     if constexpr (NT <= 8) {
         if (!X.on) return;
-        const int o = (X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP;
+        const int o = (xsq & 1) * (1 << 17) + HC_OFF + b * HC_CAP;
         if (b == 0 && tid < NT * Q4_HC) X.mine[o + NT * 64 + tid] = __float_as_int(inj_new[tid]);   // written before the last barrier
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
-            __hip_atomic_store(X.fm + (b * 2 + (X.seq & 1)) * HC_FS, X.seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(X.fm + (b * 2 + (xsq & 1)) * HC_FS, xsq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             const unsigned long long t0 = wall_clock64();
-            while (__hip_atomic_load(X.fo + (b * 2 + (X.seq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - X.seq < 0) {
+            while (__hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0) {
                 __builtin_amdgcn_s_sleep(1);
                 if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
             }
@@ -369,6 +371,7 @@ static __device__ __forceinline__ void hcw_dot(const uint32_t (&w)[17], const ui
 }
 constexpr int HCW_KB = 15;   // g9_code_pf: no more than the kernel's code
 template <int NT> __global__ void __launch_bounds__(512) k_hcw(const HcwArgs A, const HcCs X) {
+    const int xsq = X.seq.get();
     static_assert(NT >= 1 && NT <= 4, "k_hcw: a wave a column");
     constexpr int m = 3, ks = 12, NSB = Q4_E / 64, NI = 3, YD = 24 * HY, YU = Q4_RK / 32 * HY;
     const int tid = threadIdx.x, lane = tid % 64, sw = __builtin_amdgcn_readfirstlane(tid / 64), b = blockIdx.x;
@@ -577,18 +580,18 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcw(const HcwArgs A, 
             a *= 1.0f / (float) Q4_HC;
             A.xo[(int64_t) sw * Q4_E + c] = a;
             hcw_out(a, A.qo + (int64_t) sw * (Q4_E / 32), c, A.yf, A.lpb, A.t0 + sw);
-            if (X.on) X.mine[(X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + sw * 64 + lane] = __float_as_int(a);
+            if (X.on) X.mine[(xsq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + sw * 64 + lane] = __float_as_int(a);
         }
         HW_TS(5)
     }
     if (X.on) {   // k_hcfn's swap of xo and the new injects
-        const int o = (X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP;
+        const int o = (xsq & 1) * (1 << 17) + HC_OFF + b * HC_CAP;
         if (b == 0 && tid < NT * Q4_HC) X.mine[o + NT * 64 + tid] = __float_as_int(ijn[tid / Q4_HC][tid % Q4_HC]);
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
-            __hip_atomic_store(X.fm + (b * 2 + (X.seq & 1)) * HC_FS, X.seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(X.fm + (b * 2 + (xsq & 1)) * HC_FS, xsq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             const unsigned long long t0 = wall_clock64();
-            while (__hip_atomic_load(X.fo + (b * 2 + (X.seq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - X.seq < 0) {
+            while (__hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0) {
                 __builtin_amdgcn_s_sleep(1);
                 if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
             }
@@ -638,6 +641,7 @@ static __device__ __forceinline__ void hcx_bar(const HcCs & X) {   // the callin
 }
 constexpr int HCX_KB = 14;
 template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, const HcCs X) {
+    const int xsq = X.seq.get();
     static_assert(NT >= 4 && NT <= 12, "k_hcx: 4 .. 12 columns");
     constexpr int m = 3, ks = 12, NSB = Q4_E / 64, NI = 3, K = (NT + 1) / 2, YD = 24 * HXW, YU = Q4_RK / 32 * HY;
     const int tid = threadIdx.x, lane = tid % 64, sw = __builtin_amdgcn_readfirstlane(tid / 64), b = blockIdx.x;
@@ -861,18 +865,18 @@ template <int NT> __global__ void __launch_bounds__(512) k_hcx(const HcwArgs A, 
             a *= 1.0f / (float) Q4_HC;
             A.xo[(int64_t) t * Q4_E + c] = a;
             hcw_out(a, A.qo + (int64_t) t * (Q4_E / 32), c, A.yf, A.lpb, A.t0 + t);
-            X.mine[(X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + cq * 64 + lane] = __float_as_int(a);
+            X.mine[(xsq & 1) * (1 << 17) + HC_OFF + b * HC_CAP + cq * 64 + lane] = __float_as_int(a);
         }
         HX_TS(5)
     }
     {   // the swap: this block's columns against the other card's block b (its half of X.np columns)
-        const int o = (X.seq & 1) * (1 << 17) + HC_OFF + b * HC_CAP, Kp = (X.np + 1) / 2, p1 = uh * Kp, np = uh ? X.np - Kp : Kp;
+        const int o = (xsq & 1) * (1 << 17) + HC_OFF + b * HC_CAP, Kp = (X.np + 1) / 2, p1 = uh * Kp, np = uh ? X.np - Kp : Kp;
         if (ub == 0 && tid < nc * Q4_HC) X.mine[o + 512 + tid] = __float_as_int(ijn[tid / Q4_HC][tid % Q4_HC]);
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
-            __hip_atomic_store(X.fm + (b * 2 + (X.seq & 1)) * HC_FS, X.seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(X.fm + (b * 2 + (xsq & 1)) * HC_FS, xsq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             const unsigned long long t0 = wall_clock64();
-            while (__hip_atomic_load(X.fo + (b * 2 + (X.seq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - X.seq < 0) {
+            while (__hip_atomic_load(X.fo + (b * 2 + (xsq & 1)) * HC_FS, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - xsq < 0) {
                 __builtin_amdgcn_s_sleep(1);
                 if (wall_clock64() - t0 > X.lim) { atomicAdd(X.err, 1); break; }
             }

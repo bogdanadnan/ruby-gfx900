@@ -1,5 +1,6 @@
 #include "dgraph.h"
 #include <cstdlib>
+#include <dlfcn.h>
 
 namespace g9 {
 
@@ -41,15 +42,26 @@ bool DGraphs::enabled() {
     return on;
 }
 
-void DGraphs::launch(uint64_t key, hipStream_t s, const std::function<void()> & record) {
+bool DGraphs::checking() { static const bool on = getenv("G9_GRAPH_CHECK") && atoi(getenv("G9_GRAPH_CHECK")) != 0; return on; }
+static void marked(uint64_t key, hipStream_t s, const std::function<void()> & record) {
+    static auto * mark = (void (*)(uint64_t, void *, int)) dlsym(RTLD_DEFAULT, "g9_dgraph_mark");
+    if (mark && DGraphs::checking()) { mark(key, s, 0); record(); mark(key, s, 1); } else record();
+}
+
+void DGraphs::capture(uint64_t key, hipStream_t s, const std::function<void()> & record) {
     G & g = m_[key];
-    if (!g.e) {
-        G9_CK(hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed));
-        record();
-        G9_CK(hipStreamEndCapture(s, &g.g));
-        G9_CK(hipGraphInstantiate(&g.e, g.g, nullptr, nullptr, 0));
-        ++ncap_;
-    }
+    if (g.e) return;
+    G9_CK(hipStreamBeginCapture(s, hipStreamCaptureModeRelaxed));
+    marked(key, s, record);
+    G9_CK(hipStreamEndCapture(s, &g.g));
+    G9_CK(hipGraphInstantiate(&g.e, g.g, nullptr, nullptr, 0));
+    ++ncap_;
+}
+
+void DGraphs::launch(uint64_t key, hipStream_t s, const std::function<void()> & record) {
+    if (checking()) { marked(key, s, record); return; }
+    G & g = m_[key];
+    if (!g.e) capture(key, s, record);
     G9_CK(hipGraphLaunch(g.e, s));
     ++nrep_;
 }

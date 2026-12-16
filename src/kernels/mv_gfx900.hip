@@ -118,13 +118,22 @@ static __device__ __forceinline__ void fma16(const float * w, const f32x16 & x, 
 #endif
 }
 
+__device__ int g_mv9_step;
+__global__ void k_mv9_step(int ** out) { if (blockIdx.x == 0 && threadIdx.x == 0) *out = &g_mv9_step; }
+int * mv9_step(hipStream_t s) {
+    DevBuf b(8); int * p = nullptr;
+    k_mv9_step<<<1, 1, 0, s>>>(b.as<int *>());
+    G9_CK(hipStreamSynchronize(s)); G9_CK(hipMemcpy(&p, b.p, 8, hipMemcpyDeviceToHost));
+    return p;
+}
+
 struct Mv9A {
     const uint8_t * W[MV9_JOBS]; float * out[MV9_JOBS]; int64_t os[MV9_JOBS];
     int N[MV9_JOBS], t0[MV9_JOBS], rg0[MV9_JOBS + 1];   // job i: row groups rg0[i] .. rg0[i + 1] - 1 of the launch
     int nq, nsb, nsbf;                                  // the first nq jobs are Q8_0
     size_t rgb, rgbf;
     const float * yl, * x; int64_t xs;
-    int * flag; uint32_t seq;
+    int * flag; DInt seq;
 };
 
 // wave `wave` of 8: the superblocks wave, wave + 8, .. (2 blocks of 32 weights)
@@ -219,6 +228,7 @@ template <int NT, int PARTS>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(mv9_wpe(NT)))) k_mv9(Mv9A A) {
     constexpr int SW = 8 / PARTS;
     __shared__ float red[NT][SW * 64];
+    const int base = PARTS > 1 ? dint_base(g_mv9_step) : 0;   // first: beside the arguments
     const int lane = threadIdx.x % 64, wv = __builtin_amdgcn_readfirstlane(threadIdx.x / 64), wave = blockIdx.y * SW + wv;
     int i = 0;
 #pragma unroll
@@ -238,7 +248,7 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(mv9_wp
         float * const out = A.out[i];
         const int64_t os = A.os[i];
         int * const fl = A.flag + blockIdx.x * 16;
-        const int sq = (int) (A.seq * PARTS + blockIdx.y);
+        const int sq = (int) ((PARTS > 1 ? (uint32_t) A.seq.get(base) : 0u) * PARTS + blockIdx.y);
         if (PARTS > 1 && blockIdx.y > 0)
             while (__hip_atomic_load(fl, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != sq) __builtin_amdgcn_s_sleep(1);
 #pragma clang loop unroll(disable)
@@ -320,7 +330,7 @@ static __device__ __forceinline__ float lm_dot(const uint32_t * w, const u32x16 
 // (b, added onto a once block 0 has stored it: k_mv9's flags): 12 waves a compute unit instead of 8. The same sums in the same order
 template <int NT, int PARTS>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(LM9_WPE))) k_lm9(const uint8_t * __restrict__ Wm, const uint32_t * __restrict__ yl,
-        float * __restrict__ out, int64_t os, int * __restrict__ flag, int seq) {
+        float * __restrict__ out, int64_t os, int * __restrict__ flag, DInt sq_) {   // sq_: the launch number, two flag values each
     constexpr int SW = 8 / PARTS;
     __shared__ float red[SW][NT][64];
     const int lane = threadIdx.x % 64, wv = __builtin_amdgcn_readfirstlane(threadIdx.x / 64),
@@ -387,6 +397,7 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(LM9_WP
     __syncthreads();
     if constexpr (PARTS == 2) {
         const int row = blockIdx.x * 64 + lane, p = blockIdx.y;
+        const int seq = (int) ((uint32_t) sq_.get(dint_base(g_mv9_step)) * 2u);
         int * const fl = flag + blockIdx.x * 16;
         if (p) {
             if (threadIdx.x == 0) while (__hip_atomic_load(fl, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != seq) __builtin_amdgcn_s_sleep(1);
@@ -449,9 +460,9 @@ void lm9(Mv9Buf & b, const uint8_t * W, int64_t n_rg, const void * y, int64_t ys
     b.alloc();
     k_lm9_y<<<std::min(64, 4 * nt), 256, 0, s>>>((const q81 *) y, ys, b.yl.as<uint32_t>(), nt);
     static const int p2 = getenv("G9_LM9_P2") ? atoi(getenv("G9_LM9_P2")) : 9;   // from this many columns 2 blocks a row group
-    const int seq = (int) (++b.seq * 2);   // mv9's flags, its sequence numbers (never equal to an earlier launch's)
+    const DInt seq = b.next();   // mv9's flags, its sequence numbers (never equal to an earlier launch's)
     switch (nt) {
-#define C(T) case T: if (T < p2 || n_rg > 16384) k_lm9<T, 1><<<(unsigned) n_rg, 512, 0, s>>>(W, b.yl.as<uint32_t>(), out, os, nullptr, 0); \
+#define C(T) case T: if (T < p2 || n_rg > 16384) k_lm9<T, 1><<<(unsigned) n_rg, 512, 0, s>>>(W, b.yl.as<uint32_t>(), out, os, nullptr, seq); \
                      else k_lm9<T, 2><<<dim3((unsigned) n_rg, 2), 256, 0, s>>>(W, b.yl.as<uint32_t>(), out, os, b.fl.as<int>(), seq); return;
         C(1) C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16)
 #undef C
@@ -489,7 +500,7 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
     for (int i = 0; i < nq; ++i) add(q[i]);
     for (int i = 0; i < nf; ++i) add(f[i]);
     for (int i = n; i <= MV9_JOBS; ++i) A.rg0[i] = rg;
-    A.nq = nq; A.flag = b.fl.as<int>(); A.seq = ++b.seq;
+    A.nq = nq; A.flag = b.fl.as<int>(); A.seq = b.next();
     const uint32_t pre = b.pre; b.pre = 0;   // good for one launch
     if (nq) {
         const V4Layout & L = q[0].W->L;

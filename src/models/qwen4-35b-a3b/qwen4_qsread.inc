@@ -162,7 +162,8 @@ __global__ void __launch_bounds__(64 * BW) k_qs_v(const uint8_t * __restrict__ V
 // queries: 96 -> 47 us over 2.5K blocks, 734 -> 355 us over 25K (a 100K chat), 1430 -> 763 us over 50K (QT 4; 8 and 16: slower).
 template <int NH, int QT, int BW>
 __global__ void __launch_bounds__(64 * BW) k_qs_score(const float * __restrict__ qi, const __half * __restrict__ ip, float * __restrict__ sc,
-                                                      int64_t ldsc, int nq, int t0, int P, float scale) {
+                                                      int64_t ldsc, int nq, QInt<&Q4Step::past> t0_, int P, float scale) {
+    const int t0 = t0_.get();
     constexpr int DI = 128;
     const int qb = blockIdx.y * QT, j = blockIdx.x * 64 * BW + threadIdx.x;
     const int nqt = min(QT, nq - qb);

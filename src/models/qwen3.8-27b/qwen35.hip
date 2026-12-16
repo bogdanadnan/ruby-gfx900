@@ -30,6 +30,14 @@
 
 namespace g9 {
 
+// the card's values of the pass that a decode graph runs (qwen4_graph.inc), and a kernel's argument that counts from one of them
+__device__ Q4Step g_q4_step;
+template <int Q4Step::*N> struct QInt : DInt {
+    __host__ __device__ QInt(int v_ = 0) : DInt(v_) {}
+    QInt(const DInt & d) : DInt(d) {}
+    __device__ __forceinline__ int get() const { return DInt::get(dint_base(g_q4_step.*N)); }
+};
+
 // A kernel's own code read into L2 as data at its start. Vega 10 has no instruction prefetch: a layer's weights push the kernel's
 // code out of L2 before the next layer runs it, and each 64-byte line then comes from HBM when the wave gets there, one after
 // the other. LN: lines from the kernel's start (not past its end). The values go unused; the destructor only ties the load's
@@ -405,7 +413,9 @@ __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict_
         const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt, const float * __restrict__ sa,
         const float * __restrict__ qkv, const float * __restrict__ sin, float * __restrict__ sout, const float * __restrict__ cw,
         int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z, const float * __restrict__ nw,
-        float * __restrict__ y, block_q8_1 * __restrict__ yq, int Hk, float eps, float scale) {
+        float * __restrict__ y, block_q8_1 * __restrict__ yq, int Hk, float eps, float scale, QInt<&Q4Step::conv> par = 0, int64_t half = 0) {
+    // half > 0 (a decode graph): sin and sout are the conv state's first half, par (0 / 1) the half that holds the window
+    { const int p = par.get(); sin += p * half; sout += (p ^ 1) * half; }
     gdn_head_body<SV, BF, PF>(blockIdx.x, xq, xf, wa, wb, nbE, rowb, dt, sa, qkv, sin, sout, cw, KC, key_dim, S, z, nw, y, yq, Hk, eps, scale);
 }
 
@@ -436,8 +446,9 @@ __global__ void __launch_bounds__(512) k_gdn_head_n(int nt, const block_q8_1 * _
         const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z,
         const float * __restrict__ nw, float * __restrict__ y, block_q8_1 * __restrict__ yq, float * __restrict__ ks,
         float * __restrict__ vs, float * __restrict__ gs, int Hk, int H, float eps, float scale, float * __restrict__ sout = nullptr,
-        int64_t qst = 0, int64_t zst = 0) {
+        int64_t qst = 0, int64_t zst = 0, QInt<&Q4Step::conv> par = 0, int64_t half = 0) {   // half > 0: k_gdn_head's
     __shared__ float sq[SV], sk[SV], sv[SV], so[SV], red[16], gb[2];
+    sin += par.get() * half;
     if (qst == 0) qst = conv_dim;   // floats between the tokens' qkv rows (forward_n's merged qkv + z rows: C + inner)
     if (zst == 0) zst = (int64_t) H * SV;
     constexpr int LPC = 16, RPL = SV / LPC, CPP = 512 / LPC, NP = SV / CPP;
@@ -774,8 +785,10 @@ __global__ void __launch_bounds__(512) k_gdn_pf_pre(int nt, const block_q8_1 * _
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ wb, int nbE, int64_t rowb, const float * __restrict__ dt,
         const float * __restrict__ sa, const float * __restrict__ qkv, int conv_dim, const float * __restrict__ sin,
         const float * __restrict__ cw, int KC, int key_dim, float * __restrict__ qs, float * __restrict__ ks, float * __restrict__ vs,
-        float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout, int64_t qst = 0) {   // qst: floats between qkv rows (0: conv_dim); sout null: the window is not saved
+        float * __restrict__ gs, int Hk, int H, float eps, float * __restrict__ sout, int64_t qst = 0, QInt<&Q4Step::conv> par = 0, int64_t half = 0) {
+    // qst: floats between qkv rows (0: conv_dim); sout null: the window is not saved; half > 0: k_gdn_head's
     if (qst == 0) qst = conv_dim;
+    sin += par.get() * half;
     __shared__ float sq[SV], sk[SV], red[16];
     const int t = threadIdx.x, h = blockIdx.x, tk = blockIdx.y, hk = h % Hk, wv = t / 64;
     const int part = t / SV, j = t % SV;
@@ -1332,8 +1345,14 @@ static __device__ __forceinline__ void attn_prep_body(const float * __restrict__
 __global__ void k_attn_prep(const float * __restrict__ qg, const float * __restrict__ kin, const float * __restrict__ vin,
                             const float * __restrict__ qn, const float * __restrict__ kn, float * __restrict__ qout, float * __restrict__ gate,
                             uint8_t * __restrict__ kc, uint8_t * __restrict__ vc, int n_head, int n_head_kv, int hd, float eps,
-                            RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * __restrict__ pp = nullptr) {
+                            RopeP rp, int p0, int p1, int p2, int p3, int q8, const int * __restrict__ pp = nullptr,
+                            QInt<&Q4Step::row> row = 0, QInt<&Q4Step::pos> pos = 0) {   // a decode graph: the cache row and the position to add to kc / vc and p0 .. p3
     const CodePf<80> cpf_(threadIdx.x, blockIdx.y == 0);
+    {
+        const int64_t o = (int64_t) row.get() * n_head_kv * (q8 ? 16 + hd : 2 * hd);
+        const int p = pos.get();
+        kc += o; vc += o; p0 += p; p1 += p; p2 += p; p3 += p;
+    }
     attn_prep_body(qg, kin, vin, qn, kn, qout, gate, kc, vc, n_head, n_head_kv, hd, eps, rp, p0, p1, p2, p3, q8, pp);
 }
 
@@ -1464,8 +1483,8 @@ static __device__ __forceinline__ void attn_split_body(const float * __restrict_
 
 template <int G>
 __global__ void __launch_bounds__(256) k_attn_split(const float * __restrict__ q, const __half * __restrict__ K,
-        const __half * __restrict__ V, float * __restrict__ part, int n_kv, int n_head_kv, int CH, float scale, int n_head) {
-    attn_split_body<G>(q, K, V, part, n_kv, n_head_kv, CH, scale, n_head, blockIdx.x, blockIdx.y, gridDim.y);
+        const __half * __restrict__ V, float * __restrict__ part, QInt<&Q4Step::past> n_kv, int n_head_kv, int CH, float scale, int n_head) {
+    attn_split_body<G>(q, K, V, part, n_kv.get(), n_head_kv, CH, scale, n_head, blockIdx.x, blockIdx.y, gridDim.y);
 }
 
 // k_attn_split on the q8_0 KV cache (ruby): rows of 8 fp16 scales + 256 int8. Lane part8 of a key takes the 16-dim
@@ -2304,6 +2323,7 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 }
 
 #include "tsplit.inc"
+#include "../qwen4-35b-a3b/qwen4_graph.inc"
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
 
 bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
@@ -2812,6 +2832,7 @@ const float * Qwen35::Vv(const std::string & n) const {
 }
 
 Qwen35::~Qwen35() {
+    if (q4g_ && st_) { (void) hipStreamSynchronize(st_); q4g_.reset(); }   // its graphs before their stream and buffers
     if (ts_) {
         ts_->worker.reset();
         G9_CK(hipSetDevice(ts_->comm.dev[1]));
@@ -3172,9 +3193,10 @@ void Qwen35::layer_gdn(int il) {
         auto * kern = gpf ? ((ff32 ? k_gdn_head<128, 2, true> : fbf ? k_gdn_head<128, 1, true> : k_gdn_head<128, 0, true>))
                           : ((ff32 ? k_gdn_head<128, 2, false> : fbf ? k_gdn_head<128, 1, false> : k_gdn_head<128, 0, false>));
         kern<<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
-            Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), cs + p * half, cs + (p ^ 1) * half,
+            Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), q4g_on() ? cs : cs + p * half, q4g_on() ? cs : cs + (p ^ 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
-            Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV));
+            Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, Hk, c.eps, 1.0f / sqrtf((float) SV),
+            q4g_v<&Q4Step::conv>(), q4g_on() ? (int64_t) half : 0);
         out_gdn(il, 1);
         return;
     }
@@ -3206,12 +3228,21 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         xn_.as<float>(), E, nt);
     if (pbase + nt > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     if (c.qwen4 && q4_attn(il, pos4, nt, pbase)) return;   // QSA past the dense-exact range (qwen4_qsa.inc)
-    uint8_t * kc = (uint8_t *) kv_k_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
-    uint8_t * vc = (uint8_t *) kv_v_[il].p + (size_t) pbase * c.n_head_kv * kv_rb_;
+    const bool dg = q4g_on();   // a decode graph's pass: rows and positions from the device
+    uint8_t * kc = (uint8_t *) kv_k_[il].p + (dg ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_);
+    uint8_t * vc = (uint8_t *) kv_v_[il].p + (dg ? 0 : (size_t) pbase * c.n_head_kv * kv_rb_);
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     k_attn_prep<<<dim3(c.n_head + c.n_head_kv, nt), hd, (hd + 8) * 4, st_>>>(qg_.as<float>(), kk_.as<float>(), vv_.as<float>(),
         Vv(L(il, "attn_q_norm.weight")), Vv(L(il, "attn_k_norm.weight")), q_.as<float>(), gate_.as<float>(), kc, vc,
-        c.n_head, c.n_head_kv, hd, c.eps, rp, pos4[0], pos4[1], pos4[2], pos4[3], kvq8_ ? 1 : 0, img_pos_);
+        c.n_head, c.n_head_kv, hd, c.eps, rp, dg ? 0 : pos4[0], dg ? 0 : pos4[1], dg ? 0 : pos4[2], dg ? 0 : pos4[3], kvq8_ ? 1 : 0, img_pos_,
+        q4g_v<&Q4Step::row>(), q4g_v<&Q4Step::pos>());
+    if (dg && nt == 1) {   // decode()'s launch below with a fixed grid: chunks past the last key are empty (m = -inf: the combine skips them)
+        k_attn_split<8><<<dim3(c.n_head_kv, q4g_nch()), 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(),
+            q4g_v<&Q4Step::past>(1), c.n_head_kv, 32, c.attn_scale, c.n_head);
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q4g_nch(), c.n_head);
+        out_attn(il, nt);
+        return;
+    }
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
@@ -3259,6 +3290,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
         return;
     }
     if (c.qwen4 && q4_attn_cols(il, nt, pbase)) { out_attn(il, nt); return; }
+    if (dg) throw std::runtime_error("qwen4: this attention path has no graph form");   // q4g_begin keeps it out
     for (int tk = 0; tk < nt; ++tk) {   // token tk sees keys 0 .. pbase + tk (its own launch: decode()'s chunking)
     const int n_kv = pbase + tk + 1;
     const size_t qo = (size_t) tk * c.n_head * hd;
@@ -3597,8 +3629,9 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
         float * ks = g, * vs = g + NM * Hk * SV, * gs = g + NM * (Hk * SV + H * SV), * qs = gpf_.as<float>(), * so = qs + (size_t) nt * c.key_dim();
         auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
-            Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (n_past_ & 1) * half,
-            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst);
+            Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs, c.conv_dim(), conv_[il].as<float>() + (q4g_on() ? 0 : (n_past_ & 1) * half),
+            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), qs, ks, vs, gs, Hk, H, c.eps, nullptr, qst,
+            q4g_v<&Q4Step::conv>(), q4g_on() ? (int64_t) half : 0);
         k_gdn_pf_scan_c<128, 256, 8, true><<<dim3(H, 8), 256, 0, st_>>>(nt, ssm_[il].as<float>(), qs, ks, vs, gs, so, Hk, H, 1.0f / sqrtf((float) SV), false);
         float * yf = nullptr;
         int lpb = 0;
@@ -3615,10 +3648,10 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
         const size_t SI = (size_t) H * SV;
         kern<<<H, 512, 0, st_>>>(slots ? C : nt, (const block_q8_1 *) q8_.p + (size_t) o * (E / 32), xn_.as<float>() + (size_t) o * E, Wa.mat(0), Wb.mat(0),
             E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkvs + o * qst, c.conv_dim(),
-            st_conv(s)[il].as<float>() + (st_np(s) & 1) * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), st_ssm(s)[il].as<float>(),
+            st_conv(s)[il].as<float>() + (q4g_on() ? 0 : (st_np(s) & 1) * half), Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), st_ssm(s)[il].as<float>(),
             zp + o * zst, Vv(L(il, "ssm_norm.weight")), gn_.as<float>() + o * SI, (block_q8_1 *) q8b_.p + o * (SI / 32),
             g + (size_t) o * Hk * SV, g + NM * Hk * SV + o * SI, g + NM * (Hk * SV + H * SV) + (size_t) o * 2 * H,
-            Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr, qst, zst);
+            Hk, H, c.eps, 1.0f / sqrtf((float) SV), nullptr, qst, zst, q4g_v<&Q4Step::conv>(), q4g_on() ? (int64_t) half : 0);
     }
     }
     out_gdn(il, nt);
@@ -3658,7 +3691,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         auto * pre = (ff32 ? k_gdn_pf_pre<128, 2> : fbf ? k_gdn_pf_pre<128, 1> : k_gdn_pf_pre<128, 0>);
         pre<<<dim3(H, nt), 512, 0, st_>>>(nt, (const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32,
             (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(), cs + pin * half,
-            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half, 0);
+            Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, KD, qs, ks, vs, gs, Hk, H, c.eps, cs + (pin ^ 1) * half, (int64_t) 0, 0, (int64_t) 0);
         }
         static const int stb = getenv("G9_GDN_SCAN") ? atoi(getenv("G9_GDN_SCAN")) : 256;   // 0: one block a head
         const float isq = 1.0f / sqrtf((float) SV);
@@ -3676,7 +3709,7 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
         Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), c.conv_dim(), cs + pin * half,
         Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), z_.as<float>(),
         Vv(L(il, "ssm_norm.weight")), gn_.as<float>(), (block_q8_1 *) q8b_.p, nullptr, nullptr, nullptr,
-        Hk, H, c.eps, 1.0f / sqrtf((float) SV), cs + (pin ^ 1) * half, 0, 0);
+        Hk, H, c.eps, 1.0f / sqrtf((float) SV), cs + (pin ^ 1) * half, 0, 0, 0, (int64_t) 0);
     }
     if (pout == pin) G9_CK(hipMemcpyAsync(cs + pin * half, cs + (pin ^ 1) * half, half * 4, hipMemcpyDeviceToDevice, st_));
     out_gdn_f(il, nt);
@@ -3939,7 +3972,7 @@ void Qwen35::layer_gdn_b(int il, const int * slots, int B) {
             E / 32, (int64_t) Wa.L.row_bytes, Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>() + (size_t) b * CD,
             cs + p * half, cs + (p ^ 1) * half, Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), st_ssm(s)[il].as<float>(),
             z_.as<float>() + (size_t) b * SI, Vv(L(il, "ssm_norm.weight")), gn_.as<float>() + (size_t) b * SI,
-            (block_q8_1 *) q8b_.p + (size_t) b * (SI / 32), Hk, c.eps, 1.0f / sqrtf((float) SV));
+            (block_q8_1 *) q8b_.p + (size_t) b * (SI / 32), Hk, c.eps, 1.0f / sqrtf((float) SV), 0, (int64_t) 0);
     }
     out_gdn(il, B);
 }

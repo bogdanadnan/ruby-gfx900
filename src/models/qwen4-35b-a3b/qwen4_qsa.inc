@@ -28,7 +28,8 @@
 // indexer queries: per (head, token) rms(q_proj . x) q_norm, then the rotation of k_idx_pool at the token's position
 // (text: all four M-RoPE components equal). Grid (heads, tokens), block DI (= 128).
 __global__ void __launch_bounds__(128) k_idx_q(const float * __restrict__ qr, const float * __restrict__ qn, float * __restrict__ qo,
-                                               int nh, float eps, RopeP rp, int p0, const int * img_pos) {
+                                               int nh, float eps, RopeP rp, QInt<&Q4Step::pos> pos, const int * img_pos) {
+    const int p0 = pos.get();
     const CodePf<54> cpf_(threadIdx.x, blockIdx.y == 0);
     constexpr int DI = 128;
     __shared__ float sh[DI + 8];
@@ -62,7 +63,8 @@ __global__ void __launch_bounds__(128) k_idx_q(const float * __restrict__ qr, co
 // (query, block) is one thread's fixed loop, so a score does not depend on the launch.
 template <int NH>
 __global__ void __launch_bounds__(256) k_qsa_score(const float * __restrict__ qi, const __half * __restrict__ ip, float * __restrict__ sc,
-                                                   int64_t ldsc, int nq, int t0, int P, float scale) {
+                                                   int64_t ldsc, int nq, QInt<&Q4Step::past> t0_, int P, float scale) {
+    const int t0 = t0_.get();
     const CodePf<104> cpf_(threadIdx.x, blockIdx.x < 2);
     constexpr int DI = 128;
     __shared__ float qs[QSA_QT][NH * DI];
@@ -116,8 +118,9 @@ __device__ __forceinline__ int qsa_scan(bool f, int * wsum, int * tot) {
 // top KB blocks of query q (one block of 1024 threads a query): the KB-th largest score by a 3-pass radix select on the
 // score bits (scores >= 0: the bits order as the values), then the picks in block order: every score above it and
 // the highest-id ties. sel[q]: KB block ids ascending, then [KB] = picks, [KB + 1] = the tail block, [KB + 2] = tail cells.
-__global__ void __launch_bounds__(1024) k_qsa_topk(const float * __restrict__ sc, int64_t ldsc, int t0, int P, int KB,
+__global__ void __launch_bounds__(1024) k_qsa_topk(const float * __restrict__ sc, int64_t ldsc, QInt<&Q4Step::past> t0_, int P, int KB,
                                                    int * __restrict__ sel, int ldsel) {
+    const int t0 = t0_.get();
     const CodePf<62> cpf_(threadIdx.x, blockIdx.x == 0);
     __shared__ int hist[2048], wsum[16], sh_d, sh_above;
     const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
@@ -207,8 +210,9 @@ static __device__ __forceinline__ void qsa_scan_rows(const int (&c)[R], int (&of
     g9_lsync();   // cs and rt are free again
 }
 template <int R>
-__global__ void __launch_bounds__(1024) k_qsa_topk_r(const float * __restrict__ sc, int64_t ldsc, int t0, int P, int KB,
+__global__ void __launch_bounds__(1024) k_qsa_topk_r(const float * __restrict__ sc, int64_t ldsc, QInt<&Q4Step::past> t0_, int P, int KB,
                                                      int * __restrict__ sel, int ldsel) {
+    const int t0 = t0_.get();
     const CodePf<(R > 8 ? 10 : 6)> cpf_(threadIdx.x, blockIdx.x == 0);
     __shared__ int hist[2048], wsum[16], cs[R][16], rt[R], sh_d, sh_above;
     const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
@@ -295,10 +299,10 @@ __global__ void __launch_bounds__(1024) k_qsa_topk_r(const float * __restrict__ 
         base += tot;
     }
 }
-// G9_QSA_TK=0: k_qsa_topk
-static void qsa_topk(int nq, const float * sc, int64_t ldsc, int t0, int P, int KB, int * sel, int ldsel, hipStream_t s) {
+// G9_QSA_TK=0: k_qsa_topk. nb: the blocks the last query sees (the most of them)
+static void qsa_topk(int nq, const float * sc, int64_t ldsc, QInt<&Q4Step::past> t0, int nb, int P, int KB, int * sel, int ldsel, hipStream_t s) {
     static const bool on = !getenv("G9_QSA_TK") || atoi(getenv("G9_QSA_TK")) != 0;
-    const int rows = ((t0 + nq) / P + 1023) / 1024;   // of the last query, which sees the most blocks
+    const int rows = (nb + 1023) / 1024;
     if (!on) k_qsa_topk<<<nq, 1024, 0, s>>>(sc, ldsc, t0, P, KB, sel, ldsel);
     else if (rows <= 4) k_qsa_topk_r<4><<<nq, 1024, 0, s>>>(sc, ldsc, t0, P, KB, sel, ldsel);
     else if (rows <= 8) k_qsa_topk_r<8><<<nq, 1024, 0, s>>>(sc, ldsc, t0, P, KB, sel, ldsel);
@@ -311,8 +315,9 @@ static void qsa_topk(int nq, const float * sc, int64_t ldsc, int t0, int P, int 
 // map[id]. Partials [chunk][rows][HD] + m / l, rows = queries x n_head (k_attn_combine's layout).
 template <int G, bool Q8>
 __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, const uint8_t * __restrict__ K, const uint8_t * __restrict__ V,
-        const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, int hcb, int Wb,
+        const int * __restrict__ sel, int ldsel, int KB, const int * __restrict__ map, QInt<&Q4Step::hcb> hcb_, int Wb,
         float * __restrict__ part, int n_head_kv, int rows, float scale, int n_head) {
+    const int hcb = hcb_.get();
     const CodePf<140> cpf_(threadIdx.x, blockIdx.y < 2 && blockIdx.z == 0);
     constexpr int HD = 256, RB = Q8 ? 16 + HD : 2 * HD;
     __shared__ float qs[G][HD], sc[G][32], ml[G][2];
@@ -442,8 +447,9 @@ __global__ void __launch_bounds__(256) k_attn_sel(const float * __restrict__ q, 
 // slots this step does not use (stamp != step), the old block's map entry dropped. st: [0] next candidate, [1] misses,
 // [2] distinct blocks, [3] overflow. miss: ids [0, MM), slots [MM, 2 MM).
 __global__ void __launch_bounds__(1024) k_kvh_prep(const int * __restrict__ sel, int ldsel, int KB, int nq, int * __restrict__ map,
-        int * __restrict__ rev, int * __restrict__ stamp, int * __restrict__ need, int step, int hcb, int S, int * __restrict__ st,
+        int * __restrict__ rev, int * __restrict__ stamp, int * __restrict__ need, QInt<&Q4Step::kstep> step_, QInt<&Q4Step::hcb> hcb_, int S, int * __restrict__ st,
         int * __restrict__ miss, int MM) {
+    const int step = step_.get(), hcb = hcb_.get();
     const CodePf<26> cpf_(threadIdx.x, true);
     __shared__ int nm, nd, wsum[16];
     const int t = threadIdx.x;
@@ -771,7 +777,7 @@ bool Qwen35::kvh_get(int il, int a, int n) {
     const int * sel = qsel_.as<int>() + (size_t) a * qsa_ldsel_;
     ++kstep_;
     k_kvh_prep<<<1, 1024, 0, st_>>>(sel, qsa_ldsel_, KB, n, kmap_[il].as<int>(), krev_[il].as<int>(), kstamp_[il].as<int>(), kneed_.as<int>(),
-                                    kstep_, hc_ / c_.idx_pool, qsa_S_, kst_.as<int>(), kmiss_.as<int>(), MM);
+                                    q4g_kstep(), q4g_hcb(), qsa_S_, kst_.as<int>(), kmiss_.as<int>(), MM);
     if ((size_t) n * KB > (size_t) qsa_S_) {
         G9_CK(hipMemcpyAsync(kflag_, kst_.p, 16, hipMemcpyDeviceToHost, st_));
         G9_CK(hipStreamSynchronize(st_));
@@ -795,8 +801,10 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n) {
     const size_t qo = (size_t) (qt0 + a) * nh * hd;
     const int * sel = qsel_.as<int>() + (size_t) a * qsa_ldsel_;
     const int * map = kvh_ ? kmap_[il].as<int>() : nullptr;
-    const int hcb = kvh_ ? hc_ / c.idx_pool : 0, Wb = kvh_ ? qsa_W_ / c.idx_pool : 1;
-    if (qsa_read_group() >= n && n > NMAX) {
+    const QInt<&Q4Step::hcb> hcb = kvh_ ? q4g_hcb() : QInt<&Q4Step::hcb>(0);
+    const int Wb = kvh_ ? qsa_W_ / c.idx_pool : 1;
+    if (qsa_read_group() >= n && n > NMAX) {   // a prompt's: never in a decode graph
+        const int hcb = kvh_ ? hc_ / c.idx_pool : 0;
         float * e = qpart_.as<float>(), * ml = e + (size_t) rows * QS_KEYS, * wd = ml + (size_t) rows * QS_LDC * 2;
         const uint8_t * K = (const uint8_t *) kv_k_[il].p, * V = (const uint8_t *) kv_v_[il].p;
         k_qs_e<11><<<dim3(3, c.n_head_kv, n), 704, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
@@ -824,12 +832,15 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
     const size_t rowb = (size_t) nkv * kv_rb_;
     RopeP rp{powf(c.rope_base, -2.0f / c.rope_dims), c.rope_dims, {c.rope_sections[0], c.rope_sections[1], c.rope_sections[2], c.rope_sections[3]}};
     const float * qn = Vv(L(il, "attn_q_norm.weight")), * kn = Vv(L(il, "attn_k_norm.weight"));
+    const bool dg = q4g_on();   // a decode graph's pass (t0 = 0, n = nt: it never wraps): the row and the position from the device
     auto prep = [&](int t0, int n) {   // tokens t0 .. t0 + n - 1 into ring rows (pbase + t0) % R ..
-        const size_t r0 = (size_t) ((pbase + t0) % R);
+        const size_t r0 = dg ? 0 : (size_t) ((pbase + t0) % R);
+        const int p4[4] = {dg ? 0 : pos4[0], dg ? 0 : pos4[1], dg ? 0 : pos4[2], dg ? 0 : pos4[3]};
         k_attn_prep<<<dim3(nh + nkv, n), hd, (hd + 8) * 4, st_>>>(qg_.as<float>() + (size_t) t0 * 2 * nh * hd, kk_.as<float>() + (size_t) t0 * nkv * hd,
             vv_.as<float>() + (size_t) t0 * nkv * hd, qn, kn, q_.as<float>() + (size_t) t0 * nh * hd, gate_.as<float>() + (size_t) t0 * nh * hd,
             (uint8_t *) kv_k_[il].p + r0 * rowb, (uint8_t *) kv_v_[il].p + r0 * rowb, nh, nkv, hd, c.eps, rp,
-            pos4[0] + t0, pos4[1] + t0, pos4[2] + t0, pos4[3] + t0, kvq8_ ? 1 : 0, img_pos_ ? img_pos_ + 4 * t0 : nullptr);
+            p4[0] + t0, p4[1] + t0, p4[2] + t0, p4[3] + t0, kvq8_ ? 1 : 0, img_pos_ ? img_pos_ + 4 * t0 : nullptr,
+            q4g_v<&Q4Step::row>(), q4g_v<&Q4Step::pos>());
     };
     const int n1 = std::min(nt, R - pbase % R);
     prep(0, n1);
@@ -848,13 +859,14 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
     }
     const int nq = nt - s0, NHI = c.idx_heads, DI = c.idx_dim;
     if (!(m9_att_ & 2)) mv(L(il, "indexer.q_proj.weight"), xn_.as<float>() + (size_t) s0 * E, E, qir_.as<float>(), nq);   // BF16: mv_f32
-    k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, pos4[0] + s0, img_pos_ ? img_pos_ + 4 * s0 : nullptr);
+    k_idx_q<<<dim3(NHI, nq), DI, 0, st_>>>(qir_.as<float>(), Vv(L(il, "indexer.q_norm.weight")), qiq_.as<float>(), NHI, c.eps, rp, q4g_v<&Q4Step::pos>(0, pos4[0] + s0), img_pos_ ? img_pos_ + 4 * s0 : nullptr);
     const int QG = qsa_group(), AG = std::max(QG, qsa_read_group());
     const float scale = 1.0f / sqrtf((float) DI);
     for (int a0 = 0; a0 < nq; a0 += AG) {
     const int na = std::min(AG, nq - a0);
     for (int g0 = a0; g0 < a0 + na; g0 += QG) {
-        const int ng = std::min(QG, a0 + na - g0), t0 = pbase + s0 + g0, nbm = (t0 + ng) / P;
+        const int ng = std::min(QG, a0 + na - g0), t0h = pbase + s0 + g0, nbm = dg ? q4g_nblk() : (t0h + ng) / P;
+        const auto t0 = q4g_v<&Q4Step::past>(g0, t0h);
         static const bool sg = !getenv("G9_QSA_SC") || atoi(getenv("G9_QSA_SC")) != 0;   // 0: k_qsa_score for prompts too
         if (sg && ng >= 8)
             k_qs_score<4, 4, 1><<<dim3((nbm + 63) / 64, (ng + 3) / 4), 64, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
@@ -862,7 +874,7 @@ bool Qwen35::q4_attn(int il, const int pos4[4], int nt, int pbase) {
         else
             k_qsa_score<4><<<dim3((nbm + 255) / 256, (ng + QSA_QT - 1) / QSA_QT), 256, 0, st_>>>(qiq_.as<float>() + (size_t) g0 * NHI * DI,
             ip_[il].as<__half>(), qsc_.as<float>(), qsa_ldsc_, ng, t0, P, scale);
-        qsa_topk(ng, qsc_.as<float>(), qsa_ldsc_, t0, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_, st_);
+        qsa_topk(ng, qsc_.as<float>(), qsa_ldsc_, t0, nbm, P, qsa_kb_, qsel_.as<int>() + (size_t) (g0 - a0) * qsa_ldsel_, qsa_ldsel_, st_);
     }
     qsa_attn_q(il, s0 + a0, 0, na);
     }

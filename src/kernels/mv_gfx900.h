@@ -3,6 +3,7 @@
 #pragma once
 #include "mv.h"
 #include "device.h"
+#include "dgraph.h"
 
 namespace g9 {
 
@@ -14,6 +15,9 @@ constexpr int MV9_K = 8192;
 struct Mv9Buf {
     DevBuf yf, fl, yl;
     uint32_t seq = 0;
+    bool rel = false;   // a decode graph's pass: the launches count from seq0, its value at the pass's start, which is at mv9_step() too
+    uint32_t seq0 = 0;
+    DInt next() { ++seq; return rel ? DInt::rel((int) (seq - seq0)) : DInt((int) seq); }
     uint32_t pre = 0;   // tag of the q8_1 rows whose values are in yf already, put there by the kernel that made them (0: none)
     void alloc();
     static uint32_t tag(const void * y, int K, int nt) { const uint64_t a = (uintptr_t) y >> 8; return (uint32_t) (a ^ a >> 24 ^ (uint64_t) K << 11) << 8 | (uint32_t) nt | 0x80u; }
@@ -22,6 +26,8 @@ struct Mv9Buf {
 // of their values, the first at float mv9_v0(lpb)
 constexpr int mv9_lpb(int nt) { return (nt > 16 ? 2 : 1) + 2 * nt; }
 constexpr int mv9_v0(int lpb) { return lpb & 1 ? 16 : 32; }
+
+int * mv9_step(hipStream_t s);   // where the base of the launch numbers of a decode graph's pass is on s's card (waits for s)
 
 // out[t][row] = W . column t, columns t0 .. nt - 1
 struct Mv9Job { const DevMat * W; float * out; int64_t os; int t0; };

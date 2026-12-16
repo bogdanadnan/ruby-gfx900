@@ -19,6 +19,24 @@
 
 namespace g9 {
 
+// an int argument of a kernel that a graph may hold: a plain value, or (rel) an offset from a base that each pass writes on the device (rule 1).
+// The base is a __device__ variable, not a pointer among the arguments: its address is in the code, so its load runs beside that of the
+// arguments. Behind a pointer (or a test for one) a kernel starts one load later, about 0.5 us a launch on gfx900, a graph's whole gain
+struct DInt {
+    int v, m;
+    __host__ __device__ DInt(int v_ = 0) : v(v_), m(0) {}
+    static DInt rel(int off) { DInt d(off); d.m = -1; return d; }
+    __device__ __forceinline__ int get(int base) const { return v + (base & m); }
+};
+// the base: a scalar load (a __device__ int, written before the kernel starts)
+static __device__ __forceinline__ int dint_base(const int & g) {
+#if defined(__HIP_DEVICE_COMPILE__) && __HIP_DEVICE_COMPILE__
+    return *(const __attribute__((address_space(4))) int *) &g;
+#else
+    return g;
+#endif
+}
+
 // per-token values of one column (32 bytes). tok: the token this step embeds (a greedy chain's last kernel may write the
 // next one here on the device); pos: its position; seq: the sequence length after it (pos + 1 unless an engine says
 // otherwise); kv: the engine's state slot of this column (multi-sequence batches: which KV cache / conv state the
@@ -52,11 +70,18 @@ public:
     DGraphs & operator=(const DGraphs &) = delete;
     // G9_GRAPH (default 1): 0 runs every step's kernels one by one (all engines)
     static bool enabled();
+    static bool checking();   // G9_GRAPH_CHECK
     // the key of a step shape: its batch size (columns / slots) and an engine-defined variant (kernel choices)
     static uint64_t key(int batch, int variant) { return ((uint64_t) (uint32_t) batch << 32) | (uint32_t) variant; }
     // replay key's graph on s; the first time, record(s) runs under stream capture (relaxed mode) and is instantiated.
     // record must launch the whole step on s and nothing else (see the rules above).
+    // G9_GRAPH_CHECK=1 (debug): record(s) is launched as it is every time, between two calls of g9_dgraph_mark(key, s, 0 / 1) if the
+    // process has that symbol (tools/dgraph_check.cpp, preloaded: compares every launch's arguments with the key's first ones)
     void launch(uint64_t key, hipStream_t s, const std::function<void()> & record);
+    // the first half of it: record and instantiate key's graph, launching nothing. 2 - 3 ms of the host for 400 kernels, so an engine can
+    // launch a step plainly and make the next ones' graph while the GPU runs it (record's host side then runs twice: undo the first)
+    void capture(uint64_t key, hipStream_t s, const std::function<void()> & record);
+    size_t size() const { return m_.size(); }
     bool has(uint64_t key) const { return m_.count(key) != 0; }
     // drop every graph (a structural change): each key is captured again on its next use
     void invalidate();
