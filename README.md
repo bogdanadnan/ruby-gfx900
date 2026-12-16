@@ -50,9 +50,9 @@ AMD dropped official ROCm support for `gfx900` (Vega 10) years ago, and `gfx900`
 
 ## Live Demo (1.0× Real-Time, Dual $120 MI25)
 
-[![387 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](charts/demo-387tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.8-wave8/demo-387tps.mp4)
+[![455 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](charts/demo-455tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.9-wave9/demo-455tps.mp4)
 
-*Real-time (`1.0×`) capture against `/v1/messages` (`qwen4-35b-a3b-q4`, recorded on Wave 8 `ccfbee0`, 196K host-KV): 3,417-token numbered `Read` prompt → 2,058-token `Write` refactor (203 lines, verified) in **5.32 s (`387.1 tok/s`)**, alongside live 100 ms dual-MI25 sysfs power (`24 W → 234 W`, `461 W` combined) and temps (peak `57 °C` HBM2). Click the preview or grab the [full 1080p 30fps MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.8-wave8/demo-387tps.mp4).*
+*Real-time (`1.0×`) capture against `/v1/messages` (`qwen4-35b-a3b-q4`, Wave 9 `9f9ca01`, 196K host-KV): 3,417-token numbered `Read` prompt, nothing cached, → 2,058-token `Write` refactor (203 lines, verified) in **4.52 s (`455.5 tok/s`)**, alongside live 100 ms dual-MI25 sysfs power (`49 W` idle, `477 W` peak combined) and temps (peak `51 °C` HBM2). Wave 8 wrote the same text at `387.1 tok/s`. Click the preview or grab the [full 1080p 30fps MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.9-wave9/demo-455tps.mp4).*
 
 ---
 

@@ -8,11 +8,11 @@ Over the past week, we unlocked the hardware, pushed `llama.cpp` Vulkan as far a
 
 ![Decode Progression](../charts/progression.png)
 
-### Live 1.0× Real-Time Capture (387.1 tok/s + Dual-MI25 Sysfs Telemetry)
+### Live 1.0× Real-Time Capture (455.5 tok/s + Dual-MI25 Sysfs Telemetry)
 
-[![387 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](../charts/demo-387tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.8-wave8/demo-387tps.mp4)
+[![455 tok/s Live Dual-MI25 Claude Code Edit Demo (1.0× Real-Time)](../charts/demo-455tps.gif)](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.9-wave9/demo-455tps.mp4)
 
-*Recorded on Wave 8. Real-time (`1.0×`) `/v1/messages` capture: 3,417-token numbered `Read` prompt → 2,058-token `Write` edit in **5.32 s (`387.1 tok/s`)** with live 100 ms sysfs power (`24 W → 234 W`, `461 W` combined) and temps ([full 1080p MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.8-wave8/demo-387tps.mp4)).*
+*Real-time (`1.0×`) `/v1/messages` capture on Wave 9: 3,417-token numbered `Read` prompt → 2,058-token `Write` edit in **4.52 s (`455.5 tok/s`)** with live 100 ms sysfs power (`49 W` idle, `477 W` peak combined) and temps ([full 1080p MP4](https://github.com/vega-bench/ruby-gfx900/releases/download/v0.9-wave9/demo-455tps.mp4)). Wave 8 wrote the same text at `387.1 tok/s`.*
 
 ---
 
