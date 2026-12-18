@@ -2,6 +2,13 @@
 
 Ruby 2.1: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
 
+## Unreleased · DeepSeek branch (WIP)
+
+- Added a standalone [V2 Lite runner](src/models/deepseek2/README.md) with GGUF checks, greedy decoding and loopback chat.
+- Restricted the bundled gfx906 matrix-vector dispatch to Vega 20 after corrupted gfx900 output. Enabled position-independent HIP objects for Linux PIE linking.
+- Added a [V4.1 random-weight text probe](src/models/deepseek41/README.md), serial prefill, logit exports, layer splitting, host expert caching and lazy Engram reads.
+- Recorded [numerical checks and transfer tests](docs/deepseek-benchmarks.md). Longer prompts exposed upstream batched versus serial differences. Trained V4.1 support remains open.
+
 ## 2.1.1
 
 **One chat on two cards** (`G9_RSPLIT=0,1`, opt-in, Qwen4-35B-A3B): both cards work on every token, and one chat is now

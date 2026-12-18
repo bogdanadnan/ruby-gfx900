@@ -1,7 +1,7 @@
 > [!IMPORTANT]
 > **Work in progress — DeepSeek support on gfx900**
 >
-> This branch adds an experimental runner using Ruby's bundled llama.cpp.
+> [Start with the DeepSeek quickstart](#deepseek-quickstart).
 > [DeepSeek Coder V2 Lite](src/models/deepseek2/README.md) has generated text on an MI25.
 > The [V4.1 diagnostic](src/models/deepseek41/README.md) uses a miniature random-weight
 > checkpoint. Single- and dual-MI25 tests matched the serial CPU reference on the
@@ -40,6 +40,35 @@
 
 > [!NOTE]
 > Built on and forked from [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) (MIT License). All credit for the Ruby engine architecture, native-quant matvecs, fused Gated DeltaNet layers, split-K attention, and MTP framework goes to **G0ldd1**. Shared improvements (Anthropic `/v1/messages` fixes, `G9_LOOKUP_STRIP`, MTP `eh_proj` matvecs, and `rsplit` column-cuts) are being contributed back upstream.
+
+---
+
+## DeepSeek quickstart
+
+Choose a path before building. Both use the standalone `g9-deepseek` target and the bundled llama.cpp backend.
+
+| Goal | Checkpoint | What works today |
+|---|---|---|
+| Generate code or try local chat | [DeepSeek-Coder-V2-Lite-Instruct](src/models/deepseek2/README.md) · 10.4 GB Q4_K_M | CPU and single MI25 text generation. Full GPU output can differ from CPU. |
+| Test V4.1 execution | [Tiny V4.1 Flash](src/models/deepseek41/README.md) · 96.7 MB source weights | CPU, one MI25 and two MI25s. Random weights produce meaningless text. |
+| Run trained V4.1 Flash 1214 | [Remaining work](docs/deepseek-roadmap.md) | Unsupported. The runner checks for the miniature layout. |
+
+On Linux with Git, CMake 3.21+ and a C++17 compiler, build the CPU runner first.
+No GPU, firmware change or power adjustment is required.
+
+```sh
+git clone --depth 1 --branch feature/deepseek-v41-tiny https://github.com/vega-bench/ruby-gfx900.git
+cd ruby-gfx900
+cmake -S src/models/deepseek2 -B build-dsc -DCMAKE_BUILD_TYPE=Release
+cmake --build build-dsc --target g9-deepseek -j3
+build-dsc/g9-deepseek --help
+```
+
+Continue with [download and convert the tiny fixture](src/models/deepseek41/README.md#download-and-convert)
+or [download the trained V2 Lite weights](src/models/deepseek2/README.md#cpu-reference).
+The original Ruby quickstart below is for Qwen.
+
+[Architecture](docs/deepseek-architecture.md) · [Measurements and limitations](docs/deepseek-benchmarks.md) · [Roadmap](docs/deepseek-roadmap.md)
 
 ---
 
@@ -323,6 +352,7 @@ claude --model qwen4-35b-a3b
 
 | Guide | What's Inside |
 | :--- | :--- |
+| [**DeepSeek V4.1 fixture**](src/models/deepseek41/README.md) | Download, conversion, CPU reference and dual-MI25 diagnostics |
 | [**DeepSeek-Coder-V2-Lite-Instruct**](src/models/deepseek2/README.md) | Experimental CPU and HIP runner, smoke test and MI25 validation steps |
 | [**Technical Write-Up**](docs/writeup.md) | Full engineering story: Dell 5820 ReBAR unlock, the 140 mV AVFS trap, and Waves 1 → 9 |
 | [**Independent Verification Report**](docs/verification.md) | Full `llama-benchy`, official `openai` & `anthropic` SDK results, raw logs, and reproduction guide |

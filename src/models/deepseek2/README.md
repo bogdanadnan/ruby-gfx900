@@ -2,8 +2,7 @@
 
 Experimental standalone target. Ruby's GGUF reader checks the Lite dimensions,
 expert counts, special IDs and tensor layout. The vendored llama.cpp backend
-handles latent attention and expert routing. Existing Ruby Qwen executables,
-kernels and services are unchanged. Ruby's Qwen benchmarks don't predict the
+handles latent attention and expert routing. The standalone build leaves Qwen services alone. Ruby's Qwen benchmarks don't predict the
 speed of this path. The metadata checks cannot distinguish all fine-tunes,
 so use the pinned Instruct file for reproducibility.
 
@@ -40,7 +39,17 @@ This short probe checks decoding. It does not establish coding accuracy.
 Use `--raw` to omit chat formatting while keeping BOS. Defaults are 2048
 context tokens, four CPU threads and a 64-token reply budget.
 
-## Morning MI25 validation (pending)
+## MI25 validation
+
+On ROCm 6.3.4, a one-layer run matched the 12-token CPU probe. Full offload
+initially produced corrupted text. Disabling the gfx906-only fast path with
+`GGML_G906_MMVQ=0` restored coherent output and passed the chat smoke test.
+The Python square-function example matched CPU exactly. The open-ended
+addition prompt diverged after two tokens. This branch includes a permanent
+dispatch guard. Repeating the complete V2 comparison without the environment
+override is still [open](../../../docs/deepseek-roadmap.md).
+
+[Measurement details](../../../docs/deepseek-benchmarks.md) · [Architecture](../../../docs/deepseek-architecture.md)
 
 Use a separate build in a ROCm 6.3+ environment with gfx900 support in
 the compiler and rocBLAS. Confirm the exhaust is powered and responding,
@@ -50,7 +59,7 @@ defer the test. Use the verified model and prompt variables above.
 
 ```sh
 cmake -S src/models/deepseek2 -B build-dsc-hip -DCMAKE_BUILD_TYPE=Release \
-  -DGGML_HIP=ON -DGPU_TARGETS=gfx900 -DCMAKE_HIP_ARCHITECTURES=gfx900
+  -DGGML_HIP=ON -DGPU_TARGETS=gfx900 -DCMAKE_HIP_ARCHITECTURES=gfx900 -DGGML_CUDA_FA=OFF
 cmake --build build-dsc-hip --target g9-deepseek -j4
 run=build-dsc-hip/g9-deepseek
 "$run" "$model" --inspect
