@@ -89,12 +89,15 @@ Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G
 
 ## Value Comparison: `tok/s` per `$100`
 
-How two `$120–$150` 2017 MI25s stack up on **Qwen4-35B-A3B Q4** value efficiency against 10 popular local LLM GPUs and unified-memory systems (comparing each platform's best tuned code/chat decode speed divided by approximate Dec 2026 street price):
+Two used MI25s are not the fastest way to run **Qwen4-35B-A3B**. They are a cheap one. This chart divides each card's fastest published single-stream code decode by a rough Dec 2026 used or street price:
 
 ![Local LLM Value: Tokens / Second per $100](charts/tok_per_dollar.png)
 
-* **Whole-system note:** Unified-memory systems (`*`) include CPU + RAM. Counting our entire `~$600` Dell Precision 5820 + 64 GB ECC + dual-MI25 build still gives **`35.7 tok/s per $100`** (10× a Mac Studio M4 Max, and still #1 on the chart).
-* **No sandbagging:** NVIDIA cards use published tuned CUDA/MTP decode speeds (`~215–450 tok/s`, not unoptimized baselines), and the RTX 5090 subtitle notes both Dec 2026 street (`8.2/$100`) and `$2,000` MSRP (`22.5/$100`). Note that 24 GB cards are tight for 35B Q4 + long context without spilling, whereas 32 GB+ setups fit 196K host-KV cleanly.
+* **Raw speed goes to NVIDIA.** On one RTX 3090, [seppia](https://github.com/sfumato-ai/seppia#benchmarks) publishes 790 tok/s on HumanEval code, about 3.7× our 214. A 4090 does 1,108. If you already own one of those cards, use it.
+* **Per dollar, the MI25s come out ahead** because they cost ~$300 for the pair. That is the only claim here.
+* **Every number is self-reported by its project, and the workloads differ** (HumanEval vs our single 1,200-token greedy prompt). Prices are our estimates, not quotes. Links for every row are in [`charts/SOURCES.md`](charts/SOURCES.md).
+* **Whole system:** our full ~$600 Dell Precision 5820 build works out to 35.7 tok/s per $100. The Mac and Strix Halo rows are whole-system prices. The GPU rows are not.
+* We dropped the RTX 5090, 7900 XTX, A6000 and M3 Ultra because we found no published single-card figure for them. Send us one with a link and we'll add it.
 
 ---
 

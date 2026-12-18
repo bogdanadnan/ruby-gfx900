@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate tok/s per $100 comparison chart across 10 popular local LLM GPUs/systems."""
+"""Generate tok/s per $100 chart; every non-MI25 row cites a public source (charts/SOURCES.md)."""
 
 from __future__ import annotations
 
@@ -33,86 +33,12 @@ def esc(s: str) -> str:
 def render_svg() -> tuple[str, int, int]:
     # (label, subtitle, tok_s, price_usd, color, tag)
     rows = [
-        (
-            "2× AMD MI25 16 GB (GPUs only)",
-            "32 GB HBM2 · ~$300 · Wave 9, 1,200 tokens of greedy code",
-            214.4,
-            300,
-            GREEN,
-            "MEASURED",
-        ),
-        (
-            "1× AMD MI50 32 GB",
-            "32 GB HBM2 · ~$950 Dec '26 used · G0ldd1 ruby-gfx906 2.1.1 MTP code",
-            216.0,
-            950,
-            RUBY,
-            "UPSTREAM",
-        ),
-        (
-            "1× NVIDIA RTX 3090 24 GB",
-            "24 GB GDDR6X (tight fit) · ~$1,650 used · ~215 t/s tuned CUDA/MTP",
-            215.0,
-            1650,
-            CYAN,
-            "",
-        ),
-        (
-            "1× NVIDIA RTX 4090 24 GB",
-            "24 GB GDDR6X (tight fit) · ~$3,000 used · ~285 t/s tuned CUDA/MTP",
-            285.0,
-            3000,
-            CYAN,
-            "",
-        ),
-        (
-            "1× AMD RX 7900 XTX 24 GB",
-            "24 GB GDDR6 (tight fit) · ~$1,200 used · ~110 t/s ROCm/Vulkan",
-            110.0,
-            1200,
-            AMBER,
-            "",
-        ),
-        (
-            "1× NVIDIA RTX 5090 32 GB",
-            "32 GB GDDR7 · ~$5,500 street (22.5/$100 @ $2k MSRP) · ~450 t/s tuned",
-            450.0,
-            5500,
-            CYAN,
-            "",
-        ),
-        (
-            "Mac Studio M4 Max 64 GB*",
-            "64 GB unified (whole system) · ~$2,700 · ~95 t/s Metal/MLX",
-            95.0,
-            2700,
-            PURPLE,
-            "",
-        ),
-        (
-            "1× NVIDIA RTX A6000 48 GB",
-            "48 GB GDDR6 ECC · ~$4,200 used · ~145 t/s tuned CUDA/MTP",
-            145.0,
-            4200,
-            SLATE,
-            "",
-        ),
-        (
-            "Mac Studio M3 Ultra 96 GB*",
-            "96 GB unified (whole system) · ~$4,500 · ~150 t/s Metal/MLX",
-            150.0,
-            4500,
-            PURPLE,
-            "",
-        ),
-        (
-            "AMD Strix Halo 128 GB*",
-            "128 GB unified (whole system) · ~$3,500 · ~55 t/s ROCm/Vulkan",
-            55.0,
-            3500,
-            SLATE,
-            "",
-        ),
+        ("2× AMD MI25 16 GB (GPUs only)", "~$300 · ruby-gfx900 Wave 9 + MTP · 1,200-token greedy code (ours)", 214.4, 300, GREEN, "MEASURED"),
+        ("1× NVIDIA RTX 3090 24 GB", "~$1,650 used · seppia v0.8 DFlash2 · HumanEval code (sfumato-ai/seppia)", 790.5, 1650, CYAN, ""),
+        ("1× NVIDIA RTX 4090 24 GB", "~$3,000 used · seppia v0.8 DFlash2 · HumanEval code (sfumato-ai/seppia)", 1108.4, 3000, CYAN, ""),
+        ("1× AMD MI50 32 GB", "~$950 used · ruby-gfx906 2.1.3 + MTP · code (G0ldd1/ruby-gfx906)", 219.0, 950, RUBY, ""),
+        ("Mac Studio M4 Max 64 GB*", "~$2,700 · oMLX 0.8.6rc1 + DFlash · 4-bit (@hqmank on X)", 170.0, 2700, PURPLE, ""),
+        ("AMD Strix Halo 128 GB*", "~$3,500 · llama.cpp Vulkan + MTP · Q8_0 (sudoingX/qwen4-35b-mtp)", 102.9, 3500, SLATE, ""),
     ]
 
     width = 1240
@@ -131,7 +57,7 @@ def render_svg() -> tuple[str, int, int]:
         f'<rect width="{width}" height="{height}" fill="{BG}" rx="14"/>',
         f'<rect x="16" y="16" width="{width - 32}" height="{height - 32}" fill="{PANEL}" stroke="{BORDER}" stroke-width="1.5" rx="12"/>',
         f'<text x="46" y="62" fill="{TEXT}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="25" font-weight="700">Local LLM Value: Tokens / Second per $100 (Qwen4-35B-A3B Q4)</text>',
-        f'<text x="46" y="90" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5">Comparing best-engine code/chat decode speed divided by Dec 2026 street price · *Whole-system price (CPU + RAM + GPU included)</text>',
+        f'<text x="46" y="90" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="13.5">Fastest published single-stream code decode per card ÷ our Dec 2026 price estimate · *Whole-system price</text>',
     ]
 
     # Grid lines
@@ -176,10 +102,10 @@ def render_svg() -> tuple[str, int, int]:
         )
 
     lines.append(
-        f'<text x="46" y="{height - 38}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Notes: Dual MI25 measured live on ruby-gfx900 Wave 9 (143172f; full ~$600 Dell 5820 build = 35.7/$100, 110 t/s no-draft = 36.7/$100, 453–485 t/s edits = 151–162/$100).</text>'
+        f'<text x="46" y="{height - 38}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Per dollar only: in raw speed one 3090 on seppia decodes code ~3.7× faster than two MI25s. Full ~$600 MI25 tower = 35.7/$100.</text>'
     )
     lines.append(
-        f'<text x="46" y="{height - 22}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">MI50 from G0ldd1/ruby-gfx906 2.1.1. Other GPUs/systems use published community Qwen3.5/4-35B-A3B Q4 decode ranges and approximate Dec 2026 street prices.</text>'
+        f'<text x="46" y="{height - 22}" fill="{MUTED}" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11.5">Workloads differ (HumanEval vs one long greedy prompt); each figure is the project’s own published number. Links: charts/SOURCES.md.</text>'
     )
     lines.append("</svg>")
     return "\n".join(lines), width, height
