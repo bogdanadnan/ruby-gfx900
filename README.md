@@ -312,6 +312,7 @@ claude --model qwen4-35b-a3b
 
 | Guide | What's Inside |
 | :--- | :--- |
+| [**DeepSeek-Coder-V2-Lite-Instruct**](src/models/deepseek2/README.md) | Experimental CPU and HIP runner, smoke test and MI25 validation steps |
 | [**Technical Write-Up**](docs/writeup.md) | Full engineering story: Dell 5820 ReBAR unlock, the 140 mV AVFS trap, and Waves 1 → 9 |
 | [**Independent Verification Report**](docs/verification.md) | Full `llama-benchy`, official `openai` & `anthropic` SDK results, raw logs, and reproduction guide |
 | [**MI25 250 W Unlock Kit**](mi25-kit/README.md) | `vega10_avfs_keep` DKMS module, `mi25-pptable-250w.sh`, 16 GiB ReBAR, and Docker launch script |
