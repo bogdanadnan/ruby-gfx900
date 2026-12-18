@@ -16,6 +16,13 @@ using Tokens = std::vector<llama_token>;
 static json inspect(const std::string & path) {
     g9::GGUFFile f;
     f.open(path);
+    if (f.arch() == "deepseek41") {
+        if (f.get_int(".block_count") != 6 || f.get_int(".embedding_length") != 128 ||
+            f.get_int(".expert_count") != 32 || f.get_int(".expert_used_count") != 6 ||
+            f.get_int("tokenizer.ggml.bos_token_id") != 0)
+            throw std::runtime_error("expected tiny-random DeepSeek V4.1 text fixture");
+        return {{"architecture", f.arch()}, {"bytes", f.file_size()}, {"random_weights", true}};
+    }
     if (f.arch() != "deepseek2") throw std::runtime_error("expected deepseek2, got " + f.arch());
     for (auto [key, expected] : std::initializer_list<std::pair<const char *, int>>{
         {".block_count", 27}, {".embedding_length", 2048}, {".attention.head_count", 16},
@@ -151,6 +158,7 @@ struct Runner {
 };
 
 #include "../src/models/deepseek2/server.inc"
+#include "../src/models/deepseek41/probe.inc"
 
 int main(int argc, char ** argv) try {
     if (argc < 2 || std::string(argv[1]) == "--help") {
@@ -183,9 +191,16 @@ int main(int argc, char ** argv) try {
         throw std::invalid_argument("choose --inspect, --port or --prompt");
     auto meta = inspect(argv[1]);
     if (info) { std::cout << meta.dump() << '\n'; return 0; }
+    const bool tiny = meta.at("architecture") == "deepseek41";
+    if (tiny && gpu) throw std::invalid_argument("tiny fixture supports CPU only");
+    if (tiny) raw = true;
     Backend backend;
     Runner runner(argv[1], gpu, size, threads, tokens);
-    if (port) { serve(runner, port); return 0; }
+    if (port) {
+        if (tiny) serve_probe(runner, port);
+        else serve(runner, port);
+        return 0;
+    }
     auto ids = runner.encode(json::array({{{"role","user"},{"content",prompt}}}), raw);
     if (tokens) { std::cout << json(ids).dump() << '\n'; return 0; }
     auto result = runner.generate(ids, limit);
