@@ -1,3 +1,14 @@
+> [!IMPORTANT]
+> **Work in progress — DeepSeek support on gfx900**
+>
+> This branch adds an experimental runner using Ruby's bundled llama.cpp.
+> [DeepSeek Coder V2 Lite](src/models/deepseek2/README.md) has generated text on an MI25.
+> The [V4.1 diagnostic](src/models/deepseek41/README.md) uses a miniature random-weight
+> checkpoint. Single- and dual-MI25 tests matched the serial CPU reference on the
+> prompts tested. Batched reference results differed on longer inputs.
+> Full DeepSeek V4.1 Flash 1214 loading, output quality and throughput remain unverified.
+> The Qwen benchmarks below apply only to the original Qwen configuration.
+
 <div align="center">
 
 <picture>
