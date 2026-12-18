@@ -2,12 +2,14 @@
 #include "httplib.h"
 #include <mutex>
 
-static void serve_probe(Runner & runner, int port) {
+static void serve_probe(Runner & runner, int port, int gpu) {
     httplib::Server server;
     std::mutex lock;
     server.set_payload_max_length(8192);
-    server.Get("/health", [](const auto &, auto & res) {
-        res.set_content(R"({"status":"ok","model":"tiny-random/deepseek-v4.1-flash","backend":"cpu"})", "application/json");
+    server.Get("/health", [gpu](const auto &, auto & res) {
+        json info = {{"status","ok"}, {"model","tiny-random/deepseek-v4.1-flash"},
+                     {"backend",gpu ? "gpu" : "cpu"}, {"requested_gpu_layers",gpu}};
+        res.set_content(info.dump(), "application/json");
     });
     server.Post("/probe", [&](const httplib::Request & req, httplib::Response & res) {
         std::unique_lock<std::mutex> guard(lock, std::try_to_lock);

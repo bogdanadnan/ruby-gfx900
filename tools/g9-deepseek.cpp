@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cmath>
 #include <iostream>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 
@@ -64,8 +65,9 @@ struct Runner {
     std::unique_ptr<llama_context, decltype(&llama_free)> ctx{nullptr, llama_free};
     const llama_vocab * vocab;
     int capacity;
+    int chunk = 256;
 
-    Runner(const char * path, int gpu, int size, int threads, bool tokenize_only) : capacity(size) {
+    Runner(const char * path, int gpu, int size, int threads, bool tokenize_only, int cache_mib, bool lazy) : capacity(size) {
         bool available = false;
         for (size_t i = 0; i < ggml_backend_dev_count(); ++i)
             available |= ggml_backend_dev_type(ggml_backend_dev_get(i)) == GGML_BACKEND_DEVICE_TYPE_GPU;
@@ -75,12 +77,20 @@ struct Runner {
         mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
         mp.use_extra_bufts = false;
         mp.vocab_only = tokenize_only;
+        auto host = ggml_backend_cpu_buffer_type();
+        llama_model_tensor_buft_override placement[] = {
+            {"blk[.][0-9]+[.]ffn_.*_exps[.]weight", host}, {nullptr, nullptr}
+        };
+        if (cache_mib) mp.tensor_buft_overrides = placement;
+        if (lazy || cache_mib) mp.load_mode = LLAMA_LOAD_MODE_MMAP;
+        if (lazy) mp.lazy_mode = LLAMA_LAZY_MODE_ON;
         model.reset(llama_model_load_from_file(path, mp));
         if (!model) throw std::runtime_error("model load failed");
         vocab = llama_model_get_vocab(model.get());
         if (tokenize_only) return;
         auto cp = llama_context_default_params();
         cp.n_ctx = size;
+        cp.moe_cache_size = size_t(cache_mib) << 20;
         cp.n_batch = 256;
         cp.n_ubatch = 128;
         cp.n_threads = cp.n_threads_batch = threads;
@@ -122,20 +132,23 @@ struct Runner {
         return ids;
     }
 
-    json generate(Tokens prompt, int limit) {
+    json generate(Tokens prompt, int limit, std::ostream * trace = nullptr) {
         if (prompt.size() + limit > size_t(capacity)) throw std::invalid_argument("prompt + output exceeds context");
         llama_memory_clear(llama_get_memory(ctx.get()), true);
         auto decode = [&](llama_token * p, int n) {
             if (llama_decode(ctx.get(), llama_batch_get_one(p, n)) != 0)
                 throw std::runtime_error("decode failed");
         };
-        for (int i = 0; i < int(prompt.size()); i += 256)
-            decode(prompt.data() + i, std::min(256, int(prompt.size()) - i));
+        for (int i = 0; i < int(prompt.size()); i += chunk)
+            decode(prompt.data() + i, std::min(chunk, int(prompt.size()) - i));
         Tokens out;
         bool stopped = false;
         for (int i = 0; i < limit; ++i) {
             if (i) decode(&out.back(), 1);
             auto logits = llama_get_logits_ith(ctx.get(), -1);
+            if (trace && !trace->write(reinterpret_cast<const char *>(logits),
+                                       sizeof(float) * llama_vocab_n_tokens(vocab)))
+                throw std::runtime_error("cannot write logits");
             int best = 0;
             for (int j = 0; j < llama_vocab_n_tokens(vocab); ++j) {
                 if (!std::isfinite(logits[j])) throw std::runtime_error("nonfinite logits");
@@ -163,11 +176,14 @@ struct Runner {
 int main(int argc, char ** argv) try {
     if (argc < 2 || std::string(argv[1]) == "--help") {
         std::cerr << "g9-deepseek MODEL.gguf (--inspect | --port PORT | --prompt TEXT [--raw] [--tokens | --json]) "
-                     "[-n N] [--ctx N] [--threads N] [--gpu-layers 0..28]\n";
+                     "[-n N] [--ctx N] [--threads N] [--gpu-layers 0..28] [--serial] [--lazy] [--expert-cache-mib N] [--logits FILE]\n";
         return argc < 2;
     }
     int port = 0, size = 2048, threads = 4, gpu = 0, limit = 64;
     bool info = false, raw = false, tokens = false, structured = false;
+    int cache = 0;
+    bool lazy = false, serial = false;
+    const char * trace = nullptr;
     const char * prompt = nullptr;
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
@@ -176,6 +192,10 @@ int main(int argc, char ** argv) try {
             return argv[i];
         };
         if (arg == "--inspect") info = true;
+        else if (arg == "--serial") serial = true;
+        else if (arg == "--lazy") lazy = true;
+        else if (arg == "--expert-cache-mib") cache = number(value(), 1, 32768);
+        else if (arg == "--logits") trace = value();
         else if (arg == "--tokens") tokens = true;
         else if (arg == "--raw") raw = true;
         else if (arg == "--json") structured = true;
@@ -192,18 +212,27 @@ int main(int argc, char ** argv) try {
     auto meta = inspect(argv[1]);
     if (info) { std::cout << meta.dump() << '\n'; return 0; }
     const bool tiny = meta.at("architecture") == "deepseek41";
-    if (tiny && gpu) throw std::invalid_argument("tiny fixture supports CPU only");
+    if (tiny && gpu > 7) throw std::invalid_argument("tiny fixture has six layers plus output");
+    if (cache && (!gpu || tokens)) throw std::invalid_argument("expert cache requires GPU inference");
+    if (trace && (!prompt || tokens)) throw std::invalid_argument("logit dump requires generation");
     if (tiny) raw = true;
     Backend backend;
-    Runner runner(argv[1], gpu, size, threads, tokens);
+    Runner runner(argv[1], gpu, size, threads, tokens, cache, lazy);
+    if (serial) runner.chunk = 1;
     if (port) {
-        if (tiny) serve_probe(runner, port);
+        if (tiny) serve_probe(runner, port, gpu);
         else serve(runner, port);
         return 0;
     }
     auto ids = runner.encode(json::array({{{"role","user"},{"content",prompt}}}), raw);
     if (tokens) { std::cout << json(ids).dump() << '\n'; return 0; }
-    auto result = runner.generate(ids, limit);
+    std::ofstream dump;
+    if (trace) {
+        dump.open(trace, std::ios::binary);
+        if (!dump) throw std::runtime_error("cannot open logit file");
+    }
+    auto result = runner.generate(ids, limit, trace ? &dump : nullptr);
+    if (trace && !dump.flush()) throw std::runtime_error("cannot flush logit file");
     std::cout << (structured ? result.dump(-1, ' ', false, json::error_handler_t::replace)
                              : result.at("text").get<std::string>()) << '\n';
     return 0;
