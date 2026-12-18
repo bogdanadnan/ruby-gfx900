@@ -252,6 +252,15 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
 - At start `g9-server` prints `VRAM X of Y GB in use`. If "free" in the `fit:` line is far below the card's size
   before Ruby loads, another program holds VRAM.
 
+**Short pauses at a regular interval**
+
+- If replies stop for up to a second every half a minute or so, Linux may be compacting memory, which makes the driver stop
+  the GPU queues while it moves pages. 2.1.3 fixed the uploads we found that were hit by this, so update first.
+- Still there? A user on two MI50s stopped the pauses (seen with llama.cpp) by turning off the periodic compaction:
+  `sudo sysctl vm.compaction_proactiveness=0`. It lasts until the next reboot, and the default is 20. The counter `evicted_ms` in
+  `/sys/class/kfd/kfd/proc/PID/stats_*/` goes up at each pause if this is the cause
+  ([#38](https://github.com/G0ldd1/ruby-gfx906/pull/38)).
+
 **Long context**
 
 - Decode gets slower as the conversation grows. For long chats, `--kv q8_0` is the faster cache.
