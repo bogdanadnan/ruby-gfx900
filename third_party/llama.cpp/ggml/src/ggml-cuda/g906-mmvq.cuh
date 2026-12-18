@@ -353,7 +353,8 @@ static bool try_mmvq(const void * vx, const void * vy, const int32_t * ids, cons
             return false;
         }
         const int dev = ggml_cuda_get_device();
-        if (!GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[dev].cc)) {
+        // G906_DEVICE only compiles the device implementation for gfx906.
+        if (ggml_cuda_info().devices[dev].cc != GGML_CUDA_CC_VEGA20) {
             return false;
         }
         const float * b = (const float *) fusion.x_bias;
