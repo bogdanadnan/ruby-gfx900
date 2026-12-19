@@ -2621,6 +2621,16 @@ int main(int argc, char ** argv) {
             joint_on = mc.qwen.qwen4 && !hd.path.empty() && hd.gap > 0 && gap_arg < 0 && !getenv("G9_MTP_GAP") && DraftStop::joint();
             if (joint_on) fprintf(stderr, "g9-server: drafts: as long as they are likely all right (G9_MTP_JOINT=0: the head file's gap)\n");
             mtp_d = ms.depth; mtp_gap = ms.gap; draft_vocab = ms.vocab; spec_on = ms.spec; mtp_file = mtp_d > 0 ? hd.path : "";
+            // G9_MTP_CLAMP (default 1; audit 2): one verify checks at most NMAX tokens, so NMAX - 1 drafts (g9-gen refuses more).
+            // A fixed depth of NMAX or more (upstream's NMAX 8: --mtp 8; this fork's NMAX 24: --mtp 24) wrote past an MTP cycle's
+            // arrays (NM = NMAX entries), and every cycle failed (forward_n throws)
+            if (mtp_d >= Qwen35::NMAX && (!getenv("G9_MTP_CLAMP") || atoi(getenv("G9_MTP_CLAMP")) != 0)) {
+                fprintf(stderr, "g9-server: --mtp %d: a cycle checks at most %d drafts, so depth %d\n", mtp_d, Qwen35::NMAX - 1, Qwen35::NMAX - 1);
+                mtp_d = Qwen35::NMAX - 1;
+            }
+            if (const char * sa = getenv("G9_SPEC_ADAPT"); mtp_d > 2 && (sa ? atoi(sa) != 0 : mc.qwen.qwen4 && spec_on))
+                fprintf(stderr, "g9-server: --mtp %d: the speculation controller drafts 1 or 2 tokens a cycle and the long lookup is off "
+                                "(--mtp auto: the head file's depth; G9_SPEC_ADAPT=0: depth %d)\n", mtp_d, mtp_d);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && n_slots > 1 && getenv("G9_KV_HOST") && atoi(getenv("G9_KV_HOST")))
             setenv("G9_KV_SLOTS", "4096", 0);   // host KV: a smaller VRAM block cache a slot (the fit and the model read it)
