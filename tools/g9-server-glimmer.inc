@@ -1,0 +1,396 @@
+// Muse Glimmer 1.5 (arch "muse-glimmer") in g9-server, included by g9-server.cpp (after GenEngine, lookup_strip, ImgSpan).
+//
+// GlimmerEngine: one sequence (requests queue on its mutex), the dense 30B on one card or both (G9_TSPLIT=a,b: Glimmer
+// fans every call out to rank 1 itself). A request shares the longest prefix the state still holds (prefix reuse, as
+// InkEngine) and reads the rest in prefill chunks; images enter as embedding rows (prefill_embd). Glimmer's sliding-window
+// layers keep only a window: a rewind below Glimmer::min_rewind() is impossible, so the state then starts over (logged).
+//
+// Speculative decoding, lossless: every token is drawn from the target's own logits of the accepted prefix (greedy: the
+// device argmax; sampled: the sampler on that row, its counter draw as a plain decode would make it) and a draft is kept
+// only while it equals that token, so the reply is plain decoding's whatever the drafts. Drafts, in this order:
+//   1. a long prompt lookup (LookupCtl::find_ix, 6+ tokens matched, up to G9_GL_LOOKUP_N = 23 drafts): over the state's own
+//      tokens, then over lookup_strip's copy of the prompt without line numbers (G9_LOOKUP_STRIP; Claude Code Read -> Write);
+//   2. else DFlash-2 (--dflash-file, or an --mtp-file whose architecture is "dflash"): up to --dflash-n-max (15) drafts from
+//      the target's own hidden states (taps of layers 2/14/26/38/50, ingested after every pass);
+//   3. else one plain step.
+// G9_GL_SPEC: 0 plain decoding only, 1 lookup only, 2 lookup + DFlash-2 (default). G9_LOOKUP=0: no lookup.
+// Stops on <|eot|> (200008) and <|end_of_text|> (200001), never on <|eom|> (200007): the turn goes on after a message.
+
+#include "glimmer.h"
+#include "glimmer_chat.h"
+#include "glimmer_vision.h"
+#include "../src/models/muse-glimmer/dflash2.h"
+#include "hash/hash.h"
+#include "stb/stb_image.h"
+#include <list>
+#include <unordered_map>
+
+static bool glimmer_end(int32_t t) { return t == g9::glimmer::tok::kEot || t == g9::glimmer::tok::kEos; }
+
+class GlimmerEngine : public GenEngine {
+public:
+    GlimmerEngine(const std::string & path, int n_ctx, const std::string & dflash, int dfl_n_max) : n_ctx_(n_ctx) {
+        tx = std::make_unique<Text>(path);
+        f_.open(path);
+        mc_ = load_config(f_);
+        if (mc_.arch != Arch::GLIMMER) throw std::runtime_error("internal: GlimmerEngine on another architecture");
+        GlimmerOptions o;
+        o.n_ctx = n_ctx;
+        if (const char * e = getenv("G9_PCHUNK")) o.prefill_chunk = std::max(Glimmer::NMAX + 1, atoi(e));
+        m_ = std::make_unique<Glimmer>(f_, mc_.glim, o);
+        dev_ = m_->home_device();
+        G9_CK(hipSetDevice(dev_));
+        if (!dflash.empty()) {
+            DFlash2Target tg;
+            tg.embed = DFlash2Target::embed_from(f_, f_.at("token_embd.weight"));
+            Glimmer * g = m_.get();
+            tg.lm_head = [g](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_raw(h, hq8, rows, lg, ld, st); };
+            DFlash2Drafter::Opts op;
+            op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
+            if (const char * e = getenv("G9_DFL_PMIN")) op.p_min = (float) atof(e);
+            dft_ = std::make_unique<DFlash2Drafter>(dflash, m_->n_vocab(), tg, m_->stream(), op);
+            if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft_->set_gemm(m_->gemm_ptr());   // the target's GEMM, same stream
+            dctx_.ring.alloc(DFlash2Ctx::bytes());
+            dctx_.reset();
+            m_->set_tap_layers(std::vector<int>(dft_->taps(), dft_->taps() + dfl2::NTAP));
+            m_->on_tap = [this](const float * rows, int n, int pos0) { dft_->ingest(dctx_, rows, n, pos0); };
+            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB, up to %d drafts a cycle, taps %d/%d/%d/%d/%d)\n",
+                    dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4]);
+        }
+        warmup();
+    }
+    // G9_WARMUP (default 1): a dummy prompt of a chunk + 40 tokens, a verify pass and (DFlash-2) one draft, then reset
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Glimmer & m = *m_;
+        const int n = std::min(m.pchunk() + 40, n_ctx_ - Glimmer::NMAX - 8);
+        if (n < 2) return;
+        std::vector<int32_t> w(n);
+        for (int i = 0; i < n; ++i) w[i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        m.reset();
+        if (dft_) dctx_.reset();
+        m.prefill(w.data(), n);
+        int32_t id = 0;
+        m.argmax_rows(1, &id);
+        if (dft_) { int32_t d[dfl2::P]; dft_->draft(dctx_, id, m.n_past(), d); }
+        m.forward_n(w.data(), 8);
+        m.argmax_rows(8, w.data());
+        m.commit(0);
+        G9_CK(hipStreamSynchronize(m.stream()));
+        m.reset();
+        if (dft_) dctx_.reset();
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return mc_.glim.n_embd; }
+    bool has_drafter() const { return dft_ != nullptr; }
+
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        const int E = mc_.glim.n_embd;
+        for (auto & im : r.imgs) {   // image rows at sequential positions, inside the prompt, never its last token
+            if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: Glimmer takes sequential image rows only");
+            if (im.at < 0 || im.at + im.nx >= (int) T.size()) throw std::runtime_error("internal: an image span outside the prompt");
+            if ((int) im.embd->size() != im.nx * E) throw std::runtime_error("internal: image rows are not the decoder width");
+            if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
+        }
+        // the prompt without its line numbers (lookup drafts), outside the lock
+        static const bool lk_on = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+        static const int spec_mode = getenv("G9_GL_SPEC") ? atoi(getenv("G9_GL_SPEC")) : 2;
+        LookupIndex alt;
+        if (spec_mode >= 1 && lk_on) alt.extend(lookup_strip(*tx, T));
+
+        std::lock_guard<std::mutex> lk(mu_);
+        G9_CK(hipSetDevice(dev_));   // an HTTP thread
+        Glimmer & m = *m_;
+        GenOut out;
+        const int N = (int) T.size();
+        out.n_prompt = N;
+        const auto t0 = clk::now();
+        auto uncut = [&](size_t n) {   // a prefix that cuts an image span: back to its start (a span is reused whole)
+            for (auto & im : r.imgs) if ((size_t) im.at < n && n < (size_t) (im.at + im.nx)) return (size_t) im.at;
+            return n;
+        };
+        std::vector<ImgKey> req;
+        for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
+        // prefix reuse: the shared prefix (image spans by identity), at most N - 1 (the last token is read again for its logits)
+        size_t L = 0;
+        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        L = std::min(L, img_agree(cur_imgs_, req, L));
+        L = std::min(L, (size_t) N - 1);
+        if (!r.imgs.empty()) L = uncut(L);
+        if (m.n_past() != (int) cur_.size()) L = 0;   // the state is not what cur_ says (an error before): start over
+        if (L != cur_.size()) {
+            const int f = m.rewind_floor((int) L);
+            if (f < (int) L)
+                fprintf(stderr, "g9-server: Muse Glimmer: the shared prefix is %zu tokens, but the sliding-window layers hold positions from %d "
+                                "only (rewind >= %d): the prompt is read again from the start\n", L, m.swa_base(), m.min_rewind());
+            if (f == 0) m.reset(); else m.set_n_past(f);
+            L = (size_t) f;
+            cur_.resize(L);
+            if (dft_) DFlash2Drafter::trim(dctx_, (int) L);
+        }
+        if (dft_ && dctx_.hi > (int) L) DFlash2Drafter::trim(dctx_, (int) L);
+        cur_imgs_.clear();
+        for (auto & k : req) if ((size_t) k.at < L) cur_imgs_.push_back(k);
+        ix_.sync(cur_);
+        out.n_reused = (int) L;
+        out.enc_hits = r.enc_hits;
+        for (auto & im : r.imgs) {
+            out.img_rows += im.nx;
+            out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
+        }
+        try {
+            // T[a .. e) into the state, committed, in chunks; a chunk with image rows goes in as embedding rows
+            std::vector<float> rows;
+            auto feed = [&](int a, int e) {
+                const int ch = m.pchunk();
+                while (a < e) {
+                    const int n = std::min(ch, e - a);
+                    bool img = false;
+                    for (auto & im : r.imgs) if (im.at < a + n && a < im.at + im.nx) img = true;
+                    if (img) {
+                        rows.resize((size_t) n * E);
+                        for (int t = a; t < a + n; ++t) {
+                            float * dst = rows.data() + (size_t) (t - a) * E;
+                            const ImgSpan * sp = nullptr;
+                            for (auto & im : r.imgs) if (im.at <= t && t < im.at + im.nx) sp = &im;
+                            if (sp) memcpy(dst, sp->embd->data() + (size_t) (t - sp->at) * E, (size_t) E * 4);
+                            else if (T[t] >= 0) m.embed_host(&T[t], 1, dst);
+                            else throw std::runtime_error("internal: a negative token id outside an image span");
+                        }
+                        m.prefill_embd(rows.data(), n);
+                    } else m.prefill(&T[a], n);
+                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                    a += n;
+                    if (a < e && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
+                }
+            };
+            feed((int) L, N);
+            cur_imgs_ = req;
+            ix_.extend(cur_);
+
+            const int V = m.n_vocab();
+            Sampler smp(r.sp, V);
+            const bool lp = r.logprobs >= 0;
+            const bool greedy = smp.topk_needed() == 1 && !lp;
+            const int spec = lp ? 0 : spec_mode;
+            std::vector<float> lg(V);
+            std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
+            int32_t d[Glimmer::NMAX];
+            static const int lk_n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : Glimmer::NMAX - 1));
+            // the token row i of the last pass gives: greedy the argmax (ids, all rows at once), else the sampler on the row
+            auto draw = [&](int i) {
+                m.row_to_host(m.logits_n(i), lg.data());
+                const int32_t y = smp.sample(lg.data());
+                if (lp && !glimmer_end(y)) out.lps.push_back(token_logprob(lg.data(), V, y, r.logprobs));
+                return y;
+            };
+            int32_t pend;
+            if (greedy) m.argmax_rows(1, &pend); else pend = draw(0);
+            smp.accept(pend);
+            const auto t1 = clk::now();
+            out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
+            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            size_t maxstop = 0;
+            for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
+            out.finish = "length";
+            // one token's text: false when the reply ends here (a stop string, max_tokens, the client gone)
+            auto emit = [&](int32_t y) {
+                if (glimmer_end(y)) { out.finish = "stop"; return false; }
+                out.text += tx->piece(y, true);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
+                ++out.n_gen;
+                for (auto & s : r.stop) {
+                    if (s.empty()) continue;
+                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+                    const size_t p = out.text.find(s, from);
+                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; return false; }
+                }
+                if (out.n_gen >= max_new) return false;
+                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
+                return true;
+            };
+            long n_lk = 0, n_dfl = 0, n_plain = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
+            double dfl_ms = 0;
+            bool warned = false;
+            while (emit(pend)) {
+                // drafts after pend, which is not in the state yet (it is the next pass's first column)
+                const int room = std::min({Glimmer::NMAX - 1, max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
+                int nd = 0, src = 0;   // 1 lookup, 2 DFlash-2
+                if (spec >= 1 && room > 0 && lk_on) {
+                    const int nh = (int) cur_.size() + 1;
+                    auto h = [&](int i) { return i < nh - 1 ? cur_[i] : pend; };
+                    int c = 0, at = -1;
+                    int len = LookupCtl::find_ix(ix_, true, h, nh, d, std::min(room, lk_n), c, at);
+                    if (len == 0 && !alt.tok.empty()) len = LookupCtl::find_ix(alt, false, h, nh, d, std::min(room, lk_n), c, at);
+                    if (len > 0 && c > 0) { nd = c; src = 1; }
+                }
+                if (nd == 0 && spec >= 2 && dft_ && room > 0) {
+                    if (dctx_.hi == m.n_past()) {
+                        const auto ta = clk::now();
+                        nd = std::min(room, dft_->draft(dctx_, pend, m.n_past(), d));
+                        dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                        src = nd > 0 ? 2 : 0;
+                    } else if (!warned) {
+                        warned = true;
+                        fprintf(stderr, "g9-server: Muse Glimmer: the drafter holds positions to %d, the state %d: no DFlash-2 drafts this reply\n", dctx_.hi, m.n_past());
+                    }
+                }
+                for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
+                if (nd == 0) src = 0;
+                in[0] = pend;
+                for (int k = 0; k < nd; ++k) in[1 + k] = d[k];
+                if (nd == 0) m.decode(pend); else m.forward_n(in.data(), 1 + nd);
+                // verify: drafts 0 .. a - 1 equal the tokens drawn from the rows before them
+                int a = 0;
+                int32_t next;
+                if (greedy) {
+                    m.argmax_rows(1 + nd, ids.data());
+                    while (a < nd && ids[a] == in[1 + a]) ++a;
+                    next = ids[a];
+                    for (int j = 0; j < a; ++j) smp.accept(in[1 + j]);
+                    smp.accept(next);
+                } else {
+                    for (int i = 0;; ++i) {
+                        const int32_t y = draw(i);
+                        smp.accept(y);
+                        if (i < nd && y == in[1 + i] && !glimmer_end(y)) { ++a; continue; }
+                        next = y;
+                        break;
+                    }
+                }
+                if (nd > 0) m.commit(1 + a);
+                cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
+                ix_.extend(cur_);
+                if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
+                ++out.cycles; out.accepted += a;
+                if (src == 1) { ++n_lk; dr_lk += nd; acc_lk += a; } else if (src == 2) { ++n_dfl; dr_dfl += nd; acc_dfl += a; } else ++n_plain;
+                bool go = true;
+                for (int j = 0; j < a && go; ++j) go = emit(in[1 + j]);
+                if (!go) break;
+                pend = next;
+            }
+            out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
+            if (n_lk + n_dfl > 0)
+                fprintf(stderr, "g9-server: Muse Glimmer drafts: lookup %ld cycles %ld/%ld kept, DFlash-2 %ld cycles %ld/%ld kept (%.2f ms a draft), "
+                                "plain %ld; %.2f tokens a pass\n", n_lk, acc_lk, dr_lk, n_dfl, acc_dfl, dr_dfl, n_dfl ? dfl_ms / n_dfl : 0.0, n_plain,
+                        out.cycles ? (double) (out.cycles + out.accepted) / out.cycles : 0.0);
+        } catch (const ReadGone &) {   // the client left while its prompt was read: what was read is kept
+            if (m.n_past() != (int) cur_.size()) { reset_state(); }
+            out.finish = "cancelled";
+            out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
+            fprintf(stderr, "g9-server: the client left while its prompt was read: the %zu tokens read so far are kept\n", cur_.size());
+        } catch (...) {
+            reset_state();   // the state is unknown after an error: the next request starts over
+            throw;
+        }
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
+                out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        if (!r.imgs.empty())
+            fprintf(stderr, "g9-server: images %zu, rows %d: encoder cache hits %d, decoder prefix reused %d of %d image rows (%d of %d tokens)\n",
+                    r.imgs.size(), out.img_rows, out.enc_hits, out.img_rows_reused, out.img_rows, out.n_reused, out.n_prompt);
+        on_text(out.text, true);
+        return out;
+    }
+
+private:
+    void reset_state() {
+        try { m_->reset(); } catch (...) {}
+        cur_.clear(); cur_imgs_.clear(); ix_.clear();
+        if (dft_) dctx_.reset();
+    }
+    GGUFFile f_;
+    ModelConfig mc_;
+    std::unique_ptr<Glimmer> m_;
+    std::unique_ptr<DFlash2Drafter> dft_;
+    DFlash2Ctx dctx_;
+    std::vector<int32_t> cur_;      // the tokens the state holds
+    std::vector<ImgKey> cur_imgs_;  // its image spans by identity
+    LookupIndex ix_;                // cur_, for lookup drafts
+    int n_ctx_, dev_ = 0;
+    std::mutex mu_;
+};
+
+// --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder on the CPU, an
+// encoder cache keyed by the image file's SHA-256 (G9_GL_VCACHE_MB, default 1024: Claude Code sends every image of a chat
+// with every turn). Encoding is serialised (each call already uses every OpenMP thread).
+struct GlimmerImages {
+    std::unique_ptr<g9::GlimmerVisionEncoder> enc;
+    std::mutex mu;
+    struct Ent { std::shared_ptr<const std::vector<float>> rows; int n = 0; };
+    std::list<std::string> lru;
+    std::unordered_map<std::string, std::pair<Ent, std::list<std::string>::iterator>> cache;
+    size_t held = 0, cap = (size_t) (getenv("G9_GL_VCACHE_MB") ? std::max(0, atoi(getenv("G9_GL_VCACHE_MB"))) : 1024) << 20;
+
+    explicit GlimmerImages(const std::string & path) {
+        g9::GlimmerVisionEncoder::Options o;
+        if (const char * e = getenv("G9_GL_VTHREADS")) o.n_threads = atoi(e);
+        if (const char * e = getenv("G9_GL_IMAGE_MAX_TOKENS")) o.max_tokens = std::max(16, std::min(4096, atoi(e)));
+        enc = std::make_unique<g9::GlimmerVisionEncoder>(path, o);
+        fprintf(stderr, "g9-server: Muse Glimmer vision: %s (%zu tensors, %.2f GB, CPU, at most %d rows an image)\n", path.c_str(),
+                enc->n_tensors_bound(), enc->weight_bytes() / 1e9, o.max_tokens);
+    }
+    static bool is_glimmer(const std::string & mmproj) {
+        const std::string t = g9::GlimmerVisionEncoder::probe_projector_type(mmproj);
+        return t == "muse-glimmer-1.5" || t == "muse-glimmer";
+    }
+    // a content part (image_url / input_image / image, OpenAI or converted Anthropic) -> the file's bytes
+    static std::string part_bytes(const json & part) {
+        const std::string type = part.value("type", "");
+        if (type == "video" || type == "video_url" || type == "input_video")
+            throw std::invalid_argument("video input is not supported for Muse Glimmer yet (images only)");
+        std::string url;
+        auto from = [&](const json & v) {
+            if (v.is_string()) url = v.get<std::string>();
+            else if (v.is_object() && v.contains("url") && v["url"].is_string()) url = v["url"].get<std::string>();
+        };
+        if (part.contains("image_url")) from(part["image_url"]);
+        else if (part.contains("image")) from(part["image"]);
+        else if (part.contains("url")) from(part["url"]);
+        if (url.empty() && part.contains("source") && part["source"].is_object() && part["source"].contains("data"))
+            return b64_decode(part["source"]["data"].get<std::string>());
+        const size_t comma = url.find(',');
+        if (url.rfind("data:", 0) != 0 || comma == std::string::npos || url.substr(0, comma).find(";base64") == std::string::npos)
+            throw std::invalid_argument("image_url: only base64 data: URLs are supported");
+        return b64_decode(url.substr(comma + 1));
+    }
+    // the rows of an image file (cached), its SHA-256; hit: from the cache
+    Ent rows(const std::string & file, std::string & id, bool & hit, double & ms) {
+        id = hash_sha256_hex(file.data(), file.size());
+        std::lock_guard<std::mutex> lk(mu);
+        if (auto it = cache.find(id); it != cache.end()) {
+            lru.splice(lru.begin(), lru, it->second.second);
+            hit = true;
+            return it->second.first;
+        }
+        hit = false;
+        int w = 0, h = 0, ch = 0;
+        unsigned char * px = stbi_load_from_memory((const unsigned char *) file.data(), (int) file.size(), &w, &h, &ch, 3);
+        if (!px) throw std::invalid_argument(std::string("cannot decode an image: ") + (stbi_failure_reason() ? stbi_failure_reason() : "unknown format"));
+        const auto t0 = clk::now();
+        g9::GlimmerVisionOutput o;
+        try { o = enc->encode_rgb(px, w, h); } catch (...) { stbi_image_free(px); throw; }
+        stbi_image_free(px);
+        ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        Ent e;
+        e.n = o.n_tokens;
+        e.rows = std::make_shared<const std::vector<float>>(std::move(o.embd));
+        fprintf(stderr, "g9-server: Muse Glimmer image %dx%d -> %dx%d px, %d rows (%dx%d), encoded in %.0f ms\n", w, h, o.in_w, o.in_h, o.n_tokens, o.nx, o.ny, ms);
+        const size_t b = e.rows->size() * 4;
+        if (cap > 0 && b <= cap) {
+            lru.push_front(id);
+            cache[id] = {e, lru.begin()};
+            held += b;
+            while (held > cap && !lru.empty()) {
+                auto it = cache.find(lru.back());
+                held -= it->second.first.rows->size() * 4;
+                cache.erase(it);
+                lru.pop_back();
+            }
+        }
+        return e;
+    }
+};

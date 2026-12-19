@@ -57,7 +57,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip
-          src/models/qwen3-embed/embed.hip)
+          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
@@ -69,7 +69,7 @@ if (CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900" OR CMAKE_HIP_ARCHITECTURES STREQUA
 endif()
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
-target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/qwen3-embed src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
+target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/qwen3-embed src/models/muse-glimmer src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
@@ -80,6 +80,8 @@ set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-c
 if (CMAKE_HIP_ARCHITECTURES MATCHES "gfx900")
     set_source_files_properties(src/models/qwen3.8-27b/qwen35.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
+# Glimmer: decode() and forward_n() columns must match bit for bit on every target (g9-gen --check-n)
+set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 if (G9_GFX900)
     target_compile_definitions(g9core PRIVATE G9_GFX900)
     set_source_files_properties(src/kernels/mv_gfx900.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fopenmp")   # -fopenmp: lm9_pack
@@ -89,13 +91,20 @@ find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
 target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
 
 # text side (tokenizer, templates, sampler) needs llama-common
-add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp src/text/video.cpp)
+add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp src/text/video.cpp src/text/glimmer_chat.cpp src/text/glimmer_vision.cpp)
 target_link_libraries(g9text PUBLIC g9core llama-common mtmd)
 target_link_libraries(g9text PRIVATE vendor::hash)   # video ids: SHA-256 of the file
 if (MTMD_VIDEO)   # mtmd's ffmpeg decoder is built: video input (src/text/video.cpp)
     target_compile_definitions(g9text PRIVATE G9_VIDEO)
 endif()
-target_include_directories(g9text PUBLIC ${LCPP}/tools/mtmd)
+target_include_directories(g9text PUBLIC ${LCPP}/tools/mtmd ${LCPP}/vendor)   # vendor: nlohmann/json.hpp (glimmer_chat.h)
+# the Glimmer ViT-G/14 encoder runs on the CPU: -O3, and its AVX-512 kernels where the building CPU has them (the
+# 0.9997-cosine parity against mtmd was measured so); RUBY_PORTABLE keeps the generic loops
+set(G9_GLV_OPTS -O3)
+if (NOT RUBY_PORTABLE)
+    list(APPEND G9_GLV_OPTS -march=native)
+endif()
+set_source_files_properties(src/text/glimmer_vision.cpp PROPERTIES COMPILE_OPTIONS "${G9_GLV_OPTS}")
 
 function(g9_tool name)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tools/${name}.cpp)
@@ -124,6 +133,7 @@ g9_tool(g9-video-test g9text)   # video layout + encoder rows vs llama.cpp mtmd 
 g9_tool(g9-server g9text cpp-httplib)
 if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
+    target_link_libraries(g9-server PRIVATE vendor::hash)   # Muse Glimmer images: SHA-256 ids (stb_image comes with mtmd)
 endif()
 # Image identity regression on the device and host checkpoint stores.
 add_executable(g9-ckpt-image-test EXCLUDE_FROM_ALL tools/g9-ckpt-image-test.cpp)
@@ -167,3 +177,27 @@ add_executable(g9-grammar-test EXCLUDE_FROM_ALL tools/g9-grammar-test.cpp src/te
 target_link_libraries(g9-grammar-test PRIVATE llama-common)
 target_include_directories(g9-grammar-test PRIVATE src/text)
 set_target_properties(g9-grammar-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON; built with the default target)
+#   test_glimmer_chat                  CPU only, no model file: the chat template, defer_loading cache, the reply parser
+#   test_dflash2 DRAFTER.gguf          CPU only (no HIP calls): the DFlash-2 drafter's manifest, TQ1 repack, shared kernel math
+#   test_glimmer_vision MMPROJ.gguf    CPU only: the ViT-G/14 encoder binds and encodes (--ref: parity against an mtmd dump)
+#   test_glimmer_api                   CPU only: /v1/messages bodies -> Glimmer prompts (defer_loading prefix stability, effort)
+option(G9_GLIMMER_TESTS "build the Muse Glimmer unit tests" ON)
+if (G9_GLIMMER_TESTS)
+    add_executable(test_glimmer_chat tests/test_glimmer_chat.cpp src/text/glimmer_chat.cpp)
+    target_include_directories(test_glimmer_chat PRIVATE src/text ${LCPP}/vendor)
+    set_target_properties(test_glimmer_chat PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_executable(test_dflash2 tests/test_dflash2.cpp)
+    target_include_directories(test_dflash2 BEFORE PRIVATE src/models/muse-glimmer)   # Glimmer's dflash2.h, not Qwen4's
+    target_link_libraries(test_dflash2 PRIVATE g9core)
+    set_target_properties(test_dflash2 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    add_executable(test_glimmer_vision tests/test_glimmer_vision.cpp src/text/glimmer_vision.cpp)
+    target_include_directories(test_glimmer_vision PRIVATE src/text)
+    target_link_libraries(test_glimmer_vision PRIVATE OpenMP::OpenMP_CXX)
+    set_target_properties(test_glimmer_vision PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+    # CPU only: Claude Code bodies through g9api::anthropic_to_oai + glimmer::render (g9-server's Glimmer prepare)
+    add_executable(test_glimmer_api tests/test_glimmer_api.cpp src/text/glimmer_chat.cpp)
+    target_link_libraries(test_glimmer_api PRIVATE llama-common)
+    target_include_directories(test_glimmer_api PRIVATE src/text tools ${LCPP}/vendor)
+    set_target_properties(test_glimmer_api PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+endif()
