@@ -262,8 +262,9 @@ struct TsComm {
     void p2p_init();
     void p2p_free();
 
-    TsComm(int a, int b) {
-        dev[0] = a; dev[1] = b;
+    bool rs_split = false;   // the row split (G9_RSPLIT): G9_RS_P2P defaults to 2 there (rs_p2p.inc), 0 on the tensor split
+    TsComm(int a, int b, bool rs = false) {
+        dev[0] = a; dev[1] = b; rs_split = rs;
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
         for (int r = 0; r < 2; ++r) {
             G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
@@ -466,7 +467,7 @@ struct TsGroup {
     std::unique_ptr<Qwen35> peer;
     std::unique_ptr<TsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
-    TsGroup(int a, int b) : comm(a, b) {}
+    TsGroup(int a, int b, bool rs) : comm(a, b, rs) {}
 };
 
 // the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole

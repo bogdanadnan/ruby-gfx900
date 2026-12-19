@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(64 * BW) k_qs_v(const uint8_t * __restrict__ V
     }
 }
 
-// G9_PF_ATT (default 0 here until A/B on gfx900; upstream ac293c6 defaults 1): k_qs_e2 / k_qs_v2 in place of k_qs_e<11> /
+// G9_PF_ATT (default 1, as upstream ac293c6; wave 10 on two MI25s: pp4096 +1.6 %, pp16384 +3.5 %): k_qs_e2 / k_qs_v2 in place of k_qs_e<11> /
 // k_qs_v<4>. The same products, sums and order, so the same bits (with qwen35.hip's -ffp-contract=off on gfx900); only the
 // order of the loads and which lane does what differ. Floating point only: no dot4 anywhere here.
 // k_qs_e2: a lane holds one key as k_qs_e does, but reads its row a 64-byte line at a time (four 16-byte loads in a row, so

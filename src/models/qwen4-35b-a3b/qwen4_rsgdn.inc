@@ -1,5 +1,6 @@
 // qwen4_rsgdn.inc (included by qwen35.hip just before Qwen35::layer_gdn, inside namespace g9): the one-column GDN decode head
-// on the row split, its 128 state columns cut over P = 4 blocks (G9_RS_GDN_P4, default 0: layer_gdn's k_gdn_head as before).
+// on the row split, its 128 state columns cut over P = 4 blocks (G9_RS_GDN_P4, default 1; 0: layer_gdn's k_gdn_head as before).
+// Wave 10, two MI25s: g9-gen --mtp 0 decode 111.3 -> 113.1 tok/s (+1.6 %), check-n / graph check / KLD the same bits.
 // Port of upstream rs_gdn.inc's k_rsg_head (9f2f84d, 53c6d11, 0c9d74b, 52a3c42, fd0bc28 / f6160c8) without its exchange:
 //   - no J join: here G9_RS_KO cuts ssm_out by columns (rs_kcut), so each card's matvec reads its own heads' q8_1 rows and
 //     rs_ksum adds the partial outputs; there is no k_rs_join before ssm_out to fold in, and no TsComm sequence number is used;
@@ -24,7 +25,7 @@
 // changes per token. No spin waits: blocks never wait for each other, so residency does not matter.
 
 static bool rs_gdn_p4_on() {
-    static const bool on = getenv("G9_RS_GDN_P4") && atoi(getenv("G9_RS_GDN_P4")) != 0;
+    static const bool on = !getenv("G9_RS_GDN_P4") || atoi(getenv("G9_RS_GDN_P4")) != 0;
     return on;
 }
 constexpr int RSG_P = 4, RSG_H = 16, RSG_CNT = 64;   // blocks a head, heads a card, counter slots a layer

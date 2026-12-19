@@ -3,6 +3,8 @@
 // before, nothing below runs. Not G9_RS_MTP (tsplit.inc rs_mtp: the Q8_0 head's experts and attn_output cut by rows), which is
 // a separate choice and stays as it is. Port of upstream 4f85fcb's part 1 (rsm::Tag, k_rs_mtp_h); its part 2 (the head's experts)
 // is G9_RS_MTP here already.
+// Wave 10, two MI25s (G9_RS_P2P=2): MTP auto decode 205.0 -> 205.6 tok/s, within run-to-run noise; drafts bit-identical (same
+// accept histogram, check-n 8/8). Kept off: the exchange it skips is already cheap with P2P.
 //
 // ts_h sends rank 0's rows to rank 1 through TsComm::sum (k_ts_sum / k_ts_suml): an exchange at the start of every draft step,
 // so each card waits for the other before the step can start. When h is a row of the engine's own buffers
