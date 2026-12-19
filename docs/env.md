@@ -250,6 +250,11 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_GGUF_PARTS` | `1` | A Qwen4 file 1 whose other part (only the n-gram table) is not next to it still opens; the table is then looked for with `G9_PLE`. Any other missing part is an error. `0`: every part must be there, as 2.1.2. | Comparing with 2.1.2. | default |
 | `G9_LOAD_CHECK` | `1` | Checks at load for crafted or mismatched files: the n-gram table holds every row the model reads, at most 64 table heads, no zero head counts, `output.weight` as wide as the vocabulary, every matrix type has a decode and a prefill kernel (Qwen), an MTP head file's shapes match the model. A failed check stops the load with the reason. `0`: off, as 2.1.2. | Loading a file the checks refuse, to see what happens. | default |
 | `G9_FIT_QSA` | `1` | Qwen4: the VRAM fit counts the QSA attention partials (about 75 MB), which 2.1.2 left out. `0`: as 2.1.2. | Comparing with 2.1.2's fit lines. | default |
+| `G9_SPLIT_MIN_CTX` | `1` | g9-server, layer split (`G9_SPLIT`): a split whose most that fits is under 4096 tokens is refused, as one card refuses it. `0`: as 2.1.2 (a split started with 1024). | Comparing with 2.1.2. | default |
+| `G9_SPLIT_DFLASH_CHECK` | `1` | g9-server: `--dflash` with the layer split `G9_SPLIT` is refused at the fit check, before both cards load the model. `0`: as 2.1.2 (the constructor refused it after the load). | Comparing with 2.1.2. | default |
+| `G9_SPLIT_ZSYNC` | `1` | Layer split: clearing the recurrent state waits for both cards' streams first (`hipMemset` runs on the null stream, which does not wait for them). `0`: as 2.1.2. | A/B only. | default |
+| `G9_INK_CARDS` | `1` | g9-server, Inkling: `--cards N` (or `G9_CARDS=N`) runs it on card N; with several cards, on the first, with a note; a split variable is noted as unused. `0`: as 2.1.2 (card 0, the options ignored). | Inkling on a card other than 0. | default |
+| `G9_IMG_POS_CLEAR` | `1` | Qwen3.8-27B: an error inside an image chunk of a prompt clears the image positions, so later prompts do not take the failed chunk's M-RoPE positions. `0`: as 2.1.2. | A/B only. | default |
 
 ## Script variables (scripts/run.sh)
 
