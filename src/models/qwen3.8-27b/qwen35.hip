@@ -11,6 +11,7 @@
 #include "device.h"
 #include "g9_dot.h"
 #include "upload.h"
+#include "tsplit_cut.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
 #include <cstring>

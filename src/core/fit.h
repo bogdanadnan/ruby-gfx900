@@ -38,11 +38,17 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
 FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                      int lo, int hi, bool head);
 
+// rank `rank` (0: card a, with the head; 1: card b) of the tensor split G9_TSPLIT=a,b, without the card (free / total 0):
+// the half of each tensor the loader cuts (tsplit_cut.h), the rest whole, the half-width config's KV, state and buffers
+FitPlan fit_qwen_ts_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                        int rank);
+
 // one card of a layer split: trunk layers [lo, hi), head: the embeddings, output and MTP block; dev: the card (-1: current)
 FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                       int lo, int hi, bool head, int dev);
 
-// fit_ctx(fit_qwen(...)), or with G9_SPLIT=far,home[:K] both cards of the layer split (no K: picks the K that fits the
+// fit_ctx(fit_qwen(...)), with G9_TSPLIT=a,b the tensor split's two ranks (the card with the least room decides), or with
+// G9_SPLIT=far,home[:K] both cards of the layer split (no K: picks the K that fits the
 // most context and writes it back into G9_SPLIT for the model constructor)
 extern size_t fit_extra;   // VRAM fit_qwen_ctx keeps free on one card for what is loaded beside the model (the DFlash2 drafter)
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,

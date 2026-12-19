@@ -1,7 +1,8 @@
 // g9-loader-test [QWEN4_FILE1 [HEAD.gguf [WRONG_HEAD.gguf]]]: CPU only, no GPU. The GGUF loader against crafted files:
 // every truncation of a small file's header, random header corruption (each case in a child process, so a crash is a
 // FAIL with the input saved), split files with a missing part (G9_GGUF_PARTS), zero head counts (no SIGFPE), blk.<i>
-// names, the Qwen4 n-gram table row check, matrix types without a decode or prefill kernel (G9_LOAD_CHECK).
+// names, the Qwen4 n-gram table row check, matrix types without a decode or prefill kernel (G9_LOAD_CHECK), the fit check
+// under the tensor split (G9_TSPLIT).
 // With a Qwen4 file 1 (its n-gram table not beside it is fine): it opens, its config loads, every matrix has kernels;
 // HEAD must pass the MTP head check and WRONG_HEAD must fail it. Last line: "loader: N checks, all passed" or FAILs.
 #include "gguf_file.h"
@@ -11,6 +12,7 @@
 #include "mtp_head.h"
 #include "fit.h"
 #include "qwen35.h"
+#include "tsplit_cut.h"
 #include <functional>
 #include <algorithm>
 #include <cstdio>
@@ -270,6 +272,68 @@ int main(int argc, char ** argv) {
         check(!ckpt_split_host() && fit_ckpt_vram(1) == 6, "ckpt: an empty split variable is no split");
         for (const char * v : keep) unsetenv(v);
         for (auto & [k, v] : was) setenv(k.c_str(), v.c_str(), 1);
+    }
+
+    // ---- the fit check under the tensor split (G9_TSPLIT=a,b): each card sizes a half-width rank (tsplit_cut.h), the
+    // head on rank 0 only. 2.1.3 sized one card with the whole model, so Qwen3.8-27B Q6_K (20.6 GB) never fit two 16 GB cards.
+    // A Qwen3.8-27B-shaped dense model, two blocks (GDN, attention), q8_0 matrices.
+    {
+        QwenConfig c;
+        c.n_layer = c.n_layer_all = 2; c.is_recr = {true, false};
+        c.n_embd = 512; c.n_ff = 512; c.n_vocab = 1024;
+        c.n_head = 4; c.n_head_kv = 2; c.head_dim = 64;
+        c.ssm_conv = 4; c.ssm_inner = 256; c.ssm_state = 32; c.ssm_v_heads = 8; c.ssm_k_heads = 4;   // key_dim 128, conv_dim 512
+        const int E = c.n_embd, F = c.n_ff, CD = c.conv_dim();
+        const ggml_type Q = GGML_TYPE_Q8_0, R = GGML_TYPE_F32;
+        std::vector<T> ts = {{"token_embd.weight", Q, E, c.n_vocab, 1}, {"output.weight", Q, E, c.n_vocab, 1}, {"output_norm.weight", R, E, 1, 1}};
+        for (int il = 0; il < 2; ++il) {
+            const std::string b = "blk." + std::to_string(il) + ".";
+            for (const char * n : {"attn_norm.weight", "post_attention_norm.weight"}) ts.push_back({b + n, R, E, 1, 1});
+            ts.push_back({b + "ffn_gate.weight", Q, E, F, 1}); ts.push_back({b + "ffn_up.weight", Q, E, F, 1}); ts.push_back({b + "ffn_down.weight", Q, F, E, 1});
+            if (c.is_recr[il]) {
+                ts.push_back({b + "attn_qkv.weight", Q, E, CD, 1}); ts.push_back({b + "attn_gate.weight", Q, E, c.ssm_inner, 1});
+                ts.push_back({b + "ssm_conv1d.weight", R, c.ssm_conv, CD, 1});
+                ts.push_back({b + "ssm_beta.weight", Q, E, c.ssm_v_heads, 1}); ts.push_back({b + "ssm_alpha.weight", Q, E, c.ssm_v_heads, 1});
+                ts.push_back({b + "ssm_dt.bias", R, c.ssm_v_heads, 1, 1}); ts.push_back({b + "ssm_a", R, c.ssm_v_heads, 1, 1});
+                ts.push_back({b + "ssm_norm.weight", R, c.ssm_state, 1, 1}); ts.push_back({b + "ssm_out.weight", Q, c.ssm_inner, E, 1});
+            } else {
+                ts.push_back({b + "attn_q.weight", Q, E, 2 * c.n_head * c.head_dim, 1});
+                ts.push_back({b + "attn_k.weight", Q, E, c.n_head_kv * c.head_dim, 1}); ts.push_back({b + "attn_v.weight", Q, E, c.n_head_kv * c.head_dim, 1});
+                ts.push_back({b + "attn_output.weight", Q, c.n_head * c.head_dim, E, 1});
+                ts.push_back({b + "attn_q_norm.weight", R, c.head_dim, 1, 1}); ts.push_back({b + "attn_k_norm.weight", R, c.head_dim, 1, 1});
+            }
+        }
+        write_gguf(tmp("ts27.gguf"), "qwen35", ts);
+        try {
+            GGUFFile f; f.open(tmp("ts27.gguf"));
+            int cut = 0, cut_ok = 0;   // every tensor ts_slice cuts halves as Weights::load requires
+            for (auto & t : f.tensors()) {
+                const TensorSlice s = ts_slice(c, t);
+                if (s.dim < 0) continue;
+                ++cut;
+                cut_ok += s.dim <= 1 && s.chunk >= 2 && s.chunk % 2 == 0 && t.ne[s.dim] % s.chunk == 0 && (s.dim || (s.chunk / 2) % ggml_blck_size(t.type) == 0);
+            }
+            check(cut == 18 && cut_ok == cut, "fit, tensor split: the crafted model's 18 cut tensors all halve (" + std::to_string(cut_ok) + " of " + std::to_string(cut) + ")");
+            const FitPlan w = fit_qwen_est(f, c, false, false, 0, "", 0, c.n_layer, true);
+            const FitPlan h = fit_qwen_est(f, c, false, false, 0, "", 0, 0, true);   // the head alone: output.weight + output_norm
+            const FitPlan r0 = fit_qwen_ts_est(f, c, false, false, 0, "", 0), r1 = fit_qwen_ts_est(f, c, false, false, 0, "", 1);
+            const size_t norm = ((size_t) E * 4 + 255) / 256 * 256 + 256;
+            check(r0.weights - r1.weights == h.weights - norm, "fit, tensor split: rank 0 holds output.weight, rank 1 does not");
+            check(r1.weights < w.weights * 0.6 && r1.weights > w.weights * 0.4 && r0.weights < w.weights,
+                  "fit, tensor split: a rank holds about half the weights (" + std::to_string(r0.weights) + " / " + std::to_string(r1.weights) +
+                  " of " + std::to_string(w.weights) + ")");
+            check(r0.per_token * 2 == w.per_token && r1.per_token == r0.per_token && r0.per_token_all * 2 == w.per_token_all,
+                  "fit, tensor split: half the KV heads, half the KV cache a card");
+            check(r0.per_slot * 2 == w.per_slot && r0.fixed < w.fixed, "fit, tensor split: half the GDN state a card, smaller buffers");
+            // the bug: a card with room for a rank and 4096 tokens refused the model as a whole
+            FitPlan a = r0, whole = w;
+            a.free = whole.free = r0.need(4096, 1);
+            check(a.max_ctx(1) >= 4096 && whole.max_ctx(1) < 4096, "fit, tensor split: a card with room for its rank fits, the whole model's figure would not");
+            QwenConfig odd = c; odd.n_head_kv = 3;
+            bool threw = false;
+            try { fit_qwen_ts_est(f, odd, false, false, 0, "", 0); } catch (const std::exception &) { threw = true; }
+            check(threw, "fit, tensor split: an odd KV head count is refused, as the loader does");
+        } catch (const std::exception & e) { check(false, std::string("fit, tensor split: ") + e.what()); }
     }
 
     // ---- a real Qwen4 file 1 (CPU: header, config, kernels, MTP head match)

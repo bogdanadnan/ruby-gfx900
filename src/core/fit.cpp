@@ -1,6 +1,7 @@
 #include "fit.h"
 #include "device.h"
 #include "mv.h"
+#include "tsplit_cut.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -54,18 +55,27 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     return p;
 }
 
-FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                     int lo, int hi, bool head) {
+// ts_rank >= 0: rank ts_rank of the tensor split (G9_TSPLIT), c0 the whole model's config. A rank loads the half of each
+// tensor ts_slice cuts and the rest whole (rank 1: not the head, output.weight and an untied token_embd, which rank 0 holds),
+// and sizes its KV cache, state and buffers with the half-width ts_config, as Qwen35's constructor.
+static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                       int lo, int hi, bool head, int ts_rank) {
     FitPlan p;
+    const QwenConfig c = ts_rank >= 0 ? ts_config(c0) : c0;
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
     const bool tied = f.find("output.weight") == nullptr;
     for (auto & t : f.tensors()) {
         if (t.name == "token_embd.weight" && !tied) continue;
         if (t.name == "per_layer_token_embd.weight") continue;   // host mmap
+        if (ts_rank == 1 && (t.name == "output.weight" || t.name == "token_embd.weight")) continue;   // the head: rank 0
         const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
         if ((!load_mtp || !mtp_path.empty()) && il >= c.n_layer) continue;   // --mtp-file replaces a built-in head
         if (il >= 0 && il < c.n_layer ? (il < lo || il >= hi) : !head) continue;
+        if (ts_rank >= 0) {
+            const TensorSlice s = ts_slice(c0, t);
+            if (s.dim >= 0) { TensorInfo h = t; h.ne[s.dim] /= 2; p.weights += mat_bytes(h); continue; }
+        }
         p.weights += mat_bytes(t);
     }
     // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)
@@ -116,6 +126,16 @@ FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bo
     return p;
 }
 
+FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                     int lo, int hi, bool head) {
+    return fit_est(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, lo, hi, head, -1);
+}
+
+FitPlan fit_qwen_ts_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                        int rank) {
+    return fit_est(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, 0, c.n_layer, true, rank);
+}
+
 int ckpt_vram_per_slot(int n_slots) {
     const char * e = getenv("G9_CKPT_VRAM");
     if (e && *e) return std::max(0, atoi(e));
@@ -138,6 +158,36 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     {
         // row or tensor split: half the state is on the peer card, so CheckpointStore keeps every checkpoint in host RAM
         // (G9_SPLIT here comes with G9_TSPLIT: one card's branch, no checkpoints in VRAM either)
+        if (const char * ts = getenv("G9_TSPLIT"); ts && *ts && !(getenv("G9_RSPLIT") && *getenv("G9_RSPLIT"))) {
+            // tensor split (G9_TSPLIT=a,b): each card a half-width copy of the model, the head (output.weight) on card a only
+            // (tsplit.inc, tsplit_cut.h). 2.1.3 sized one card with the whole model and refused what fits on two.
+            int a = -1, b = -1, nd = 0;
+            G9_CK(hipGetDeviceCount(&nd));
+            if (sscanf(ts, "%d,%d", &a, &b) != 2 || a < 0 || b < 0 || a >= nd || b >= nd)
+                throw std::runtime_error(std::string("G9_TSPLIT=") + ts + ": want a,b with two of the " + std::to_string(nd) + " visible cards");
+            FitPlan pr[2];
+            for (int r = 0; r < 2; ++r) {
+                const int d = r ? b : a;
+                pr[r] = fit_qwen_ts_est(f, c, load_mtp, kv_q8, 0, mtp_path, r);
+                int prev = -1;
+                G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(d));
+                pr[r].free = device_free_bytes(); pr[r].total = device_total_bytes();
+                G9_CK(hipSetDevice(prev));
+            }
+            pr[0].weights += fit_extra;
+            FitPlan p = pr[0];
+            if (a == b) {   // both halves on one card (testing): the card holds both ranks
+                p.weights += pr[1].weights; p.fixed += pr[1].fixed; p.per_token += pr[1].per_token;
+                p.per_token_all += pr[1].per_token_all; p.per_slot += pr[1].per_slot;
+            } else {
+                for (int r = 0; r < 2; ++r)
+                    fprintf(stderr, "fit: tensor split: card %d (rank %d%s): weights %.1f GB, KV %.0f KiB a token, %.1f GB free (most that fits: --ctx %d)\n",
+                            r ? b : a, r, r ? "" : ", the head", gb(pr[r].weights), (pr[r].per_token + pr[r].per_token_all) / 1024.0, gb(pr[r].free),
+                            pr[r].max_ctx(n_slots));
+                if (pr[1].max_ctx(n_slots) < pr[0].max_ctx(n_slots)) p = pr[1];   // the card with the least room decides
+            }
+            return fit_ctx(p, n_ctx, ctx_given, n_slots, model_path);
+        }
         auto p = fit_qwen(f, c, load_mtp, kv_q8, ckpt_split_host() ? 0 : ckpt_per_slot, mtp_path);
         p.weights += fit_extra;
         if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) {   // row split: each card holds half the rows of the trunk's routed experts and of the head
