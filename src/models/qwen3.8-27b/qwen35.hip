@@ -2796,6 +2796,10 @@ void Qwen35::hop_x(const float * pend, int nt) {
 
 void Qwen35::zero_state(std::vector<DevBuf> & v) {
     if (!split_) { for (auto & b : v) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_)); return; }
+    // G9_SPLIT_ZSYNC (audit2-split finding 5, default 1): hipMemset runs on the null stream, which does not wait for the
+    // non-blocking streams: drain both cards first (reset() already did; bench_depth did not)
+    static const bool zsync = !getenv("G9_SPLIT_ZSYNC") || atoi(getenv("G9_SPLIT_ZSYNC")) != 0;
+    if (zsync) sync_both();
     for (size_t il = 0; il < v.size(); ++il)
         if (v[il].p) { DevScope ds(owner((int) il)); G9_CK(hipMemset(v[il].p, 0, v[il].n)); }
 }
