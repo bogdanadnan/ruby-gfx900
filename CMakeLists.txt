@@ -57,7 +57,8 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
           src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip
-          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip)
+          src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip
+          src/models/muse-glimmer/gl_w4.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
@@ -82,6 +83,8 @@ if (CMAKE_HIP_ARCHITECTURES MATCHES "gfx900")
 endif()
 # Glimmer: decode() and forward_n() columns must match bit for bit on every target (g9-gen --check-n)
 set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+# k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width
+set_source_files_properties(src/models/muse-glimmer/gl_w4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 if (G9_GFX900)
     target_compile_definitions(g9core PRIVATE G9_GFX900)
     set_source_files_properties(src/kernels/mv_gfx900.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fopenmp")   # -fopenmp: lm9_pack
@@ -188,7 +191,7 @@ if (G9_GLIMMER_TESTS)
     target_include_directories(test_glimmer_chat PRIVATE src/text ${LCPP}/vendor)
     set_target_properties(test_glimmer_chat PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_executable(test_dflash2 tests/test_dflash2.cpp)
-    target_include_directories(test_dflash2 BEFORE PRIVATE src/models/muse-glimmer)   # Glimmer's dflash2.h, not Qwen4's
+    # it includes ../src/models/muse-glimmer/dflash2.h by path: a bare "dflash2.h" would find Qwen4's (g9core's include order)
     target_link_libraries(test_dflash2 PRIVATE g9core)
     set_target_properties(test_dflash2 PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
     add_executable(test_glimmer_vision tests/test_glimmer_vision.cpp src/text/glimmer_vision.cpp)

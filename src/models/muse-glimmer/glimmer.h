@@ -18,6 +18,21 @@
 //     embedding rms norm is applied to every row as to token rows. embed_host() gives the token rows for merging.
 //   - forward_n up to NMAX = 24 columns (matvecs in launches of <= CMAX columns, mv_wide.inc's 5..8-column kernels) for
 //     MTP-free speculative verify: prompt lookup (g9-gen --lookup, G9_LOOKUP_STRIP in g9-server) or DFlash2 drafts.
+//
+// Wave 2A speed knobs (env, read at construction):
+//   G9_GL_W4=n (default 2)    forward_n / prefill heads / lm_head_raw of >= n columns run the Q4_K matvecs through k_gl_w4
+//                             (gl_w4.{h,hip}): the weights read once for up to 16 columns, the q8_1 products in packed int16
+//                             (v_pk_mad_i16, no v_dot4 on gfx900). Exact integer dot products, the float sums grouped
+//                             differently from mv_q8's (no bug: test_dflash2 [4]), so at n = 2 a verify column's logits are
+//                             not decode()'s bits, and 52 layers of q8_1 re-quantisation grow the last-bit gap to ~0.2 in the
+//                             logits. n = 1: decode runs every Q4_K product there too (no mv_q8_glu / mv_q8_pair), and since a
+//                             k_gl_w4 column's sum does not depend on the launch's width, forward_n == decode() bit for bit
+//                             again (g9-gen --check-n), at whatever decode speed k_gl_w4<1> has. 0: off (mv_q8 everywhere).
+//   G9_GL_VERIFY_GEMM=n (0)   forward_n of >= n columns through the prefill GEMM (fp16 dequant + rocBLAS) instead.
+//   G9_GL_GEMM_F16 (1)        set G9_GEMM_F16=1 (unless already set): fp16 products for every K (Glimmer's 6656 / 9984 are
+//                             past gemm.hip's 4096 default, which ran them at half rate in fp32).
+//   G9_GL_GEMM_OWNQ (1)       the prefill GEMM's dequantising stream on a hardware queue of its own (overlaps rocBLAS).
+//   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc).
 #pragma once
 #include <functional>
 #include <memory>
@@ -26,6 +41,7 @@
 #include "config.h"
 #include "gguf_file.h"
 #include "model.h"
+#include "gl_w4.h"
 
 namespace g9 {
 
@@ -122,10 +138,12 @@ private:
     const float * pass_head(int nt, int lm, float * host);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
     void upload_rows(const float * rows, int nt);
-    void layer(int il, int nt, int p0, bool gemm);
+    void layer(int il, int nt, int p0, bool gemm);   // gemm: the matmuls through gemm_ (attention: attn_pf past NMAX tokens)
     void attn_dec(int il, int nt, int p0);    // nt <= NMAX: split-K attention (decode / verify)
     void attn_pf(int il, int nt, int p0);     // prefill chunk: rocBLAS scores, windowed softmax
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
+    // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
+    bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
     void tap(int il, int nt);
     void swa_slide(int p0, int nt);           // before a pass: keep its window in the SWA buffers
     const DevMat & M(int il, const char * n) const;
@@ -163,6 +181,8 @@ private:
     size_t att_budget_ = 0;
     DevBuf lmq8_;                             // lm_head_raw: q8_1 rows of its input
     int lmq8_rows_ = 0;
+    DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
+    int w4min_ = 2, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM
     DevBuf amax_;                             // argmax / top-k scratch
     int * amax_h_ = nullptr;                  // pinned
     // taps

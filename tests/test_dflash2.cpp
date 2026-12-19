@@ -10,7 +10,13 @@
 //      graph: the grouped convolution (build_dflash2_conv), the small matvec (k_smv's sum order, BF16 and TQ1R), the two-pass top-k
 //      (k_topk1 / k_topk2), and the selector lattice + greedy walk (build_dflash2_selector + the dflash2 draft walk) on
 //      the file's real selector tables
-#include "dflash2.h"
+//   4. k_gl_w4's arithmetic (gl_w4.h, the kernel every Q4_K product of Glimmer's verify and of this drafter runs on) on
+//      the file's real Q4_K matrices: the shared helpers' nibble / scale / activation packing, with v_pk_mad_i16 emulated
+//      in 16-bit lanes, give exactly the integer dot products of an independent block_q4_K decode (itself checked against
+//      ggml's dequantize_row_q4_K); the kernel's float grouping vs an fp64 reference, beside mv_q8's ROW grouping
+// explicit paths: g9core's include directories list src/models/qwen4-35b-a3b (its own dflash2.h) before muse-glimmer
+#include "../src/models/muse-glimmer/dflash2.h"
+#include "../src/models/muse-glimmer/gl_w4.h"
 #include "model.h"
 #include "ggml.h"
 #include <algorithm>
@@ -245,24 +251,31 @@ static void test_conv(const GGUFFile & f) {
     CHECK(worst < 1e-5, "conv differs by %g", worst);
 }
 
-// 3b. small matvec: k_smv's arithmetic on the host (BF16 and TQ1R) vs a double-precision ggml-dequantised reference
-static std::vector<float> smv_host(const Dfl2Small & W, const float * x, int nt) {
+// 3b. small matvec: k_smv's arithmetic on the host (BF16 and TQ1R) vs a double-precision ggml-dequantised reference.
+// nbk: the split's slice (smv_split; 0: none): each slice's lanes and butterfly, then k_smv_sum's sum of the slices in order
+static std::vector<float> smv_host(const Dfl2Small & W, const float * x, int nt, int nbk = 0) {
     const int nb = (int) (W.K / TQ1_QK);
+    if (nbk <= 0) nbk = nb;
     std::vector<float> out((size_t) nt * W.N);
     for (int64_t n = 0; n < W.N; ++n)
         for (int t = 0; t < nt; ++t) {
-            float lane[8] = {};
-            for (int b = 0; b < nb; ++b)
-                for (int s = 0; s < 8; ++s) {
-                    const float * xs = x + (size_t) t * W.K + (size_t) b * TQ1_QK + 32 * s;
-                    if (W.type == GGML_TYPE_TQ1_0) {
-                        const uint32_t * c = W.codes.data() + ((size_t) n * nb + b) * TQ1R_WORDS + 2 * s;
-                        lane[s] += W.d[(size_t) n * nb + b] * tq1r_dot32(c[0], c[1], xs);
-                    } else lane[s] += bf16_dot32(W.bf.data() + (size_t) n * W.K + (size_t) b * TQ1_QK + 32 * s, xs);
-                }
-            // the kernel's butterfly over 8 lanes (xor 1, 2, 4): every lane ends with the same sum
-            const float a = lane[0] + lane[1], b = lane[2] + lane[3], c = lane[4] + lane[5], d = lane[6] + lane[7];
-            out[(size_t) t * W.N + n] = (a + b) + (c + d);
+            float tot = 0.0f;
+            for (int b0 = 0; b0 < nb; b0 += nbk) {
+                float lane[8] = {};
+                for (int b = b0; b < std::min(nb, b0 + nbk); ++b)
+                    for (int s = 0; s < 8; ++s) {
+                        const float * xs = x + (size_t) t * W.K + (size_t) b * TQ1_QK + 32 * s;
+                        if (W.type == GGML_TYPE_TQ1_0) {
+                            const uint32_t * c = W.codes.data() + ((size_t) n * nb + b) * TQ1R_WORDS + 2 * s;
+                            lane[s] += W.d[(size_t) n * nb + b] * tq1r_dot32(c[0], c[1], xs);
+                        } else lane[s] += bf16_dot32(W.bf.data() + (size_t) n * W.K + (size_t) b * TQ1_QK + 32 * s, xs);
+                    }
+                // the kernel's butterfly over 8 lanes (xor 1, 2, 4): every lane ends with the same sum
+                const float a = lane[0] + lane[1], b = lane[2] + lane[3], c = lane[4] + lane[5], d = lane[6] + lane[7];
+                const float sl = (a + b) + (c + d);
+                tot = b0 == 0 ? sl : tot + sl;
+            }
+            out[(size_t) t * W.N + n] = tot;
         }
     return out;
 }
@@ -272,22 +285,28 @@ static void check_smv(const char * label, const Dfl2Small & W, const std::vector
     const int nt = T;
     std::vector<float> x((size_t) nt * W.K);
     for (auto & v : x) v = nd(rng);
-    const auto got = smv_host(W, x.data(), nt);
-    double maxrel = 0, maxabs = 0;
-    for (int64_t n = 0; n < W.N; ++n)
-        for (int tt = 0; tt < nt; ++tt) {
-            double s = 0, sa = 0;
-            for (int64_t k = 0; k < W.K; ++k) {
-                const double p = (double) deq[(size_t) n * W.K + k] * x[(size_t) tt * W.K + k];
-                s += p; sa += std::fabs(p);
+    int nbk = 0;
+    const int ks = smv_split(W.N, (int) (W.K / TQ1_QK), 0, nbk);
+    for (int split = 0; split < 2; ++split) {   // one pass, then the split the drafter launches
+        const auto got = smv_host(W, x.data(), nt, split ? nbk : 0);
+        double maxrel = 0, maxabs = 0;
+        for (int64_t n = 0; n < W.N; ++n)
+            for (int tt = 0; tt < nt; ++tt) {
+                double s = 0, sa = 0;
+                for (int64_t k = 0; k < W.K; ++k) {
+                    const double p = (double) deq[(size_t) n * W.K + k] * x[(size_t) tt * W.K + k];
+                    s += p; sa += std::fabs(p);
+                }
+                const double e = std::fabs(got[(size_t) tt * W.N + n] - s);
+                maxabs = std::max(maxabs, e);
+                maxrel = std::max(maxrel, e / (sa + 1e-30));
             }
-            const double e = std::fabs(got[(size_t) tt * W.N + n] - s);
-            maxabs = std::max(maxabs, e);
-            maxrel = std::max(maxrel, e / (sa + 1e-30));
-        }
-    printf("  %-36s %-5s [%lld x %lld] x 16 columns: max |err| %.3g, max |err| / sum|terms| %.3g\n", label, type_name(W.type), (long long) W.K,
-           (long long) W.N, maxabs, maxrel);
-    CHECK(maxrel < 1e-5, "%s: relative error %g", label, maxrel);
+        char sp[32];
+        snprintf(sp, sizeof sp, split ? "%d slices" : "one pass", ks);
+        printf("  %-36s %-5s [%lld x %lld] x 16 columns, %-9s: max |err| %.3g, max |err| / sum|terms| %.3g\n", label, type_name(W.type), (long long) W.K,
+               (long long) W.N, sp, maxabs, maxrel);
+        CHECK(maxrel < 1e-5, "%s (%s): relative error %g", label, sp, maxrel);
+    }
 }
 
 static void test_smv(const GGUFFile & f, const DFlash2Host & h) {
@@ -497,6 +516,205 @@ static void test_ring() {
     printf("  ok\n");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// 4. k_gl_w4 arithmetic
+
+namespace w4t {
+struct Q8 { float d; int8_t q[32]; };
+// gl_q8_store / quantize_q8_1's numbers
+static void quant(const float * x, int K, Q8 * y) {
+    for (int b = 0; b < K / 32; ++b) {
+        float amax = 0;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[32 * b + i]));
+        const float d = amax / 127.0f;
+        y[b].d = d;
+        for (int i = 0; i < 32; ++i) y[b].q[i] = amax == 0.0f ? 0 : (int8_t) std::round(x[32 * b + i] / d);
+    }
+}
+// block_q4_K decoded from ggml's struct definition, without gl_w4.h: weight i of a superblock is sub-block i / 32;
+// 64-weight chunk j = i / 64 is qs[32 j ..], the low nibbles the first 32 weights, the high nibbles the next 32
+static void ref_scale_min(const uint8_t * sc12, int j, int & s, int & m) {
+    if (j < 4) { s = sc12[j] & 63; m = sc12[j + 4] & 63; }
+    else { s = (sc12[j + 4] & 0xF) | ((sc12[j - 4] >> 6) << 4); m = (sc12[j + 4] >> 4) | ((sc12[j] >> 6) << 4); }
+}
+static int ref_nib(const uint8_t * blk, int i) {
+    const int j = i / 64, l = i % 64;
+    const uint8_t b = blk[16 + 32 * j + (l % 32)];
+    return l < 32 ? b & 15 : b >> 4;
+}
+static float h2f(const uint8_t * p) { uint16_t h; memcpy(&h, p, 2); return ggml_fp16_to_fp32(h); }
+// gl_dot16 on the host: v_pk_mul_lo_u16 then v_pk_mad_i16 (16-bit lanes, wrapping), halves sign-extended and added
+static int pk_dot(const uint32_t (&w)[16], const uint32_t * y) {
+    uint16_t lo = 0, hi = 0;
+    for (int k = 0; k < 16; ++k) {
+        lo = (uint16_t) (lo + (uint16_t) ((w[k] & 0xFFFFu) * (y[k] & 0xFFFFu)));
+        hi = (uint16_t) (hi + (uint16_t) ((w[k] >> 16) * (y[k] >> 16)));
+    }
+    return (int) (int16_t) lo + (int) (int16_t) hi;
+}
+} // namespace w4t
+
+static void test_w4(const GGUFFile & f) {
+#pragma clang fp contract(off)
+    using namespace w4t;
+    printf("[4] k_gl_w4 arithmetic (gl_w4.h) on the file's Q4_K matrices: exact integer dots, float grouping vs fp64\n");
+    const ggml_type_traits * tr = ggml_get_type_traits(GGML_TYPE_Q4_K);
+    std::mt19937 rng(1234);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> ud(0.0f, 1.0f);
+    constexpr int NC = 4, NR = 384;   // columns, rows sampled a matrix
+    const char * names[] = {"fc.weight", "blk.0.attn_q.weight", "blk.2.attn_output.weight", "blk.4.ffn_down.weight"};
+    for (const char * nm : names) {
+        const TensorInfo * t = nullptr;
+        for (const TensorInfo & u : f.tensors()) if (u.name == nm) t = &u;
+        CHECK(t && t->type == GGML_TYPE_Q4_K, "%s: a Q4_K tensor", nm);
+        if (!t || t->type != GGML_TYPE_Q4_K) continue;
+        const int64_t K = t->ne[0], N = t->ne[1], nsb = K / 256, rowb = nsb * 144;
+        CHECK(K % 256 == 0, "%s: whole superblocks", nm);
+        DevMat dm{v4_layout(GGML_TYPE_Q4_K, K, N, 1), nullptr};
+        CHECK(gl_w4_ok(dm), "%s: gl_w4_ok on the drafter's v4 upload layout", nm);
+        // activations like hidden states: unit normal with a few large channels
+        std::vector<float> x((size_t) NC * K);
+        for (auto & v : x) v = nd(rng) * (ud(rng) < 0.01f ? 20.0f : 1.0f);
+        std::vector<Q8> y((size_t) NC * K / 32);
+        for (int c = 0; c < NC; ++c) quant(x.data() + (size_t) c * K, (int) K, y.data() + (size_t) c * K / 32);
+        // the activation records (k_gl_w4y): 16 words a block and column, the sum of the int8s
+        std::vector<uint32_t> rec((size_t) NC * K / 32 * 16);
+        std::vector<int> qsum((size_t) NC * K / 32);
+        for (size_t b = 0; b < qsum.size(); ++b) {
+            for (int w = 0; w < 16; ++w) rec[b * 16 + w] = glw4::rec_word(y[b].q, w);
+            int sq = 0;
+            for (int k = 0; k < 32; ++k) sq += y[b].q[k];
+            qsum[b] = sq;
+        }
+        const uint8_t * W = (const uint8_t *) f.data(*t);
+        size_t deq_bad = 0, sm_bad = 0, int_bad = 0;
+        double w4_rel = 0, row_rel = 0, w4_row = 0, max_out = 0, w4_abs = 0;
+        std::vector<float> deq(256);
+        for (int ir = 0; ir < NR; ++ir) {
+            const int64_t row = (int64_t) ir * (N - 1) / (NR - 1);
+            const uint8_t * rp = W + row * rowb;
+            float red[NC][8] = {};
+            double ex[NC] = {}, mag[NC] = {};
+            float rw[NC] = {};
+            for (int64_t sbk = 0; sbk < nsb; ++sbk) {
+                const uint8_t * blk = rp + sbk * 144;
+                uint32_t r[36];
+                memcpy(r, blk, 144);
+                const float d = h2f(blk), dmin = h2f(blk + 2);
+                if (ir % 64 == 0 && sbk < 8) {   // the reference decode vs ggml's
+                    tr->to_float(blk, deq.data(), 256);
+                    for (int i = 0; i < 256; ++i) {
+                        int s, m;
+                        ref_scale_min(blk + 4, i / 32, s, m);
+                        const float d1 = d * (float) s, m1 = dmin * (float) m;
+                        // ggml's build may contract d1 q - m1 into an fma: a last-bit tolerance (a wrong nibble or scale is >= d1)
+                        deq_bad += std::fabs(d1 * (float) ref_nib(blk, i) - m1 - deq[i]) > 1e-6f * (std::fabs(d1) * 15 + std::fabs(m1));
+                    }
+                }
+                const int wv = (int) (sbk % 8);
+                for (int sb = 0; sb < 8; ++sb) {
+                    int sc, mm, rs, rm;
+                    glw4::scale_min(r, sb, sc, mm);
+                    ref_scale_min(blk + 4, sb, rs, rm);
+                    sm_bad += sc != rs || mm != rm;
+                    uint32_t wq[16];
+                    glw4::unpack(r, sb, wq);
+                    const float dsc = d * (float) sc, dmm = dmin * (float) mm;
+                    for (int c = 0; c < NC; ++c) {
+                        const size_t b = (size_t) c * K / 32 + sbk * 8 + sb;
+                        const Q8 & q = y[b];
+                        int ref = 0;
+                        for (int k = 0; k < 32; ++k) ref += ref_nib(blk, 32 * sb + k) * q.q[k];
+                        const int dot = pk_dot(wq, &rec[b * 16]);
+                        int_bad += dot != ref;
+                        // k_gl_w4's float steps (this wave's accumulator)
+                        const float d8s = q.d * (float) qsum[b];
+                        red[c][wv] = std::fma(q.d * dsc, (float) dot, red[c][wv]);
+                        red[c][wv] = std::fma(-d8s, dmm, red[c][wv]);
+                        // fp64: ggml's d8 (d sc dot - dmin m sum q), every factor as stored
+                        const double td = (double) q.d * (double) d * sc * ref, tm = (double) q.d * (double) dmin * mm * qsum[b];
+                        ex[c] += td - tm;
+                        mag[c] += std::fabs(td) + std::fabs(tm);
+                        // mv_q8's ROW grouping (fin_k: 16-weight halves, d8 (d (sc ia) - dmin (m xa))), summed in order
+                        for (int h = 0; h < 2; ++h) {
+                            int ia = 0, xa = 0;
+                            for (int k = 16 * h; k < 16 * h + 16; ++k) { ia += ref_nib(blk, 32 * sb + k) * q.q[k]; xa += q.q[k]; }
+                            rw[c] += q.d * (d * (float) (sc * ia) - dmin * (float) (mm * xa));
+                        }
+                    }
+                }
+            }
+            for (int c = 0; c < NC; ++c) {
+                float s = 0;
+                for (int v = 0; v < 8; ++v) s += red[c][v];
+                const double m = std::max(mag[c], 1e-30);
+                w4_rel = std::max(w4_rel, std::fabs(s - ex[c]) / m);
+                row_rel = std::max(row_rel, std::fabs(rw[c] - ex[c]) / m);
+                w4_abs = std::max(w4_abs, std::fabs(s - ex[c]));
+                w4_row = std::max(w4_row, (double) std::fabs(s - rw[c]));
+                max_out = std::max(max_out, std::fabs(ex[c]));
+            }
+        }
+        printf("  %-26s K %6lld N %5lld: %d rows x %d cols; ints exact (%zu bad), |w4 - fp64| <= %.2e (%.2e of sum |terms|), "
+               "ROW order %.2e of sum |terms|; |w4 - ROW| <= %.2e, max |out| %.2f\n",
+               nm, (long long) K, (long long) N, NR, NC, int_bad, w4_abs, w4_rel, row_rel, w4_row, max_out);
+        CHECK(deq_bad == 0, "%s: reference decode differs from dequantize_row_q4_K on %zu weights", nm, deq_bad);
+        CHECK(sm_bad == 0, "%s: glw4::scale_min differs from get_scale_min_k4 %zu times", nm, sm_bad);
+        CHECK(int_bad == 0, "%s: k_gl_w4's integer dot differs %zu times", nm, int_bad);
+        CHECK(w4_rel < 4e-6 && row_rel < 4e-6, "%s: float error %.2e / %.2e of sum |terms| (fp32 rounding is ~1e-7)", nm, w4_rel, row_rel);
+    }
+    // the activation record order against the kernel's pair order, on every int8 pair (no file needed)
+    size_t bad = 0;
+    for (int a = -128; a < 128; ++a)
+        for (int b = -128; b < 128; ++b) {
+            int8_t q[32];
+            for (int k = 0; k < 32; ++k) q[k] = (int8_t) (k % 4 < 2 ? a : b);
+            const uint32_t w = glw4::rec_word(q, 0);
+            bad += (int16_t) (w & 0xFFFF) != a || (int16_t) (w >> 16) != b;
+        }
+    CHECK(bad == 0, "rec_word: (q[4c + o], q[4c + o + 2]) as int16, %zu bad", bad);
+    // 16 products of 15 x -128 (an int8 extreme the q8_1 rounding never makes) still fit: 16-bit lanes are exact
+    uint32_t wq[16], yy[16];
+    for (int k = 0; k < 16; ++k) { wq[k] = 0x000F000Fu; yy[k] = (uint32_t) (uint16_t) -127 | (uint32_t) (uint16_t) 127 << 16; }
+    CHECK(pk_dot(wq, yy) == 0 && 16 * 15 * 127 < 32768, "the int16 lanes hold 16 products");
+    printf("  ok\n");
+}
+
+// 3f. launch plans: mmqk_pk items (the Q4_K products) and k_smv's split
+static void test_plans() {
+    printf("[3f] launch plans: packed Q4_K items, small matvec split\n");
+    bool ok = true;
+    for (int nt = 1; nt <= ING && ok; ++nt) {
+        int it[2 * (ING / 16)] = {};
+        const int n = pk_items(nt, it);
+        int cover = 0;
+        ok = n == (nt + 15) / 16;
+        for (int i = 0; i < n && ok; ++i) {
+            const int nr = it[2 * i] >> 16, r0 = it[2 * i + 1];
+            ok = (it[2 * i] & 0xFFFF) == 0 && r0 == cover && nr % 8 == 0 && nr >= 8 && nr <= 16 && r0 + nr <= ING;
+            cover = r0 + std::min(nr, 16);
+        }
+        ok = ok && cover >= nt && cover - nt < 8;
+        if (!ok) printf("  pk_items(%d) wrong\n", nt);
+    }
+    CHECK(ok, "pk_items: each row once, items of 8 / 16 rows, pad < 8 and inside ING");
+    int it16[8];
+    CHECK(pk_items(T, it16) == 1 && it16[0] >> 16 == 16 && it16[1] == 0, "a draft's 16 rows are one item: one pass over each weight");
+    for (int64_t N : {(int64_t) NPROJ, (int64_t) RK, (int64_t) 32})
+        for (int want : {0, 1, 2, 5, 13, 26, 100}) {
+            const int nb = E / 256;
+            int nbk = -1;
+            const int ks = smv_split(N, nb, want, nbk);
+            const bool cov = nbk >= 1 && (ks - 1) * nbk < nb && ks * nbk >= nb && ks >= 1 && ks <= nb;
+            const bool lim = want <= 0 ? ks * (N / 32) >= std::min<int64_t>(192, (N / 32) * nb) || ks == nb : ks <= want;
+            CHECK(cov && lim, "smv_split(%lld, %d, want %d) = %d slices of %d", (long long) N, nb, want, ks, nbk);
+        }
+    int nbk = 0;
+    CHECK(smv_split(NPROJ, E / 256, 1, nbk) == 1 && nbk == E / 256, "G9_DFL_SMV_KS=1: one pass");
+    printf("  ok\n");
+}
+
 int main(int argc, char ** argv) {
     const std::string path = argc > 1 ? argv[1] : "/mnt/nvme/models/muse-glimmer-1.5/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf";
     printf("test_dflash2: %s\n", path.c_str());
@@ -512,6 +730,8 @@ int main(int argc, char ** argv) {
         test_topk((int) spec.n_vocab);
         test_selector(f, h, spec);
         test_ring();
+        test_plans();
+        test_w4(f);
     } catch (const std::exception & e) {
         printf("  FAIL exception: %s\n", e.what());
         ++g_fail;

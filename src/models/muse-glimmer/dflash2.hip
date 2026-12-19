@@ -5,7 +5,10 @@
 #include "dflash2.h"
 #include <hip/hip_fp16.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include "gemm.h"
@@ -417,19 +420,24 @@ __global__ void __launch_bounds__(128) k_merge(const float * __restrict__ part, 
     q8_lane(o / l, q + (size_t) r * (NH * HD / 32), h * HD + d);
 }
 
-// small-matrix matvec of up to 16 fp32 columns: out[t][n] (ldo floats apart) = sum_k W[n][k] x[t][k]. grid N / 32, 256
-// threads = 32 rows x 8 lanes; a lane owns 32 of each 256 weights (TQ1R: two code dwords and the block scale; BF16: 64
+// small-matrix matvec of up to 16 fp32 columns: out[t][n] (ldo floats apart) = sum_k W[n][k] x[t][k]. grid (N / 32, KS),
+// 256 threads = 32 rows x 8 lanes; a lane owns 32 of each 256 weights (TQ1R: two code dwords and the block scale; BF16: 64
 // bytes of its row) and all 16 columns; x tiles through LDS. Per lane: sum of 32 in j order (x scale), blocks in order,
-// then the 8 lanes by xor 1, 2, 4.
+// then the 8 lanes by xor 1, 2, 4. Split K (KS > 1): blockIdx.y takes blocks [y nbk, y nbk + nbk) and writes its sums
+// ps floats after the previous slice's (k_smv_sum adds the slices in order). The conv projections are 1664 rows (52
+// blocks of 32 rows) and selector_hidden 256 (8 blocks): one block a CU at most, 26 dependent 256-weight steps each.
 template <bool TQ>
 __global__ void __launch_bounds__(256) k_smv(const uint32_t * __restrict__ codes, const float * __restrict__ dsc, const uint16_t * __restrict__ bf,
-                                             int nb, const float * __restrict__ x, int64_t ldx, int nt, float * __restrict__ out, int64_t ldo) {
+                                             int nb, int nbk, const float * __restrict__ x, int64_t ldx, int nt, float * __restrict__ out,
+                                             int64_t ldo, int64_t ps) {
     __shared__ float xs[T][8][33];
     const int tid = threadIdx.x, s = tid & 7, row = blockIdx.x * 32 + (tid >> 3);
+    const int b0 = blockIdx.y * nbk, b1 = min(nb, b0 + nbk);
+    out += blockIdx.y * ps;
     float acc[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-    for (int b = 0; b < nb; ++b) {
+    for (int b = b0; b < b1; ++b) {
         __syncthreads();
 #pragma unroll
         for (int t = 0; t < T; ++t) xs[t][tid >> 5][tid & 31] = t < nt ? x[(size_t) t * ldx + (size_t) b * TQ1_QK + tid] : 0.0f;
@@ -457,6 +465,14 @@ __global__ void __launch_bounds__(256) k_smv(const uint32_t * __restrict__ codes
 #pragma unroll
     for (int t = 0; t < T; ++t)
         if (t % 8 == s && t < nt) out[(size_t) t * ldo + row] = acc[t];
+}
+// out[t][n] (ldo apart) = the ks slices' partials [k][T][N], added in slice order. grid (N / 256 rounded up, nt)
+__global__ void __launch_bounds__(256) k_smv_sum(const float * __restrict__ part, int ks, int N, float * __restrict__ out, int64_t ldo) {
+    const int n = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;
+    if (n >= N) return;
+    float s = 0.0f;
+    for (int k = 0; k < ks; ++k) s += part[((size_t) k * T + t) * N + n];
+    out[(size_t) t * ldo + n] = s;
 }
 
 // top-k, pass 1: grid (NSEG, rows). The TOP best (value after the logit transform, then id) of a segment of a row
@@ -528,10 +544,106 @@ __global__ void __launch_bounds__(256) k_lattice(const int * __restrict__ cid, c
     if (e < TOP) lat[i].id[e] = cid[i * TOP + e];
 }
 
+// k_smv's split (smv_split; G9_DFL_SMV_KS=n: at most n slices, 1: no split)
+static int smv_ks(int64_t N, int nb, int & nbk) {
+    static const int env = getenv("G9_DFL_SMV_KS") ? atoi(getenv("G9_DFL_SMV_KS")) : 0;
+    return smv_split(N, nb, env, nbk);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------------------------------------------------
+// G9_DFL_PROF: events between the kernels of a draft / an ingest, read after the draft's stream sync
+
+struct DFlash2Drafter::Prof {
+    enum { MM, SMV, ATTN, MISC, SELH, LMH, TOPK, LAT, COPY, FC, KV, ST, NCAT };
+    int every = 16;
+    std::vector<hipEvent_t> ev;   // a pool, used in order
+    std::vector<int> cat;         // cat[i]: what ran between events i - 1 and i (-1: event i starts a sequence)
+    int used = 0;
+    double ms[NCAT] = {}, host_q = 0, wall = 0;
+    long drafts = 0, ingests = 0, ing_rows = 0;
+    std::chrono::steady_clock::time_point tq;
+    ~Prof() { for (hipEvent_t e : ev) (void) hipEventDestroy(e); }
+    void mark(int c, hipStream_t s) {
+        if (used == (int) ev.size()) {
+            hipEvent_t e;
+            G9_CK(hipEventCreate(&e));
+            ev.push_back(e); cat.push_back(-1);
+        }
+        cat[used] = c;
+        G9_CK(hipEventRecord(ev[used], s));
+        ++used;
+    }
+    void resolve() {   // every event recorded so far has completed
+        for (int i = 1; i < used; ++i)
+            if (cat[i] >= 0) {
+                float t = 0;
+                G9_CK(hipEventElapsedTime(&t, ev[i - 1], ev[i]));
+                ms[cat[i]] += t;
+            }
+        used = 0;
+    }
+    void print() {
+        const double d = drafts ? (double) drafts : 1.0, g = ingests ? (double) ingests : 1.0;
+        const double layers = (ms[MM] + ms[SMV] + ms[ATTN] + ms[MISC]) / d, sel = (ms[SELH] + ms[LAT]) / d;
+        const double gpu = layers + sel + (ms[LMH] + ms[TOPK] + ms[COPY]) / d;
+        fprintf(stderr, "dflash2 prof: %ld drafts: GPU %.2f ms a draft = layers_ms %.2f (q4k %.2f, conv_proj %.2f, attn %.2f, other %.2f) + "
+                        "lm_head_ms %.2f + topk_ms %.2f + selector_ms %.2f (hidden %.2f, lattice %.2f) + readback %.2f; host: queueing %.2f ms, "
+                        "queue to walk %.2f ms | %ld ingests of %.1f rows: %.2f ms each = fc_ms %.2f + kv_ms %.2f + ring_ms %.2f\n",
+                drafts, gpu, layers, ms[MM] / d, ms[SMV] / d, ms[ATTN] / d, ms[MISC] / d, ms[LMH] / d, ms[TOPK] / d, sel, ms[SELH] / d, ms[LAT] / d,
+                ms[COPY] / d, host_q / d, wall / d, ingests, ingests ? (double) ing_rows / g : 0.0, (ms[FC] + ms[KV] + ms[ST]) / g, ms[FC] / g,
+                ms[KV] / g, ms[ST] / g);
+        for (double & x : ms) x = 0;
+        host_q = wall = 0;
+        drafts = ingests = ing_rows = 0;
+    }
+};
+
+void DFlash2Drafter::pmark(int cat) {
+    if (!prof_) return;
+    if (cat < 0 && prof_->used >= 2048) {   // a long prefill's ingests: read what is there (profiling only)
+        G9_CK(hipStreamSynchronize(st_));
+        prof_->resolve();
+    }
+    prof_->mark(cat, st_);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // the drafter
+
+void DFlash2Drafter::load_q4k(const GGUFFile & f) {
+    // v4 whatever pick_layout says (it puts most of these shapes in ROW): the packed 16-column kernel (mmqk_pk_items) and
+    // mv_q8's two-column Q4_K kernel (mv_q4kn) both read v4 only
+    std::vector<std::pair<const TensorInfo *, V4Layout>> ql;
+    size_t total = 0, stage = 0;
+    for (const TensorInfo & t : f.tensors()) {
+        if (t.type != GGML_TYPE_Q4_K) continue;
+        if (t.ne[2] * t.ne[3] != 1) throw std::runtime_error("dflash2: " + t.name + " is not one matrix");
+        const V4Layout L = v4_layout(t.type, t.ne[0], t.ne[1], 1);
+        ql.push_back({&t, L});
+        total += (L.bytes + 255) / 256 * 256 + 256;   // slack, as Weights::load: kernels may read past a partial superblock
+        stage = std::max(stage, L.bytes);
+    }
+    q4_.alloc(total);
+    uint8_t * h = nullptr;
+    G9_CK(hipHostMalloc((void **) &h, stage, hipHostMallocDefault));
+    size_t off = 0;
+    try {
+        for (auto & q : ql) {
+            memset(h, 0, q.second.bytes);
+            v4_pack(q.second, f.data(*q.first), h);
+            uint8_t * d = q4_.as<uint8_t>() + off;
+            G9_CK(hipMemcpy(d, h, q.second.bytes, hipMemcpyHostToDevice));
+            qm_[q.first->name] = DevMat{q.second, d};
+            off += (q.second.bytes + 255) / 256 * 256 + 256;
+        }
+    } catch (...) {
+        (void) hipHostFree(h);
+        throw;
+    }
+    G9_CK(hipHostFree(h));
+}
 
 DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash2Target target, hipStream_t st, Opts o)
     : tgt_(std::move(target)), opt_(o), st_(st) {
@@ -549,9 +661,13 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
     cap_post_ = spec_.softcap_post ? cap : 0.0f;
     opt_.n_max = std::max(1, std::min(opt_.n_max, P));
 
+    // the F32 norm vectors through Weights; the Q4_K matrices in v4 (load_q4k); the BF16 / TQ1_0 small matrices and selector
+    // tables only in the forms their kernels read (below). Weights::load would make an fp32 copy of every BF16 tensor it is
+    // given (the 2 selector tables alone: 2 x 207 MB), none of which a kernel reads
     w_ = std::make_unique<Weights>();
-    w_->load(f, [](const TensorInfo & t) { return t.type == GGML_TYPE_Q4_K; },
-             [](const TensorInfo & t) { return t.type == GGML_TYPE_TQ1_0 || t.name.find("conv_base") != std::string::npos; }, false);
+    w_->load(f, [](const TensorInfo &) { return false; },
+             [](const TensorInfo & t) { return t.type != GGML_TYPE_F32 || t.name.find("conv_base") != std::string::npos; }, false);
+    load_q4k(f);
     size_t tb = 0;
     for (auto & kv : h.small) tb += kv.second.bytes() + 768;
     sm_arena_.alloc(tb);
@@ -587,14 +703,47 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
     logits_.alloc((size_t) P * n_vocab * 4);
     cand_.alloc((size_t) P * NSEG * TOP * 4 * 2); cval_.alloc((size_t) P * NSEG * TOP * 4 * 2);
     lat_.alloc((size_t) P * sizeof(LatticeRow)); gate_.alloc((size_t) T * RK * 4);
+    {   // mmqk_pk items for nt = 1 .. ING rows: ceil(nt / 16) items (matrix 0 | rows << 16, first row), the rows of each
+        // rounded up to 8 (the kernel's step: up to 7 pad rows are read and written, inside every buffer mvq is given)
+        static_assert(ING % 16 == 0, "ING");
+        constexpr int SL = ING / 16;
+        std::vector<int> it((size_t) ING * SL * 2, 0);
+        for (int nt = 1; nt <= ING; ++nt) pk_items(nt, it.data() + (size_t) (nt - 1) * SL * 2);
+        items_.alloc(it.size() * 4);
+        G9_CK(hipMemcpy(items_.p, it.data(), it.size() * 4, hipMemcpyHostToDevice));
+        pk_ = !(getenv("G9_DFL_PK") && atoi(getenv("G9_DFL_PK")) == 0);
+        for (auto & kv : qm_) pk_ = pk_ && mmqk_pk_cols(kv.second) >= 16;
+        // k_gl_w4 (Glimmer's own Q4_K kernel, gl_w4.h): 3.1x mmqk_pk_items' GB/s on these shapes (G9_DFL_PROF: the 5 layers'
+        // 1.34 GB took 32.2 ms there, the target's 0.76 GB head 5.9 ms on k_gl_w4). G9_DFL_W4=0: back to mmqk_pk_items / mv_q8
+        w4_ = !(getenv("G9_DFL_W4") && atoi(getenv("G9_DFL_W4")) == 0);
+        for (auto & kv : qm_) w4_ = w4_ && gl_w4_ok(kv.second);
+        if (w4_) w4y_.alloc(gl_w4_rec_bytes(TW, GLW4_NT));   // the widest K (fc): never grown on the drafter's stream
+    }
+    {
+        size_t pb = 256;
+        for (auto & kv : sm_) {
+            int nbk = 0;
+            const int ks = smv_ks(kv.second.N, (int) (kv.second.K / TQ1_QK), nbk);
+            if (ks > 1) pb = std::max(pb, (size_t) ks * T * kv.second.N * 4);
+        }
+        smvp_.alloc(pb);
+    }
+    if (const char * e = getenv("G9_DFL_PROF"); e && atoi(e) > 0) {
+        prof_ = std::make_unique<Prof>();
+        prof_->every = atoi(e) > 1 ? atoi(e) : 16;
+    }
     G9_CK(hipHostMalloc((void **) &erow_h_, (size_t) E * 4, hipHostMallocDefault));
     G9_CK(hipHostMalloc((void **) &lat_h_, (size_t) P * sizeof(LatticeRow), hipHostMallocDefault));
     std::vector<float> m(E);
     tgt_.embed(spec_.mask_token, m.data());
     G9_CK(hipMemcpy(mrow_.p, m.data(), (size_t) E * 4, hipMemcpyHostToDevice));
-    fprintf(stderr, "dflash2: %s: %.2f GiB on the card (Q4_K %.2f, conv / selector_hidden %.3f, selector tables %.3f), taps at target layers %d %d %d %d %d, mask %d\n",
-            path.c_str(), weight_bytes() / 1073741824.0, w_->bytes() / 1073741824.0, tb / 1073741824.0, sel_.n / 1073741824.0, spec_.taps[0],
-            spec_.taps[1], spec_.taps[2], spec_.taps[3], spec_.taps[4], spec_.mask_token);
+    fprintf(stderr, "dflash2: %s: %.2f GiB on the card (Q4_K %.2f, conv / selector_hidden %.3f, selector tables %.3f), taps at target layers %d %d %d %d %d, mask %d; "
+                    "Q4_K products %s%s\n",
+            path.c_str(), weight_bytes() / 1073741824.0, q4_.n / 1073741824.0, tb / 1073741824.0, sel_.n / 1073741824.0, spec_.taps[0],
+            spec_.taps[1], spec_.taps[2], spec_.taps[3], spec_.taps[4], spec_.mask_token,
+            w4_ ? "on k_gl_w4 (one weight pass a draft, q/k/v and gate/up fused)"
+                : pk_ ? "on the packed 16-column kernel (G9_DFL_W4=0; one weight pass a draft)" : "on mv_q8 in 8-column chunks (G9_DFL_W4=0 G9_DFL_PK=0 or not gfx900)",
+            prof_ ? "; G9_DFL_PROF on" : "");
 }
 
 DFlash2Drafter::~DFlash2Drafter() {
@@ -602,29 +751,75 @@ DFlash2Drafter::~DFlash2Drafter() {
     if (lat_h_) (void) hipHostFree(lat_h_);
 }
 
-size_t DFlash2Drafter::weight_bytes() const { return w_->bytes() + sm_arena_.n + sel_.n + cbase_.n; }
+size_t DFlash2Drafter::weight_bytes() const { return w_->bytes() + q4_.n + sm_arena_.n + sel_.n + cbase_.n; }
 
 size_t DFlash2Drafter::scratch_bytes(int64_t n_vocab) {
     size_t b = (size_t) T * E * 4 * 2 + (size_t) T * (E / 32) * 36 + (size_t) T * (F / 32) * 36 + (size_t) T * NPROJ * 4;
     b += (size_t) T * (NH + 2 * NKV) * HD * 4 + (size_t) NSPL * NH * T * PW * 4 + (size_t) T * F * 4 * 2 + (size_t) E * 4;
     b += (size_t) ING * (TW / 32) * 36 + (size_t) ING * E * 4 * 2 + (size_t) NL * ING * NKV * HD * 4 * 2;
     b += (size_t) P * n_vocab * 4 + (size_t) P * NSEG * TOP * 16 + (size_t) P * sizeof(LatticeRow) + (size_t) T * RK * 4;
+    b += (size_t) (E / TQ1_QK) * T * NPROJ * 4 + (size_t) ING * (ING / 16) * 2 * 4;   // k_smv partials (at most a slice a block), mmqk_pk items
+    b += gl_w4_rec_bytes(TW, GLW4_NT);   // k_gl_w4's packed activations
     return b;
 }
 
-const DevMat & DFlash2Drafter::M(const std::string & n) const { return w_->mat(n); }
+const DevMat & DFlash2Drafter::M(const std::string & n) const {
+    auto it = qm_.find(n);
+    if (it == qm_.end()) throw std::runtime_error("dflash2: no matrix " + n);
+    return it->second;
+}
 const float * DFlash2Drafter::V(const std::string & n) const { return w_->vec(n); }
 
+// out[nt][N] = W . the nt q8_1 rows. mv_q8 at nt > 8 would run this Q4_K at one or two columns a launch (its fast Q4_K
+// kernel takes 2 .. 8 columns a call, the generic one spills from 3 on; ROW: 4 a launch): a weight pass every 1 - 4
+// columns, 4 - 16 a draft. The packed kernel reads each superblock once for 16 columns.
 void DFlash2Drafter::mvq(const std::string & n, const void * q8, int K, float * out, int nt) {
     const DevMat & W = M(n);
-    mv_q8(W, 0, q8, K / 32, out, W.L.N, nt, st_);
+    if (nt < 1) return;
+    if (w4_) {
+        const DevMat * w1 = &W;
+        const int64_t os = W.L.N;
+        gl_w4_mv(&w1, 1, q8, &out, &os, nt, st_, w4y_);
+        return;
+    }
+    if (pk_ && nt <= ING) {
+        constexpr int SL = ING / 16;
+        mmqk_pk_items(W, items_.as<int>() + (size_t) (nt - 1) * SL * 2, (nt + 15) / 16, q8, K / 32, out, W.L.N, st_);
+        return;
+    }
+    for (int t0 = 0; t0 < nt; t0 += 8)   // 2 .. 8 columns a call: mv_q4kn
+        mv_q8(W, 0, (const uint8_t *) q8 + (size_t) t0 * (K / 32) * 36, K / 32, out + (size_t) t0 * W.L.N, W.L.N, std::min(8, nt - t0), st_);
+}
+
+void DFlash2Drafter::mvq_n(const std::string * names, int nw, const void * q8, int K, float * const * out, int nt) {
+    if (nt < 1) return;
+    if (!w4_) {
+        for (int j = 0; j < nw; ++j) mvq(names[j], q8, K, out[j], nt);
+        return;
+    }
+    if (nw < 1 || nw > GLW4_JOBS) throw std::runtime_error("dflash2: mvq_n of 1 .. 4 matrices");
+    const DevMat * W[GLW4_JOBS];
+    int64_t os[GLW4_JOBS];
+    for (int j = 0; j < nw; ++j) {
+        W[j] = &M(names[j]);
+        if (W[j]->L.K != K) throw std::runtime_error("dflash2: mvq_n: " + names[j] + " is not K " + std::to_string(K));
+        os[j] = W[j]->L.N;
+    }
+    gl_w4_mv(W, nw, q8, out, os, nt, st_, w4y_);
 }
 
 void DFlash2Drafter::smv(const std::string & n, const float * x, float * out, int nt) {
     const SmallDev & W = sm_.at(n);
     if (nt < 1 || nt > T || W.N % 32) throw std::runtime_error("dflash2: smv shape");
-    if (W.type == GGML_TYPE_TQ1_0) k_smv<true><<<(unsigned) (W.N / 32), 256, 0, st_>>>(W.codes, W.d, W.bf, (int) (W.K / TQ1_QK), x, W.K, nt, out, W.N);
-    else k_smv<false><<<(unsigned) (W.N / 32), 256, 0, st_>>>(W.codes, W.d, W.bf, (int) (W.K / TQ1_QK), x, W.K, nt, out, W.N);
+    const int nb = (int) (W.K / TQ1_QK);
+    int nbk = nb;
+    const int ks = smv_ks(W.N, nb, nbk);
+    float * o = ks > 1 ? smvp_.as<float>() : out;
+    const dim3 g((unsigned) (W.N / 32), (unsigned) ks);
+    const int64_t ps = (int64_t) T * W.N;
+    if (W.type == GGML_TYPE_TQ1_0) k_smv<true><<<g, 256, 0, st_>>>(W.codes, W.d, W.bf, nb, nbk, x, W.K, nt, o, W.N, ps);
+    else k_smv<false><<<g, 256, 0, st_>>>(W.codes, W.d, W.bf, nb, nbk, x, W.K, nt, o, W.N, ps);
+    if (ks > 1) k_smv_sum<<<dim3((unsigned) ((W.N + 255) / 256), (unsigned) nt), 256, 0, st_>>>(smvp_.as<float>(), ks, (int) W.N, out, W.N);
 }
 
 void DFlash2Drafter::trim(DFlash2Ctx & c, int n_keep) {
@@ -636,9 +831,12 @@ void DFlash2Drafter::ingest_rows(DFlash2Ctx & c, const float * taps, int n, int 
     // fc + enc.output_norm, then each layer's K (k_norm + rope at the position) and V, into the ring
     float * fo = fo_.as<float>(), * fx = fx_.as<float>(), * fk = fk_.as<float>(), * fv = fv_.as<float>();
     const size_t kr = (size_t) ING * NKV * HD;
-    if (gemm_ && n >= 16) {
+    if (prof_) { ++prof_->ingests; prof_->ing_rows += n; }
+    pmark(-1);
+    if (gemm_ && n >= 16 && !pk_ && !w4_) {   // the GEMM dequantises each matrix to fp16 a call: only without the packed kernels
         gemm_->run(M("fc.weight"), taps, TW, fo, E, n);
         k_norm<<<n, 256, 0, st_>>>(fo, V("enc.output_norm.weight"), spec_.eps, fx, (block_q8_1 *) fq_.p);
+        pmark(Prof::FC);
         for (int l = 0; l < NL; ++l) {
             gemm_->run(M(B(l, "attn_k.weight")), fx, E, fk + l * kr, NKV * HD, n);
             gemm_->run(M(B(l, "attn_v.weight")), fx, E, fv + l * kr, NKV * HD, n);
@@ -647,14 +845,24 @@ void DFlash2Drafter::ingest_rows(DFlash2Ctx & c, const float * taps, int n, int 
         quantize_q8_1(taps, fq_.p, TW, n, st_);
         mvq("fc.weight", fq_.p, TW, fo, n);
         k_norm<<<n, 256, 0, st_>>>(fo, V("enc.output_norm.weight"), spec_.eps, nullptr, (block_q8_1 *) fq_.p);
-        for (int l = 0; l < NL; ++l) {
-            mvq(B(l, "attn_k.weight"), fq_.p, E, fk + l * kr, n);
-            mvq(B(l, "attn_v.weight"), fq_.p, E, fv + l * kr, n);
+        pmark(Prof::FC);
+        // every layer's K and V read the same rows: two layers a launch on k_gl_w4 (k0 v0 k1 v1 | k2 v2 k3 v3 | k4 v4)
+        for (int l = 0; l < NL; l += 2) {
+            const int nl = std::min(2, NL - l);
+            std::string nm[4];
+            float * out[4];
+            for (int i = 0; i < nl; ++i) {
+                nm[2 * i] = B(l + i, "attn_k.weight"); out[2 * i] = fk + (l + i) * kr;
+                nm[2 * i + 1] = B(l + i, "attn_v.weight"); out[2 * i + 1] = fv + (l + i) * kr;
+            }
+            mvq_n(nm, 2 * nl, fq_.p, E, out, n);
         }
     }
+    pmark(Prof::KV);
     KNorms kn{};
     for (int l = 0; l < NL; ++l) kn.w[l] = V(B(l, "attn_k_norm.weight"));
     k_store<<<dim3(NL * NKV, n), 64, 0, st_>>>(fk, fv, kn, c.ring.as<__half>(), pos0, spec_.eps, spec_.rope_base);
+    pmark(Prof::ST);
 }
 
 int DFlash2Drafter::ingest_plan(DFlash2Ctx & c, int & n, int & pos0) {
@@ -681,6 +889,7 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
     if (pending_) G9_CK(hipStreamSynchronize(st_));   // the pinned anchor row / lattice of an unfinished draft
     if (!c.ring.p) { c.ring.alloc(DFlash2Ctx::bytes()); c.reset(); }
     if (pos < c.hi) trim(c, pos);   // rows at or past the anchor's position are stale
+    if (prof_) prof_->tq = std::chrono::steady_clock::now();
     AttnA a{};
     a.ring = c.ring.as<__half>();
     a.pos = pos;
@@ -694,49 +903,82 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
     float * x = x_.as<float>(), * xn = xn_.as<float>(), * dyn = dyn_.as<float>(), * o = fo_.as<float>();
     block_q8_1 * qa = (block_q8_1 *) qa_.p, * qb = (block_q8_1 *) qb_.p;
     tgt_.embed(id_last, erow_h_);
+    pmark(-1);
     G9_CK(hipMemcpyAsync(x, erow_h_, (size_t) E * 4, hipMemcpyHostToDevice, st_));
     k_fill_mask<<<dim3(EJ, T - 1), 256, 0, st_>>>(mrow_.as<float>(), x);
     k_norm<<<T, 256, 0, st_>>>(x, V(B(0, "attn_norm.weight")), spec_.eps, xn, qa);
+    pmark(Prof::MISC);
     for (int l = 0; l < NL; ++l) {
         const float * ca = cbase_.as<float>() + (size_t) l * 2 * 2 * KC * E, * cf = ca + 2 * KC * E;
         smv(B(l, "attn_conv_proj.weight"), xn, dyn, T);
+        pmark(Prof::SMV);
         k_conv0<<<T, 256, 0, st_>>>(xn, dyn, ca, qb);
-        mvq(B(l, "attn_q.weight"), qb, E, q_.as<float>(), T);
-        mvq(B(l, "attn_k.weight"), qb, E, k_.as<float>(), T);
-        mvq(B(l, "attn_v.weight"), qb, E, v_.as<float>(), T);
+        pmark(Prof::MISC);
+        {
+            const std::string nm[3] = {B(l, "attn_q.weight"), B(l, "attn_k.weight"), B(l, "attn_v.weight")};
+            float * const out[3] = {q_.as<float>(), k_.as<float>(), v_.as<float>()};
+            mvq_n(nm, 3, qb, E, out, T);
+        }
+        pmark(Prof::MM);
         k_qk<<<dim3(NH + NKV, T), 64, 0, st_>>>(q_.as<float>(), V(B(l, "attn_q_norm.weight")), k_.as<float>(), V(B(l, "attn_k_norm.weight")),
                                                  spec_.eps, spec_.rope_base, pos);
         k_attn<<<dim3(NSPL, NH / 2), 256, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), l, a, part_.as<float>());
         k_merge<<<dim3(NH, T), 128, 0, st_>>>(part_.as<float>(), qb, nsp);
+        pmark(Prof::ATTN);
         mvq(B(l, "attn_output.weight"), qb, NH * HD, o, T);
+        pmark(Prof::MM);
         k_conv1<<<T, 256, 0, st_>>>(o, dyn, ca, x, V(B(l, "ffn_norm.weight")), spec_.eps, xn, qa);
+        pmark(Prof::MISC);
         smv(B(l, "ffn_conv_proj.weight"), xn, dyn, T);
+        pmark(Prof::SMV);
         k_conv0<<<T, 256, 0, st_>>>(xn, dyn, cf, qb);
-        mvq(B(l, "ffn_gate.weight"), qb, E, g_.as<float>(), T);
-        mvq(B(l, "ffn_up.weight"), qb, E, u_.as<float>(), T);
+        pmark(Prof::MISC);
+        {
+            const std::string nm[2] = {B(l, "ffn_gate.weight"), B(l, "ffn_up.weight")};
+            float * const out[2] = {g_.as<float>(), u_.as<float>()};
+            mvq_n(nm, 2, qb, E, out, T);
+        }
+        pmark(Prof::MM);
         k_glu<<<dim3(F / 256, T), 256, 0, st_>>>(g_.as<float>(), u_.as<float>(), qb);
+        pmark(Prof::MISC);
         mvq(B(l, "ffn_down.weight"), qb, F, o, T);
+        pmark(Prof::MM);
         k_conv1<<<T, 256, 0, st_>>>(o, dyn, cf, x, V(l + 1 < NL ? B(l + 1, "attn_norm.weight") : "output_norm.weight"), spec_.eps, xn, qa);
+        pmark(Prof::MISC);
     }
-    // head over rows 1 .. P: the selector gate, the target's logits, top-16, the lattice
+    // head over rows 1 .. P: the selector gate, the target's logits (all P rows in one call), top-16, the lattice. The
+    // selector tables are read only at the 16 candidates of each position (and the anchor / predecessors): 33 rows of 512
+    // bytes a position, never the whole [n_vocab][256] table
     const int64_t nv = spec_.n_vocab;
     smv("selector_hidden.weight", xn + E, gate_.as<float>(), P);
+    pmark(Prof::SELH);
     tgt_.lm_head(xn + E, qa + E / 32, P, logits_.as<float>(), nv, st_);
+    pmark(Prof::LMH);
     float * pv = cval_.as<float>() + (size_t) P * TOP;   // pass-1 scratch after the final candidates
     int * pid = cand_.as<int>() + (size_t) P * TOP;
     k_topk1<<<dim3(NSEG, P), 256, 0, st_>>>(logits_.as<float>(), nv, (int) nv, lscale_, cap_pre_, pv, pid);
     k_topk2<<<P, NSEG * TOP, 0, st_>>>(pv, pid, cand_.as<int>(), cval_.as<float>());
+    pmark(Prof::TOPK);
     k_lattice<<<P, 256, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), gate_.as<float>(), sel_.as<uint8_t>(), sel_.as<uint8_t>() + sel_.n / 2, sel_tq1_,
                                   id_last, cap_post_, lat_.as<LatticeRow>());
+    pmark(Prof::LAT);
     G9_CK(hipMemcpyAsync(lat_h_, lat_.p, (size_t) P * sizeof(LatticeRow), hipMemcpyDeviceToHost, st_));
+    pmark(Prof::COPY);
+    if (prof_) prof_->host_q += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_->tq).count();
     last_anchor_ = id_last;
     pending_ = 1;
 }
 
 int DFlash2Drafter::draft_finish(int32_t * out, float * conf, int n_max, float p_min) {
     if (!pending_) return 0;
-    G9_CK(hipStreamSynchronize(st_));
+    G9_CK(hipStreamSynchronize(st_));   // the only wait of a draft: its lattice (P x 1088 bytes) is then on the host
     pending_ = 0;
+    if (prof_) {
+        prof_->wall += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_->tq).count();
+        ++prof_->drafts;
+        prof_->resolve();
+        if (prof_->drafts >= prof_->every) prof_->print();
+    }
     const int n = std::max(0, std::min(n_max < 0 ? opt_.n_max : n_max, P));
     return walk(lat_h_, n, p_min < 0 ? opt_.p_min : p_min, out, conf);
 }

@@ -8,12 +8,17 @@
 // Speculative decoding, lossless: every token is drawn from the target's own logits of the accepted prefix (greedy: the
 // device argmax; sampled: the sampler on that row, its counter draw as a plain decode would make it) and a draft is kept
 // only while it equals that token, so the reply is plain decoding's whatever the drafts. Drafts, in this order:
-//   1. a long prompt lookup (LookupCtl::find_ix, 6+ tokens matched, up to G9_GL_LOOKUP_N = 23 drafts): over the state's own
+//   1. a long prompt lookup (LookupCtl::find_ix, 6+ tokens matched, up to G9_GL_LOOKUP_N = 23 drafts; past GlLookGate when
+//      DFlash-2 could draft instead): over the state's own
 //      tokens, then over lookup_strip's copy of the prompt without line numbers (G9_LOOKUP_STRIP; Claude Code Read -> Write);
 //   2. else DFlash-2 (--dflash-file, or an --mtp-file whose architecture is "dflash"): up to --dflash-n-max (15) drafts from
 //      the target's own hidden states (taps of layers 2/14/26/38/50, ingested after every pass);
 //   3. else one plain step.
 // G9_GL_SPEC: 0 plain decoding only, 1 lookup only, 2 lookup + DFlash-2 (default). G9_LOOKUP=0: no lookup.
+// While DFlash-2 can draft, a lookup goes first only past GlLookGate (G9_GL_LK_GATE=0: always, as before): a match of
+// G9_GL_LK_MIN (8) tokens or more, not inside a back-off after weak lookups, and faster by its measured rate. DFlash-2 alone
+// keeps 5 - 15 tokens a pass on code and tool calls, so a weak 6-token coincidence that verifies 23 drafts to keep 1 costs
+// more than it gains (an edit task: lookup 42 of 1012 drafts kept over 44 passes, DFlash-2 660 of 660).
 // Stops on <|eot|> (200008) and <|end_of_text|> (200001), never on <|eom|> (200007): the turn goes on after a message.
 
 #include "glimmer.h"
@@ -26,6 +31,42 @@
 #include <unordered_map>
 
 static bool glimmer_end(int32_t t) { return t == g9::glimmer::tok::kEot || t == g9::glimmer::tok::kEos; }
+
+// lookup vs DFlash-2, per cycle in which both have drafts. It only picks drafts: the reply is plain decoding's either way.
+//   - a match shorter than min_len (G9_GL_LK_MIN, 8) leaves the cycle to DFlash-2
+//   - a lookup pass that keeps fewer than min(poor, its drafts) tokens (G9_GL_LK_POOR, 4) starts a back-off: the next 2, 4,
+//     8 .. 64 offers go to DFlash-2 (doubling while the weak passes go on, reset by a good one); a reply starts afresh
+//   - past those, LookupCtl's rate test: both are timed (tokens a ms, the pass's draft + verify) by match length, the faster
+//     one goes, the other every 16th offer (kept for the process, as Qwen4's lookup vs MTP)
+struct GlLookGate {
+    bool on = true;
+    int min_len = 8, poor = 4, cool = 0, streak = 0;
+    long n_short = 0, n_cool = 0, n_rate = 0;
+    LookupCtl ctl;   // arms [bucket][0 DFlash-2, 1 lookup]
+    GlLookGate() {
+        on = !getenv("G9_GL_LK_GATE") || atoi(getenv("G9_GL_LK_GATE")) != 0;
+        if (const char * e = getenv("G9_GL_LK_MIN")) min_len = std::max(LookupCtl::MIN, atoi(e));
+        if (const char * e = getenv("G9_GL_LK_POOR")) poor = std::max(1, atoi(e));
+    }
+    void begin() { cool = streak = 0; n_short = n_cool = n_rate = 0; }
+    bool offer(int len) const { return on && len >= min_len; }   // an offer both arms are timed on
+    // a lookup match of len tokens is on offer and DFlash-2 can draft: take the lookup?
+    bool take(int len) {
+        if (!on) return true;
+        if (len < min_len) { ++n_short; return false; }
+        if (cool > 0) { --cool; ++n_cool; return false; }
+        if (!ctl.pick(LookupCtl::bucket(len))) { ++n_rate; return false; }
+        return true;
+    }
+    // after the verify: lk the lookup's pass (nd drafts, a kept) or DFlash-2's on a lookup's offer of len; ms the pass
+    void seen(int len, bool lk, int nd, int a, double ms) {
+        if (!on || len < min_len) return;
+        ctl.seen(LookupCtl::bucket(len), lk, a + 1, ms);
+        if (!lk) return;
+        if (a < std::min(poor, nd)) { streak = std::min(streak + 1, 6); cool = 1 << streak; }
+        else streak = 0;
+    }
+};
 
 class GlimmerEngine : public GenEngine {
 public:
@@ -179,7 +220,7 @@ public:
             const int spec = lp ? 0 : spec_mode;
             std::vector<float> lg(V);
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
-            int32_t d[Glimmer::NMAX];
+            int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX];
             static const int lk_n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : Glimmer::NMAX - 1));
             // the token row i of the last pass gives: greedy the argmax (ids, all rows at once), else the sampler on the row
             auto draw = [&](int i) {
@@ -216,17 +257,25 @@ public:
             long n_lk = 0, n_dfl = 0, n_plain = 0, acc_lk = 0, acc_dfl = 0, dr_lk = 0, dr_dfl = 0;
             double dfl_ms = 0;
             bool warned = false;
+            gate_.begin();
             while (emit(pend)) {
+                const auto tc = clk::now();
                 // drafts after pend, which is not in the state yet (it is the next pass's first column)
                 const int room = std::min({Glimmer::NMAX - 1, max_new - out.n_gen, n_ctx_ - m.n_past() - 2});
                 int nd = 0, src = 0;   // 1 lookup, 2 DFlash-2
+                const bool dfl_ok = spec >= 2 && dft_ && room > 0 && dctx_.hi == m.n_past();
+                int lk_len = 0, lk_c = 0;   // the lookup's match on offer this cycle (0: none) and its drafts (in lkd)
                 if (spec >= 1 && room > 0 && lk_on) {
                     const int nh = (int) cur_.size() + 1;
                     auto h = [&](int i) { return i < nh - 1 ? cur_[i] : pend; };
                     int c = 0, at = -1;
                     int len = LookupCtl::find_ix(ix_, true, h, nh, d, std::min(room, lk_n), c, at);
                     if (len == 0 && !alt.tok.empty()) len = LookupCtl::find_ix(alt, false, h, nh, d, std::min(room, lk_n), c, at);
-                    if (len > 0 && c > 0) { nd = c; src = 1; }
+                    if (len > 0 && c > 0) {
+                        lk_len = len;
+                        if (!dfl_ok || gate_.take(len)) { nd = c; src = 1; }
+                        else { lk_c = c; std::copy(d, d + c, lkd); }   // DFlash-2 goes first; these if it drafts nothing
+                    }
                 }
                 if (nd == 0 && spec >= 2 && dft_ && room > 0) {
                     if (dctx_.hi == m.n_past()) {
@@ -239,6 +288,7 @@ public:
                         fprintf(stderr, "g9-server: Muse Glimmer: the drafter holds positions to %d, the state %d: no DFlash-2 drafts this reply\n", dctx_.hi, m.n_past());
                     }
                 }
+                if (nd == 0 && lk_c > 0) { nd = lk_c; src = 1; std::copy(lkd, lkd + lk_c, d); }
                 for (int k = 0; k < nd; ++k) if (d[k] < 0) { nd = k; break; }   // never an image row's placeholder
                 if (nd == 0) src = 0;
                 in[0] = pend;
@@ -268,6 +318,8 @@ public:
                 if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
                 ++out.cycles; out.accepted += a;
                 if (src == 1) { ++n_lk; dr_lk += nd; acc_lk += a; } else if (src == 2) { ++n_dfl; dr_dfl += nd; acc_dfl += a; } else ++n_plain;
+                if (dfl_ok && lk_len > 0 && (src == 1 || src == 2))
+                    gate_.seen(lk_len, src == 1, nd, a, std::chrono::duration<double, std::milli>(clk::now() - tc).count());
                 bool go = true;
                 for (int j = 0; j < a && go; ++j) go = emit(in[1 + j]);
                 if (!go) break;
@@ -276,8 +328,9 @@ public:
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
             if (n_lk + n_dfl > 0)
                 fprintf(stderr, "g9-server: Muse Glimmer drafts: lookup %ld cycles %ld/%ld kept, DFlash-2 %ld cycles %ld/%ld kept (%.2f ms a draft), "
-                                "plain %ld; %.2f tokens a pass\n", n_lk, acc_lk, dr_lk, n_dfl, acc_dfl, dr_dfl, n_dfl ? dfl_ms / n_dfl : 0.0, n_plain,
-                        out.cycles ? (double) (out.cycles + out.accepted) / out.cycles : 0.0);
+                                "plain %ld; %.2f tokens a pass; lookups left to DFlash-2: %ld short, %ld backing off, %ld by rate\n",
+                        n_lk, acc_lk, dr_lk, n_dfl, acc_dfl, dr_dfl, n_dfl ? dfl_ms / n_dfl : 0.0, n_plain,
+                        out.cycles ? (double) (out.cycles + out.accepted) / out.cycles : 0.0, gate_.n_short, gate_.n_cool, gate_.n_rate);
         } catch (const ReadGone &) {   // the client left while its prompt was read: what was read is kept
             if (m.n_past() != (int) cur_.size()) { reset_state(); }
             out.finish = "cancelled";
@@ -310,6 +363,7 @@ private:
     std::vector<int32_t> cur_;      // the tokens the state holds
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     LookupIndex ix_;                // cur_, for lookup drafts
+    GlLookGate gate_;               // lookup vs DFlash-2
     int n_ctx_, dev_ = 0;
     std::mutex mu_;
 };

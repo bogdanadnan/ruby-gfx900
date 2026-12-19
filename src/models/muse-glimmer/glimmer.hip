@@ -3,6 +3,7 @@
 // kernels, not formula drift. Layer order from llama.cpp src/models/muse-glimmer.cpp (see GlimmerConfig in config.h).
 #include "glimmer.h"
 #include "gemm.h"
+#include "gl_w4.h"
 #include "mv.h"
 #include "device.h"
 #include "tsplit_cut.h"
@@ -147,7 +148,7 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
     constexpr int GH = G / 2;
     __shared__ float qs[G][HD];
     __shared__ float sc[G][32], cr[G], ml[G][2];
-    const int kvh = blockIdx.x, ch = blockIdx.y, nch = gridDim.y, tk = blockIdx.z;
+    const int kvh = blockIdx.z, ch = blockIdx.y, nch = gridDim.y, tk = blockIdx.x;   // token fastest: a chunk's K / V rows stay in L2 for the next token
     const int t = threadIdx.x, key = t >> 3, part8 = t & 7;
     const int p = p0 + tk;
     const int lo = swa > 0 ? max(0, p - swa + 1) : 0, R = p + 1 - lo;
@@ -221,13 +222,28 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
     const int64_t row0 = (int64_t) tk * Hq + kvh * G;   // q head index of j = 0
 #pragma unroll
     for (int j = 0; j < GH; ++j) part[((row0 + hh * GH + j) * nch + ch) * HD + d] = acc[j];
-    float * pm = part + (int64_t) gridDim.z * Hq * nch * HD;
+    float * pm = part + (int64_t) gridDim.x * Hq * nch * HD;
     if (t < G) { pm[((row0 + t) * nch + ch) * 2] = ml[t][0]; pm[((row0 + t) * nch + ch) * 2 + 1] = ml[t][1]; }
 }
 
-// merge the chunks of (q head, token) in chunk order, times sigmoid(gate): ao [token][head][d]
+// q8_1 of v at element i of rows of q8 blocks (i % 32 == lane within 32 consecutive lanes): k_quantize_q8_1's math
+__device__ __forceinline__ void gl_q8_store(float v, int64_t i, gl_q8_1 * __restrict__ yq) {
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    gl_q8_1 * bq = yq + i / 32;
+    bq->qs[i % 32] = q;
+    if (i % 32 == 0) bq->ds = make_half2(d, d * sum);
+}
+
+// merge the chunks of (q head, token) in chunk order, times sigmoid(gate): ao [token][head][d]; aq (optional): its q8_1
 __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part, const float * __restrict__ gate, float * __restrict__ ao,
-        int nch, int Hq, int nt) {
+        int nch, int Hq, int nt, gl_q8_1 * __restrict__ aq) {
     const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
     const int64_t row = (int64_t) tk * Hq + h;
     const float * pm = part + (int64_t) nt * Hq * nch * HD + row * nch * 2;
@@ -242,7 +258,9 @@ __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part,
         o += part[(row * nch + c) * HD + d] * w;
     }
     const float g = gate[row * HD + d];
-    ao[row * HD + d] = (o / L) * (1.0f / (1.0f + expf(-g)));
+    const float v = (o / L) * (1.0f / (1.0f + expf(-g)));
+    ao[row * HD + d] = v;
+    if (aq) gl_q8_store(v, row * HD + d, aq);
 }
 
 // ---- prefill attention (rocBLAS): Q of a kv head's G q heads as fp16 rows r = token G + j
@@ -298,6 +316,17 @@ __global__ void k_gl_silu_mul_glu(const float * __restrict__ g, const float * __
     if (i < n) { float a = u[i]; const float gg = g[i]; a *= gg / (1.0f + __expf(-gg)); y[i] = a; }
 }
 
+// the two above with the q8_1 of the product as the output instead (n % 32 == 0; blocks of 256: whole 32-groups)
+template <bool GLU>
+__global__ void k_gl_silu_q8(const float * __restrict__ g, const float * __restrict__ u, gl_q8_1 * __restrict__ yq, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a;
+    if (GLU) { a = u[i]; const float gg = g[i]; a *= gg / (1.0f + __expf(-gg)); }
+    else a = (g[i] / (1.0f + expf(-g[i]))) * u[i];
+    gl_q8_store(a, i, yq);
+}
+
 // logits * logit_scale, then cap * tanh(. / cap) (ggml_scale, ggml_scale, ggml_tanh, ggml_scale)
 __global__ void k_gl_softcap(float * __restrict__ x, int64_t n, float ls, float cap) {
     const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;
@@ -329,6 +358,8 @@ __global__ void __launch_bounds__(1024) k_gl_argmax(const float * __restrict__ x
     }
 }
 
+// k_gl_w4 (Q4_K matvecs of 1 .. 16 columns, the weights read once) is in gl_w4.{h,hip}, shared with dflash2.hip
+
 int env_int(const char * n, int d) { const char * v = getenv(n); return v && *v ? atoi(v) : d; }
 
 } // namespace
@@ -341,6 +372,11 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptio
 
 Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOptions & o, const RankArg * peer_of)
     : f_(f), c0_(c0), c_(c0), o_(o) {
+    // fp16 GEMM products for every K (gemm.hip's gfx900 default stops at K 4096: Glimmer's 6656 / 9984 matmuls ran in fp32 at half
+    // rate; pp1024 133 -> 254 tok/s, mean KLD 0.000848, 100 % same top-1 with G9_GEMM_F16=1). Before rank 1's thread starts (setenv).
+    if (!peer_of && env_int("G9_GL_GEMM_F16", 1) != 0 && !getenv("G9_GEMM_F16")) setenv("G9_GEMM_F16", "1", 0);
+    w4min_ = env_int("G9_GL_W4", 2);
+    vgemm_ = env_int("G9_GL_VERIFY_GEMM", 0);
     const char * tse = getenv("G9_TSPLIT");
     int b = -1;
     if (peer_of) {
@@ -357,6 +393,8 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         comm_ = &ts_->comm; rank_ = 0; dev_ = a;
         G9_CK(hipSetDevice(a));
         fprintf(stderr, "g9: glimmer tensor split: half of every layer on card %d and half on card %d\n", a, b);
+        if (const char * e = getenv("G9_GL_W4"); e || getenv("G9_GL_VERIFY_GEMM"))
+            fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 2), env_int("G9_GL_VERIFY_GEMM", 0));
     } else
         G9_CK(hipGetDevice(&dev_));
     if (comm_) c_ = glimmer_ts_config(c0);
@@ -410,7 +448,12 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     amax_.alloc(NMAX * 4);
     if (rank_ == 0) { lmq8_.alloc((size_t) NMAX * q8_bytes(c0_.n_embd)); lmq8_rows_ = NMAX; }   // lm_head_raw (drafter blocks <= 16 rows)
     G9_CK(hipHostMalloc((void **) &amax_h_, NMAX * 4, hipHostMallocDefault));
-    gemm_ = std::make_unique<Gemm>(st_);
+    {   // k_gl_w4's activation records at the widest K and launch (gl_w4_mv grows them past that; a grow syncs the device)
+        const int64_t kmax = std::max({(int64_t) E, (int64_t) F, (int64_t) Hq * HD});
+        w4y_.alloc(gl_w4_rec_bytes(kmax, GLW4_NT));
+        if (rank_ == 0) lmw4y_.alloc(gl_w4_rec_bytes(c0_.n_embd, GLW4_NT));
+    }
+    gemm_ = std::make_unique<Gemm>(st_, env_int("G9_GL_GEMM_OWNQ", 1) != 0);   // dequantise on a hardware queue of its own
     rocblas_handle h = nullptr;
     GL_RB(rocblas_create_handle(&h));
     GL_RB(rocblas_set_stream(h, st_));
@@ -552,6 +595,12 @@ void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out
     const int64_t K = W.L.K;
     if (!W.quant()) { mv_f32(W, 0, x ? x : xn_.as<float>(), K, out, W.L.N, nt, st_); return; }
     if (!xq) { quantize_q8_1(x, q8_.p, K, nt, st_); xq = q8_.p; }
+    if (use_w4(W, nt)) {
+        const DevMat * w1 = &W;
+        const int64_t os = W.L.N;
+        gl_w4_mv(&w1, 1, xq, &out, &os, nt, st_, w4y_);
+        return;
+    }
     const int64_t ys = K / QK8;
     if (nt <= CMAX) { mv_q8(W, 0, xq, ys, out, W.L.N, nt, st_); return; }
     // past CMAX: launches of nearly equal width (each column's sums are those of one column)
@@ -571,7 +620,7 @@ void Glimmer::attn_dec(int il, int nt, int p0) {
         const int p = p0 + t, lo = swa ? std::max(0, p - swa + 1) : 0, R = p + 1 - lo;
         nch = std::max(nch, (R + gl_ch(R, nchmax_) - 1) / gl_ch(R, nchmax_));
     }
-    const dim3 grid(c.n_head_kv, nch, nt);
+    const dim3 grid(nt, nch, c.n_head_kv);
     const __half * K = kc_[il].as<__half>(), * Vv = vc_[il].as<__half>();
     float * part = part_.as<float>();
     switch (G) {
@@ -581,7 +630,7 @@ void Glimmer::attn_dec(int il, int nt, int p0) {
         case 2:  k_gl_attn<2><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
         default: throw std::runtime_error("glimmer: " + std::to_string(G) + " q heads a kv head (2, 4, 8 or 16)");
     }
-    k_gl_comb<<<dim3(c.n_head, nt), HD, 0, st_>>>(part, g_.as<float>(), ao_.as<float>(), nch, c.n_head, nt);
+    k_gl_comb<<<dim3(c.n_head, nt), HD, 0, st_>>>(part, g_.as<float>(), ao_.as<float>(), nch, c.n_head, nt, (gl_q8_1 *) q8_.p);
 }
 
 static void grow(DevBuf & b, size_t n) { if (b.n < n) b.alloc(n); }
@@ -630,21 +679,30 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm) {
         const DevMat * W[4] = {&Wq, &Wk, &Wv, &Wg};
         float * out[4] = {q_.as<float>(), k_.as<float>(), v_.as<float>(), g_.as<float>()};
         gemm_->run_multi(W, 4, xn_.as<float>(), E, out, nt);
+    } else if (use_w4(Wq, nt) && gl_w4_ok(Wk) && gl_w4_ok(Wv) && gl_w4_ok(Wg) && Wk.L.K == Wq.L.K && Wv.L.K == Wq.L.K && Wg.L.K == Wq.L.K) {
+        const DevMat * W[4] = {&Wq, &Wk, &Wv, &Wg};   // one launch: the four read the same activations
+        float * out[4] = {q_.as<float>(), k_.as<float>(), v_.as<float>(), g_.as<float>()};
+        const int64_t os[4] = {Wq.L.N, Wk.L.N, Wv.L.N, Wg.L.N};
+        gl_w4_mv(W, 4, q8_.p, out, os, nt, st_, w4y_);
     } else {
-        mv(Wq, nullptr, q8_.p, q_.as<float>(), nt);
+        // same numbers, one launch (or nothing run); not when mv() would take q / gate to k_gl_w4 (G9_GL_W4=1: decode = verify)
+        if (!(nt == 1 && !use_w4(Wq, nt) && !use_w4(Wg, nt) && mv_q8_pair(Wq, q8_.p, q_.as<float>(), Wg, q8_.p, g_.as<float>(), st_))) {
+            mv(Wq, nullptr, q8_.p, q_.as<float>(), nt);
+            mv(Wg, nullptr, q8_.p, g_.as<float>(), nt);
+        }
         mv(Wk, nullptr, q8_.p, k_.as<float>(), nt);
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
-        mv(Wg, nullptr, q8_.p, g_.as<float>(), nt);
     }
     const bool swa = c.is_swa[il];
     const float ts = powf(swa ? c.rope_base_swa : c.rope_base, -2.0f / HD);
     k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
         V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), Hq, Hkv, c.eps, p0, swa ? sbase_ : 0, swa ? 1 : 0, ts, kvrow_);
-    if (gemm) attn_pf(il, nt, p0);
-    else attn_dec(il, nt, p0);
+    const bool pf = nt > NMAX;
+    if (pf) attn_pf(il, nt, p0);
+    else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
     const DevMat & Wo = M(il, "attn_output.weight");
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
-    else mv(Wo, ao_.as<float>(), nullptr, t_.as<float>(), nt);
+    else mv(Wo, ao_.as<float>(), Wo.quant() ? q8_.p : nullptr, t_.as<float>(), nt);
     ts_sum(t_.as<float>(), (size_t) nt * E);
     const dim3 mg((E + NBS - 1) / NBS, nt);
     k_gl_mix<1><<<mg, NBS, 0, st_>>>(xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_attention_norm.weight"), c.post_eps,
@@ -662,13 +720,29 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm) {
         k_gl_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
         gemm_->run(Wfd, fg_.as<float>(), F, t_.as<float>(), E, nt);
     } else {
-        if (!(nt == 1 && glu && mv_q8_glu(Wfu, Wfg, q8_.p, fg_.as<float>(), st_))) {   // decode: gate + up + SwiGLU in one kernel
-            mv(Wfg, nullptr, q8_.p, fg_.as<float>(), nt);
-            mv(Wfu, nullptr, q8_.p, fu_.as<float>(), nt);
-            if (glu) k_gl_silu_mul_glu<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
-            else k_gl_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
+        const bool w4gu = use_w4(Wfg, nt) && gl_w4_ok(Wfu) && Wfu.L.K == Wfg.L.K;
+        if (nt == 1 && glu && !w4gu && mv_q8_glu(Wfu, Wfg, q8_.p, fg_.as<float>(), st_)) {   // decode: gate + up + SwiGLU in one kernel
+            mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
+        } else {
+            if (w4gu) {
+                const DevMat * W[2] = {&Wfg, &Wfu};
+                float * out[2] = {fg_.as<float>(), fu_.as<float>()};
+                const int64_t os[2] = {Wfg.L.N, Wfu.L.N};
+                gl_w4_mv(W, 2, q8_.p, out, os, nt, st_, w4y_);
+            } else {
+                mv(Wfg, nullptr, q8_.p, fg_.as<float>(), nt);
+                mv(Wfu, nullptr, q8_.p, fu_.as<float>(), nt);
+            }
+            if (Wfd.quant() && n % 256 == 0) {   // the product straight to q8_1 (k_quantize_q8_1's numbers, one launch less)
+                if (glu) k_gl_silu_q8<true><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n);
+                else k_gl_silu_q8<false><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n);
+                mv(Wfd, nullptr, q8_.p, t_.as<float>(), nt);
+            } else {
+                if (glu) k_gl_silu_mul_glu<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
+                else k_gl_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
+                mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
+            }
         }
-        mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
     }
     ts_sum(t_.as<float>(), (size_t) nt * E);
     const bool last = il + 1 == c.n_layer;
@@ -708,7 +782,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     if (nt < 1 || nt > T_) throw std::runtime_error("glimmer: pass of " + std::to_string(nt) + " tokens (1 .. " + std::to_string(T_) + ")");
     const int p0 = n_past_;
     if (p0 + nt > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens)");
-    const bool gemm = nt > NMAX;
+    const bool gemm = nt > NMAX || (vgemm_ > 0 && nt >= vgemm_);   // prefill chunks; G9_GL_VERIFY_GEMM: verify too (attention stays attn_dec)
     if (gemm) gemm_->begin();
     swa_slide(p0, nt);
     upload_rows(rows, nt);
@@ -839,6 +913,11 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         if (n > lmq8_rows_) { lmq8_.alloc((size_t) n * q8_bytes(E)); lmq8_rows_ = n; }
         quantize_q8_1(d_h, lmq8_.p, E, n, st);
         hq8 = lmq8_.p;
+    }
+    if (use_w4(*lm_, n)) {   // the head read once for up to 16 rows (mv_q8: 4 ROW columns a pass)
+        const DevMat * w1 = lm_;
+        gl_w4_mv(&w1, 1, hq8, &d_out, &ld, n, st, lmw4y_);
+        return;
     }
     mv_q8(*lm_, 0, hq8, E / QK8, d_out, ld, n, st);
 }

@@ -6,9 +6,16 @@
 // give partial rows, which ts_sum adds after each (two all-reduces a layer). Rank 0 is the object the tools hold; it runs
 // each public call on the caller's thread while a worker thread runs the same call on rank 1. Only rank 0 has the lm head.
 //
-// The all-reduce goes through pinned host memory (no peer copies: they fault on a box with a 16 GB BAR on one card). One
-// kernel a rank: its blocks copy their share of x out, raise a flag each, spin for the peer's flag of the same block,
-// add. Both ranks add the same two fp32 numbers, so their results are bit-identical and the mirrored residual cannot drift.
+// The all-reduce: one kernel a rank: its blocks copy their share of x out, raise a flag each, spin for the peer's flag of the
+// same block, add. Both ranks add the same two fp32 numbers, so their results are bit-identical and the mirrored residual
+// cannot drift. Where the buffers live (G9_RS_P2P, qwen3.8-27b/rs_p2p.inc's scheme, Wave 10):
+//   2 (default) symmetric: rank q's slots and flags in card q^1's VRAM (uncached, else fine-grained) when each card reaches the
+//               other's: the writer's stores go over P2P (posted writes), the reader polls and reads its own memory. Two MI25s
+//               with a 16 GiB BAR each (toaster) reach each other; on the 27B row split this cut 0.17 - 1.07 ms a decode pass.
+//   1 one way: only the rank whose card reaches the other's moves its buffers (rank 1 when both do).
+//   0 pinned host memory for both (Wave 1: no peer copies, they fault on a box with a 16 GB BAR on one card only).
+// Only pointers change: the kernel, slots, sequence numbers, deadline and sum order are the host path's. err stays in host
+// memory (the host reads it: check()).
 
 constexpr int GTS_NB = 64;                        // blocks of the all-reduce kernel at most (each with its own flag)
 constexpr int GTS_FS = 16;                        // ints between flags (a cache line)
@@ -54,6 +61,8 @@ struct GlTsComm {
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[2] = {0, 0};
+    bool p2p[2] = {};           // rank q's slots and flags are in card q^1's VRAM (p2p_mem[q])
+    void * p2p_mem[2] = {};
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * GTS_NB * GTS_FS;
 
     GlTsComm(int a, int b) {
@@ -77,9 +86,66 @@ struct GlTsComm {
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
             limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
         }
+        p2p_init();
         G9_CK(hipSetDevice(prev));
     }
+    void p2p_init() {
+        const char * e = getenv("G9_RS_P2P");
+        const int want = e && *e ? atoi(e) : 2;
+        if (want <= 0 || dev[0] == dev[1]) return;
+        int can[2] = {0, 0};   // can[r]: rank r's card reaches the other card's VRAM
+        for (int r = 0; r < 2; ++r)
+            if (hipDeviceCanAccessPeer(&can[r], dev[r], dev[r ^ 1]) != hipSuccess) { (void) hipGetLastError(); can[r] = 0; }
+        bool mv[2] = {false, false};   // rank q's buffers move into card q^1's VRAM (q's card writes them over P2P)
+        if (want >= 2 && can[0] && can[1]) mv[0] = mv[1] = true;
+        else if (can[1]) mv[1] = true;
+        else if (can[0]) mv[0] = true;
+        const size_t nb = 2 * GTS_FLOATS * 4, nf = (size_t) 2 * GTS_NB * GTS_FS * 4;   // a rank's 2 slots, its 2 slots' flags
+        for (int q = 0; q < 2; ++q) {
+            if (!mv[q]) continue;
+            const int w = dev[q], h = dev[q ^ 1];   // writer's card, holder's (reader's)
+            G9_CK(hipSetDevice(w));
+            const hipError_t pe = hipDeviceEnablePeerAccess(h, 0);
+            (void) hipGetLastError();
+            if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
+                fprintf(stderr, "g9: glimmer G9_RS_P2P: card %d refused peer access to card %d (%s): rank %d's sums through host memory\n", w, h,
+                        hipGetErrorString(pe), q);
+                continue;
+            }
+            G9_CK(hipSetDevice(h));
+            void * p = nullptr;
+            const char * kind = "uncached";
+#ifdef hipDeviceMallocUncached
+            if (hipExtMallocWithFlags(&p, nb + nf, hipDeviceMallocUncached) != hipSuccess) { (void) hipGetLastError(); p = nullptr; }
+#endif
+            if (!p) {
+                kind = "fine-grained";
+                if (hipExtMallocWithFlags(&p, nb + nf, hipDeviceMallocFinegrained) != hipSuccess) {
+                    (void) hipGetLastError();
+                    fprintf(stderr, "g9: glimmer G9_RS_P2P: no uncached / fine-grained memory on card %d: rank %d's sums through host memory\n", h, q);
+                    continue;
+                }
+            }
+            G9_CK(hipMemset(p, 0, nb + nf));   // flags start at 0, as the host ones
+            G9_CK(hipDeviceSynchronize());
+            p2p_mem[q] = p; p2p[q] = true;
+            for (int r = 0; r < 2; ++r) {   // the same address on both cards (the writer maps the holder's memory at its addresses)
+                dbuf[r][q] = (float *) p;
+                dfl[r][q] = (int *) ((char *) p + nb);
+            }
+            fprintf(stderr, "g9: glimmer G9_RS_P2P: rank %d (card %d) writes its sums into card %d's VRAM (%s, %.1f MiB)\n", q, w, h, kind,
+                    (nb + nf) / 1048576.0);
+        }
+        if (e || p2p[0] || p2p[1])
+            fprintf(stderr, "g9: glimmer G9_RS_P2P=%d: %s (can-access-peer %d->%d %d, %d->%d %d)\n", want,
+                    p2p[0] && p2p[1] ? "symmetric" : p2p[0] || p2p[1] ? "one way" : "host memory", dev[0], dev[1], can[0], dev[1], dev[0], can[1]);
+    }
     ~GlTsComm() {
+        int prev = 0;
+        (void) hipGetDevice(&prev);
+        for (int q = 0; q < 2; ++q)
+            if (p2p_mem[q]) { (void) hipSetDevice(dev[q ^ 1]); (void) hipFree(p2p_mem[q]); }
+        (void) hipSetDevice(prev);   // the Glimmer destructor goes on with rank 0's card
         for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
         if (flags) (void) hipHostFree(flags);
         if (err) (void) hipHostFree(err);

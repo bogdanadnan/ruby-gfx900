@@ -22,6 +22,7 @@
 //      so a rejected draft leaves nothing to undo.
 #pragma once
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -32,6 +33,7 @@
 #include <vector>
 #include "device.h"
 #include "gguf_file.h"
+#include "gl_w4.h"
 #include "mv.h"
 #include "tq1.h"
 
@@ -169,6 +171,26 @@ inline int walk(const LatticeRow * lat, int n, float p_min, int32_t * out, float
     return k;
 }
 
+// mmqk_pk items for a product of nt rows (1 .. ING): ceil(nt / 16) int pairs (rows << 16 | matrix 0, first row), 16 rows
+// an item, the last rounded up to 8 (the kernel's step: up to 7 pad rows read and written). Returns the items.
+inline int pk_items(int nt, int * it) {
+    int n = 0;
+    for (int r0 = 0; r0 < nt; r0 += 16, ++n) {
+        it[2 * n] = ((std::min(16, nt - r0) + 7) / 8 * 8) << 16;
+        it[2 * n + 1] = r0;
+    }
+    return n;
+}
+// k_smv's split of nb 256-weight blocks (a matrix of N rows, 32 rows a workgroup): slices of nbk blocks, about 256
+// workgroups in all (want > 0: at most want slices; 1: none). Returns the slices; nbk the blocks of each but the last.
+inline int smv_split(int64_t N, int nb, int want, int & nbk) {
+    const int rb = (int) std::max<int64_t>(1, N / 32);
+    if (want <= 0) want = std::max(1, (256 + rb - 1) / rb);
+    want = std::max(1, std::min(want, nb));
+    nbk = (nb + want - 1) / want;
+    return (nb + nbk - 1) / nbk;
+}
+
 } // namespace dfl2
 
 // ---- the model's metadata, its tensor manifest and the host-side repack (no GPU needed) ----
@@ -265,7 +287,11 @@ public:
     // VRAM besides the weights: pass buffers + logits; each context adds DFlash2Ctx::bytes()
     static size_t scratch_bytes(int64_t n_vocab);
     void set_stream(hipStream_t s) { st_ = s; }
-    void set_gemm(Gemm * g) { gemm_ = g; }   // optional: prefill chunks of >= 16 rows through the GEMM instead of matvecs
+    // optional: ingest chunks of >= 16 rows through the GEMM instead of matvecs, when the packed 16-column kernels are
+    // off (not gfx900, G9_DFL_PK=0 or G9_MMQK_PK=0); with them, every Q4_K product of up to ING rows is one weight pass
+    void set_gemm(Gemm * g) { gemm_ = g; }
+    bool packed() const { return pk_ || w4_; }   // the Q4_K products read each matrix once for up to 16 rows
+    bool w4() const { return w4_; }               // ... on k_gl_w4 (gl_w4.h, G9_DFL_W4=1, the default), else mmqk_pk_items
 
     // n tap rows [n][TW] fp32 on this card (layer taps[k]'s input at floats k * E of a row) at positions pos0 .. pos0 + n - 1.
     // pos0 < ctx.hi: positions from pos0 on are dropped first. pos0 > ctx.hi: a gap, the older context is dropped.
@@ -291,17 +317,33 @@ public:
 
 private:
     void mvq(const std::string & name, const void * q8, int K, float * out, int nt);
+    // nw (<= GLW4_JOBS) matrices of one K on the same q8_1 rows: one k_gl_w4 launch (a launch each when it is off)
+    void mvq_n(const std::string * names, int nw, const void * q8, int K, float * const * out, int nt);
     void smv(const std::string & name, const float * x, float * out, int nt);   // a BF16 / TQ1R small matrix on fp32 rows
     const DevMat & M(const std::string & n) const;
     const float * V(const std::string & n) const;
     void ingest_rows(DFlash2Ctx & ctx, const float * taps, int n, int pos0);
+    void load_q4k(const GGUFFile & f);   // the Q4_K matrices in v4 layout (qm_), whatever pick_layout would choose
+
+    // G9_DFL_PROF=N (N >= 1; default off): GPU time of every stage of every draft and ingest (hip events between the
+    // kernels, nothing recorded when off), averages printed every N drafts
+    struct Prof;
+    std::unique_ptr<Prof> prof_;
+    void pmark(int cat);   // the time since the previous mark goes to cat (-1: a new sequence starts here)
 
     DFlash2Spec spec_;
     DFlash2Target tgt_;
     Opts opt_;
     hipStream_t st_;
     Gemm * gemm_ = nullptr;
-    std::unique_ptr<Weights> w_;
+    std::unique_ptr<Weights> w_;            // the F32 vectors (norms)
+    std::map<std::string, DevMat> qm_;      // the Q4_K matrices, v4 layout (load_q4k)
+    DevBuf q4_;                             // their arena
+    bool pk_ = false;                       // mvq on mmqk_pk_items
+    bool w4_ = false;                       // mvq on k_gl_w4 (G9_DFL_W4, default 1; ahead of pk_)
+    DevBuf w4y_;                            // k_gl_w4's packed activations (this stream's)
+    DevBuf items_;                          // mmqk_pk items for nt = 1 .. ING rows: [nt - 1][ING / 16][2] ints
+    DevBuf smvp_;                           // k_smv split-K partials
     float lscale_ = 0, cap_pre_ = 0, cap_post_ = 0;
     struct SmallDev { ggml_type type = GGML_TYPE_COUNT; int64_t K = 0, N = 0; const uint16_t * bf = nullptr; const uint32_t * codes = nullptr; const float * d = nullptr; };
     std::map<std::string, SmallDev> sm_;
