@@ -2912,7 +2912,7 @@ int main(int argc, char ** argv) {
     // first other message's text changed; the boundary is where the two token lists part (inside that message's header,
     // the same for every conversation with this system prompt and tools). 0 when there is nothing before that message,
     // or under 256 tokens.
-    auto sys_boundary = [&](common_chat_templates_inputs in, const std::vector<int32_t> & toks) -> int {
+    auto sys_boundary = [&](common_chat_templates_inputs in, const std::set<std::string> & not_listed, const std::vector<int32_t> & toks) -> int {
         size_t i = 0;
         while (i < in.messages.size() && (in.messages[i].role == "system" || in.messages[i].role == "developer")) ++i;
         if (i >= in.messages.size() || (i == 0 && in.tools.empty())) return 0;
@@ -2921,7 +2921,7 @@ int main(int argc, char ** argv) {
         else if (!mm.content_parts.empty()) mm.content_parts[0].text.insert(0, "~#");
         else return 0;
         const auto t0 = clk::now();
-        const std::vector<int32_t> alt = tx.prompt_tokens(common_chat_templates_apply(tx.templates(), in));
+        const std::vector<int32_t> alt = tx.prompt_tokens(g9api::apply_tools(tx.templates(), in, not_listed));
         const size_t lim = std::min(alt.size(), toks.size());
         const int b = (int) (std::mismatch(toks.begin(), toks.begin() + lim, alt.begin()).first - toks.begin());
         if (getenv("G9_SYS_CHECKPOINT_LOG"))
@@ -3011,7 +3011,8 @@ int main(int argc, char ** argv) {
         // instead its tool-call grammar (tool_choice auto) applies from the first answer token, not lazily
         if (need_call && !ink_chat) in.tool_choice = COMMON_CHAT_TOOL_CHOICE_AUTO;
         common_chat_params & cp = *p.cp;
-        cp = common_chat_templates_apply(tx.templates(), in);
+        const auto not_listed = g9api::tools_not_listed(body);
+        cp = g9api::apply_tools(tx.templates(), in, not_listed);
         auto pp = std::make_shared<common_chat_parser_params>(cp);
         pp->parser = cp.parser;
         // Print the template's preserved tokens into the reply, as llama-server does: Qwen4 has <think>, </think>,
@@ -3090,7 +3091,7 @@ int main(int argc, char ** argv) {
         }
         if (images.empty()) {
             p.toks = tx.prompt_tokens(cp);
-            if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, p.toks);
+            if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, not_listed, p.toks);
         }
         else {   // text tokens + image rows (encoded here, outside the engine thread)
             std::vector<VisionSeg> segs;

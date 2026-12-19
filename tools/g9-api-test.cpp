@@ -181,6 +181,30 @@ int main() {
     }
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"unknown_block"}]}]})")); }),
           "anth.unknown user block refused");
+    {   // defer_loading: a tool ToolSearch loaded stands where it was loaded, not in the system prompt's list (which must not change)
+        const char * req = R"({"max_tokens":5,"messages":[{"role":"user","content":"hi"},
+            {"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"ToolSearch","input":{"query":"x"}}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"tool_reference","tool_name":"Web"}]}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"tool_reference","tool_name":"Web"},{"type":"tool_reference","tool_name":"Gone"}]}]}],
+            "tools":[{"name":"Bash","input_schema":{"type":"object"}},
+                     {"name":"Web","description":"find \"it\"","input_schema":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]},"defer_loading":true},
+                     {"name":"Hold","input_schema":{"type":"object"},"defer_loading":true}]})";
+        const json b = json::parse(req);
+        json o = g9api::anthropic_to_oai(b);
+        CHECK(o["messages"][2]["content"] == "Loaded tool: Web\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"Web\", \"description\": \"find \\\"it\\\"\", "
+              "\"parameters\": {\"type\": \"object\", \"properties\": {\"q\": {\"type\": \"string\"}}, \"required\": [\"q\"]}}}\n</tools>", "anth.defer_loading definition at its tool_reference");
+        CHECK(o["messages"][3]["content"] == "Loaded tool: Web\nLoaded tool: Gone", "anth.defer_loading definition once; an unknown tool by name");
+        CHECK(o["tools"].size() == 3, "anth.defer_loading the parser still gets every tool");
+        CHECK(g9api::tools_not_listed(o) == std::set<std::string>({"Web", "Hold"}), "anth.defer_loading tools left out of the prompt's list");
+        json s = b; s["tools"].push_back({{"type", "tool_search_tool_regex_20251119"}, {"name", "tool_search_tool_regex"}});
+        o = g9api::anthropic_to_oai(s);
+        CHECK(g9api::tools_not_listed(o).empty() && o["messages"][2]["content"] == "Loaded tool: Web", "anth.defer_loading with a server tool search (not run here): all listed, as before");
+        json c = b; c["tool_choice"] = {{"type", "tool"}, {"name", "Hold"}};
+        CHECK(g9api::tools_not_listed(g9api::anthropic_to_oai(c)).empty(), "anth.defer_loading a forced tool is listed");
+        json d = b; for (auto & t : d["tools"]) t.erase("defer_loading");
+        o = g9api::anthropic_to_oai(d);
+        CHECK(g9api::tools_not_listed(o).empty() && o["messages"][2]["content"] == "Loaded tool: Web", "anth.no defer_loading: as before");
+    }
     {   // effort: output_config.effort, else reasoning_effort; explicit thinking: disabled always keeps thinking off
         json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":"x"}],"output_config":{"effort":"off"},"reasoning_effort":"high","thinking":{"type":"enabled","budget_tokens":1024}})"));
         CHECK(o["reasoning_effort"] == "off" && !o.contains("enable_thinking"), "anth.output_config.effort wins over reasoning_effort and thinking enabled");

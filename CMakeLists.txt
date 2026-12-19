@@ -156,6 +156,12 @@ add_executable(g9-api-test EXCLUDE_FROM_ALL tools/g9-api-test.cpp)
 target_link_libraries(g9-api-test PRIVATE llama-common)
 target_include_directories(g9-api-test PRIVATE ${LCPP}/vendor)
 set_target_properties(g9-api-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+# CPU only (a model file's vocabulary and template, no weights read): successive /v1/messages bodies of a chat that
+# loads tools with ToolSearch (defer_loading) keep each earlier prompt as their start. Run: g9-defer-test model.gguf req1.json req2.json ...
+add_executable(g9-defer-test EXCLUDE_FROM_ALL tools/g9-defer-test.cpp src/text/text.cpp)
+target_link_libraries(g9-defer-test PRIVATE llama-common)
+target_include_directories(g9-defer-test PRIVATE src/text ${LCPP}/vendor)
+set_target_properties(g9-defer-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_executable(g9-grammar-test EXCLUDE_FROM_ALL tools/g9-grammar-test.cpp src/text/text.cpp)
 target_link_libraries(g9-grammar-test PRIVATE llama-common)
 target_include_directories(g9-grammar-test PRIVATE src/text)

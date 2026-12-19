@@ -4,13 +4,15 @@
 // caller's format. JSON only: no engine, so g9-api-test checks it on the CPU.
 #pragma once
 #include "chat.h"
-#include <set>
+#include <algorithm>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <cstdio>
 #include <ctime>
 #include <chrono>
 #include <functional>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -183,7 +185,36 @@ inline std::string ollama_done_reason(const std::string & finish) { return finis
 // become text instead of a 400: a tool_reference (ToolSearch naming a deferred tool) as "Loaded tool: NAME", the same
 // text llama.cpp's chat.cpp gives it; an image (no vision in tool messages) as a placeholder; any other block with a
 // string "text" as that text.
-inline std::string anth_text_of(const json & content, const char * where, bool tool_result = false) {
+// v as the chat templates' tojson writes it: dump() with a space after ',' and ':'
+inline std::string spaced_json(const json & v) {
+    if (!v.is_structured() || v.empty()) return v.dump();
+    std::string s;
+    for (auto it = v.begin(); it != v.end(); ++it) {
+        if (!s.empty()) s += ", ";
+        if (v.is_object()) s += json(it.key()).dump() + ": ";
+        s += spaced_json(*it);
+    }
+    return v.is_object() ? "{" + s + "}" : "[" + s + "]";
+}
+
+// Tools sent with defer_loading (Claude Code's ToolSearch): as in Anthropic's API the model sees one where a
+// tool_reference loads it, not in the system prompt's list. Listing it there changed the start of the prompt, so every
+// ToolSearch made the server read the whole chat again (3 minutes at 166K tokens). take() gives the definition once, at
+// the first reference: the text at any place then depends only on what stands before it.
+struct Deferred {
+    std::map<std::string, json> tools;
+    std::set<std::string> shown;
+    std::string take(const json & block) {
+        const json & n = block.contains("tool_name") ? block.at("tool_name") : block.contains("name") ? block.at("name") : json();
+        const std::string name = n.is_string() ? n.get<std::string>() : std::string();
+        std::string s = "Loaded tool: " + name;
+        const auto it = tools.find(name);
+        if (it != tools.end() && shown.insert(name).second) s += "\n<tools>\n" + spaced_json(it->second) + "\n</tools>";
+        return s;
+    }
+};
+
+inline std::string anth_text_of(const json & content, const char * where, bool tool_result = false, Deferred * defer = nullptr) {
     if (content.is_string()) return content.get<std::string>();
     if (!content.is_array()) throw bad_request(std::string(where) + " must be a string or a list of content blocks");
     std::string s;
@@ -191,10 +222,7 @@ inline std::string anth_text_of(const json & content, const char * where, bool t
     for (auto & bl : content) {
         const std::string t = bl.is_object() ? bl.value("type", "") : "";
         if (t == "text") add(str_of(need(bl, "text", "text block"), "text"));
-        else if (tool_result && t == "tool_reference") {
-            const json & n = bl.contains("tool_name") ? bl.at("tool_name") : bl.contains("name") ? bl.at("name") : json();
-            add("Loaded tool: " + (n.is_string() ? n.get<std::string>() : std::string()));
-        }
+        else if (tool_result && t == "tool_reference") { Deferred none; add((defer ? *defer : none).take(bl)); }
         else if (tool_result && t == "image") add("[image omitted: images are not supported in tool results]");
         else if (tool_result && bl.is_object() && bl.contains("text") && bl.at("text").is_string()) add(bl.at("text").get<std::string>());
         else if (t == "image") throw bad_request(std::string("image blocks are not supported in ") + where);
@@ -229,6 +257,28 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
         if (!mt.is_number_integer() || mt.get<long long>() < 1) throw bad_request("max_tokens must be a positive integer");
         o["max_tokens"] = mt;
     }
+    Deferred defer;
+    if (b.contains("tools")) {
+        const json & ts = b.at("tools");
+        if (!ts.is_array()) throw bad_request("tools must be a list");
+        json out = json::array();
+        bool server_search = false;   // Anthropic's own tool search, not run here: nothing could load a tool, so all are listed
+        for (auto & t : ts) if (t.is_object() && t.value("type", "").rfind("tool_search_tool", 0) == 0) server_search = true;
+        for (auto & t : ts) {
+            if (!t.is_object()) throw bad_request("each tool must be an object");
+            const std::string ty = t.value("type", "custom");
+            if (ty != "custom") { skipped_tool(ty); continue; }   // Anthropic's own tools (web_search_..., tool_search_...) run on their servers
+            json fn = {{"name", str_of(need(t, "name", "tool"), "tool name")}};
+            if (t.contains("description")) fn["description"] = t.at("description");
+            fn["parameters"] = need(t, "input_schema", "tool");
+            out.push_back(json{{"type", "function"}, {"function", fn}});
+            if (!server_search && t.contains("defer_loading") && t.at("defer_loading") == true) {
+                defer.tools[fn["name"]] = out.back();
+                out.back()["g9_not_listed"] = true;   // see tools_not_listed
+            }
+        }
+        if (!out.empty()) o["tools"] = out;
+    }
     if (b.contains("system")) msgs.push_back(json{{"role", "system"}, {"content", anth_text_of(b.at("system"), "system")}});
     const json & in = need(b, "messages", "messages");
     if (!in.is_array()) throw bad_request("messages must be a list");
@@ -250,15 +300,13 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
             for (auto & bl : c) {
                 const std::string t = bl.is_object() ? bl.value("type", "") : "";
                 if (t == "tool_result") {   // each its own tool message, before the user's text (they answer the last turn)
-                    std::string r = bl.contains("content") ? anth_text_of(bl.at("content"), "tool_result", true) : "";
+                    std::string r = bl.contains("content") ? anth_text_of(bl.at("content"), "tool_result", true, &defer) : "";
                     if (bl.value("is_error", false)) r = "Error: " + r;
                     msgs.push_back(json{{"role", "tool"}, {"tool_call_id", str_of(need(bl, "tool_use_id", "tool_result"), "tool_use_id")}, {"content", r}});
                 } else if (t == "text") parts.push_back(json{{"type", "text"}, {"text", str_of(need(bl, "text", "text block"), "text")}});
                 else if (t == "image") { parts.push_back(anth_image(bl)); img = true; }
-                else if (t == "tool_reference") {
-                    const json & n = bl.contains("tool_name") ? bl.at("tool_name") : bl.contains("name") ? bl.at("name") : json();
-                    parts.push_back(json{{"type", "text"}, {"text", "Loaded tool: " + (n.is_string() ? n.get<std::string>() : std::string())}});
-                } else if (t == "server_tool_use" || t == "web_search_tool_result" || t == "tool_search_tool_result") continue;
+                else if (t == "tool_reference") parts.push_back(json{{"type", "text"}, {"text", defer.take(bl)}});
+                else if (t == "server_tool_use" || t == "web_search_tool_result" || t == "tool_search_tool_result") continue;
                 else throw bad_request("content block type '" + t + "' is not supported in user messages");
             }
             if (parts.empty()) continue;
@@ -289,20 +337,6 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
         }
     }
     o["messages"] = msgs;
-    if (b.contains("tools")) {
-        const json & ts = b.at("tools");
-        if (!ts.is_array()) throw bad_request("tools must be a list");
-        json out = json::array();
-        for (auto & t : ts) {
-            if (!t.is_object()) throw bad_request("each tool must be an object");
-            const std::string ty = t.value("type", "custom");
-            if (ty != "custom") { skipped_tool(ty); continue; }   // Anthropic's own tools (web_search_..., tool_search_...) run on their servers
-            json fn = {{"name", str_of(need(t, "name", "tool"), "tool name")}, {"parameters", need(t, "input_schema", "tool")}};
-            if (t.contains("description")) fn["description"] = t.at("description");
-            out.push_back(json{{"type", "function"}, {"function", fn}});
-        }
-        if (!out.empty()) o["tools"] = out;
-    }
     o["parallel_tool_calls"] = true;
     if (b.contains("tool_choice")) {
         const json & tc = b.at("tool_choice");
@@ -316,6 +350,7 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
             json keep = json::array();
             if (o.contains("tools")) for (auto & t : o["tools"]) if (t["function"]["name"] == name) keep.push_back(t);
             if (keep.empty()) throw bad_request("tool_choice names a tool that is not in tools: " + name);
+            keep[0].erase("g9_not_listed");
             o["tools"] = keep;
             o["tool_choice"] = "required";
         } else throw bad_request("tool_choice.type must be auto, any, tool or none");
@@ -353,6 +388,23 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
     }
     if (!effort.is_null() && !think_disabled) o["reasoning_effort"] = effort;
     return o;
+}
+
+// the tools of a converted body that the prompt's tool list leaves out (anthropic_to_oai, defer_loading)
+inline std::set<std::string> tools_not_listed(const json & oai) {
+    std::set<std::string> s;
+    if (oai.contains("tools") && oai.at("tools").is_array())
+        for (auto & t : oai.at("tools")) if (t.is_object() && t.contains("g9_not_listed")) s.insert(t.at("function").at("name").get<std::string>());
+    return s;
+}
+
+// common_chat_templates_apply, the tools of not_listed left out of the prompt: the parser and the grammar still know them
+inline common_chat_params apply_tools(const common_chat_templates * tm, common_chat_templates_inputs in, const std::set<std::string> & not_listed) {
+    common_chat_params cp = common_chat_templates_apply(tm, in);
+    if (not_listed.empty()) return cp;
+    in.tools.erase(std::remove_if(in.tools.begin(), in.tools.end(), [&](const common_chat_tool & t) { return not_listed.count(t.name) > 0; }), in.tools.end());
+    cp.prompt = common_chat_templates_apply(tm, in).prompt;
+    return cp;
 }
 
 inline json anth_error(const std::string & type, const std::string & msg) {

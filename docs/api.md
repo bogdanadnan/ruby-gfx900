@@ -117,7 +117,7 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 |---|---|
 | `system` (string or text blocks), `messages` with string or block content | Yes |
 | Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. `redacted_thinking` is dropped; `document` blocks, image URLs and images inside a `tool_result` get 400. |
-| `tools` (client tools with `input_schema`) | Yes. Server tools (web search and so on) get 400. |
+| `tools` (client tools with `input_schema`) | Yes. Server tools (web search and so on) are left out, and the log names each type once. A tool with `defer_loading: true` (Claude Code's ToolSearch) is not in the prompt's tool list: its definition is written once, where a `tool_reference` first loads it, so the start of the prompt, and the state the server keeps for it, stay the same when a tool is loaded. The parser and the grammar know every tool. With Anthropic's own `tool_search_tool_*` in the list (not run here), all tools are listed. |
 | `tool_choice`: `auto`, `any`, `none`, `{"type": "tool", "name"}`, `disable_parallel_tool_use` | Yes |
 | `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | Yes |
 | `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. `budget_tokens` is not enforced. Without the field, the server's default is used (thinking on unless `--no-think`). |
