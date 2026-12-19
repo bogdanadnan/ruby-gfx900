@@ -265,7 +265,11 @@ class Router:
         env.pop("G9_VRAM_LIMIT_GB", None)            # the router plans the cards; a ballast per process would stack
         env.pop("API_KEY", None)
         env.update(env_extra)
-        cards = [self.parent_hip[c] if c < len(self.parent_hip) else str(c) for c in b.cards]
+        if all(self.cards[c].get("hip_env") is not None for c in b.cards):
+            # the card's number among every GPU this process's ROCR_VISIBLE_DEVICES shows (a display Radeon counts)
+            cards = [str(self.cards[c]["hip_env"]) for c in b.cards]
+        else:                                        # RUBY_HIP_MAP=0: 2.1.2 (gfx906 indices)
+            cards = [self.parent_hip[c] if c < len(self.parent_hip) else str(c) for c in b.cards]
         env["HIP_VISIBLE_DEVICES"] = ",".join(cards)
         if e.get("split"):
             env["G9_SPLIT"] = env_extra.get("G9_SPLIT", "1,0")
@@ -394,6 +398,24 @@ class Router:
             if b.proc:
                 self._kill(b)
 
+    def ollama_tag(self, n):
+        """an Ollama /api/tags entry for a recorded model, from the registry (no backend needed)."""
+        e = self.backends[n].entry
+        size = 0
+        for f in e.get("files", [e["file"]]):
+            try:
+                size += os.path.getsize(ruby.model_path(self.mdir, f))
+            except OSError:
+                pass
+        try:
+            mt = os.path.getmtime(ruby.model_path(self.mdir, e["file"]))
+        except OSError:
+            mt = time.time()
+        arch = e.get("arch") or ""
+        return {"name": n, "model": n, "modified_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mt)), "size": size,
+                "digest": "", "details": {"parent_model": "", "format": "gguf", "family": arch, "families": [arch],
+                                          "parameter_size": "", "quantization_level": e.get("quant") or ""}}
+
     def status(self):
         r = self.reserved()
         return {"cards": [{"index": c["index"], "label": c["label"], "usable_gb": round(ruby.usable_gb(c), 1),
@@ -472,6 +494,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                         "ruby": R.backends[n].info()})
         if u.path == "/ruby/status":
             return self.send_json(200, R.status())
+        if u.path in ("/api/tags", "/api/version") and ruby.switch("RUBY_SERVE_OLLAMA"):
+            # Ollama clients ask these first, before any model is loaded (RUBY_SERVE_OLLAMA=0: passed to a loaded model)
+            if u.path == "/api/version":
+                return self.send_json(200, {"version": "0.13.0"})
+            return self.send_json(200, {"models": [R.ollama_tag(n) for n in R.order]})
         q = urllib.parse.parse_qs(u.query)
         if "model" in q:
             n = R.resolve(q["model"][0])
@@ -503,6 +530,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 j = json.loads(body)
                 if isinstance(j, dict):
                     model = j.get("model")
+                    if not model and u.path.startswith("/api/") and ruby.switch("RUBY_SERVE_OLLAMA"):
+                        model = j.get("name")         # Ollama's older field (/api/show, /api/pull ...)
             except ValueError:
                 pass
         if u.path in ("/ruby/load", "/ruby/unload"):

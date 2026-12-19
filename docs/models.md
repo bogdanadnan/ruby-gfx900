@@ -8,10 +8,13 @@ a request asks for it.
 In the Docker image these are subcommands. Make an alias once:
 
 ```bash
-alias ruby="docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-add video \
-  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined \
-  -p 127.0.0.1:8080:8080 -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest"
+mkdir -p ~/models
+alias ruby="docker run --rm -it --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest"
 ```
+
+`pull`, `list`, `add` and `remove` need no GPU access and no port: they read the cards from `/sys`. With `--user` the
+files are yours, and `ruby list` works while a server holds port 8080. `ruby serve` needs the GPU flags and the port
+(see [Serve several models](#serve-several-models)).
 
 From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/models` (or `--models-dir`).
 
@@ -36,8 +39,8 @@ two 32 GB cards a model stays on one card (a layer split is slower), so the othe
 A mix of a 32 GB and a 16 GB card gets the 1 x 32 GB pick. Qwen4 also needs about 12 GB of system RAM for its
 per-layer embeddings, and for the Qwen models the vision projector is downloaded too (`--no-vision` skips it).
 For Qwen4-35B-A3B, `ruby pull` also fetches the separate MTP head, `mtp-Qwen4-35B-A3B-1207-Q8_0.gguf` (Qwen's
-2026-12-07 MTP update, 0.9 GB, sha256 checked), into the same folder; g9-server loads it from there and the printed
-command uses `MTP=auto`. `--no-mtp-head` skips the download (a head already in the folder is still loaded;
+2026-12-07 MTP update, 0.9 GB, sha256 checked), into the same folder; g9-server loads it from there with `--mtp auto` (the image's default).
+If the head can't be downloaded, the model is recorded without it and a warning says so; pull again later to add it. `--no-mtp-head` skips the download (a head already in the folder is still loaded;
 `--mtp-file none` turns it off). It comes from [Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF);
 `scripts/mtp-head.py build OUT --like MODEL` builds the same file from upstream ([mtp-head.md](mtp-head.md)). One head serves every Qwen4 quant.
 "Up to 32K" means Ruby's fit check lowers the context to what fits the card.
@@ -68,8 +71,12 @@ ruby remove mymodel                                        # forgets it; the fil
 ## Serve several models
 
 ```bash
-ruby serve
+docker run --rm -it --name ruby --device=/dev/kfd --device=/dev/dri --group-add video \
+  --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined --ulimit memlock=-1 \
+  -p 127.0.0.1:8080:8080 -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest serve
 ```
+
+(`python3 scripts/ruby.py serve` from a clone, with `g9-server` on the `PATH` or `--server-bin`.)
 
 One endpoint on port 8080 (`--port`), every recorded model under its name:
 
@@ -81,7 +88,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 - The request's `model` picks the model. The first request for a model starts its `g9-server` (on 127.0.0.1
   inside the container) and waits until it is ready. Streaming, tool calls, images and the other routes pass
   straight through; any request with a JSON `model` field is routed (OpenAI, Anthropic and Ollama style bodies,
-  and `name:latest` works).
+  and `name:latest` works). `GET /api/tags` and `/api/version` answer from the list of recorded models, before any
+  is loaded, so Ollama clients see every model.
 - Ruby plans which models fit together from the measured VRAM numbers of each quant, card by card: on two 32 GB
   cards, Qwen4 on one card and Qwen3.8 on the other both stay loaded. When a model doesn't fit next to the loaded
   ones, the least recently used idle models are unloaded first, only as many as needed. A model that is answering
@@ -92,6 +100,13 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 - `--preload qwen4` loads a model at start; `--idle-unload 30` unloads a model idle for 30 minutes.
 - `-e API_KEY=...`: clients must send `Authorization: Bearer KEY` (or `x-api-key: KEY`).
 - Each model's server log is `/tmp/ruby-serve/NAME.log` in the container (`RUBY_LOG_DIR`).
+
+The printed commands mount the models folder you pulled into, keep the server on this machine (`127.0.0.1`), and pick
+the card with `HIP_VISIBLE_DEVICES` when it is not GPU 0 (another AMD GPU in the machine, or a 16 GB card before a 32 GB
+one). Switches, each `0` for 2.1.2's behaviour: `RUBY_DOCKER_CMD` (those printed commands), `RUBY_HIP_MAP` (card numbers
+count every AMD GPU ROCm sees, in its order), `RUBY_MTP_AUTO` (pulled entries run `--mtp auto`, as the image does),
+`RUBY_HEAD_OPTIONAL` (a failed MTP head download doesn't stop the pull), `RUBY_SERVE_OLLAMA` (`ruby serve` answers
+`/api/tags` and `/api/version` itself).
 
 Other settings: `RUBY_LOAD_TIMEOUT` (seconds a model may take to load, default 900), `RUBY_QUEUE_TIMEOUT` (seconds a
 request waits for busy models to free a card, default 600), `RUBY_REQUEST_TIMEOUT` (seconds of silence from a model
