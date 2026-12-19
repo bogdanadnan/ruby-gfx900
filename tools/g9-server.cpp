@@ -390,6 +390,12 @@ static bool sys_checkpoint = false;
 // its prompt again. G9_CHAT_RESUME_MIN (default 512): a conversation is kept only when its checkpoint holds at least this
 // many tokens past what the new request shares with it.
 static size_t chat_resume_mb = 0;
+// G9_CKPT_HOST_MB (default 4096): pinned host RAM for one engine's recurrent-state checkpoints (each card's with --cards),
+// shared out over its slots. 2.1.2: 4 GiB fixed, on top of any host KV and chat resume.
+static size_t ckpt_host_bytes() {
+    static const size_t b = (size_t) (getenv("G9_CKPT_HOST_MB") ? std::max(0, atoi(getenv("G9_CKPT_HOST_MB"))) : 4096) << 20;
+    return b;
+}
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
 static int chat_resume_min = 512;
 
@@ -437,7 +443,7 @@ public:
         const int nv = ckpt_vram_per_slot(n_slots);   // checkpoints a slot keeps in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
             m_->use_slot(s);
-            S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ((size_t) 4 << 30) / n_slots);
+            S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ckpt_host_bytes() / n_slots);
         }
         m_->use_slot(0);
         if (chat_resume_mb > 0) {   // the KV rows must be plain prefixes on one card, the state copied on the model's stream
@@ -455,8 +461,8 @@ public:
         // while a prompt is read: is its client still there (between two chunks, and between two layers on one card), and with
         // several slots the steps of the other chats
         const bool share = sched_ && n_slots > 1;
-        m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
-        m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
+        m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share) breathe(in_chunk); };
+        m_->yield_want = [this, share] { gone_mid(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); g_pf.mark(pf_off_ + m_->slot(), m_->n_past()); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
@@ -563,6 +569,7 @@ private:
         bool ready = false, reading = false;      // prompt read: decoding; its prefill is running
         size_t need = 0; int skips = 0;           // tokens left to read (estimate); times another prefill went first
         bool dirty = false;                       // a read did not finish: the state is past cur, so the next read rewinds
+        size_t kept = 0;                          // G9_READ_KEEP: the prefix a read stopped by its client kept (a checkpoint), 0: none
         bool bl_ok = false;                       // ph / pt complete: MTP can go on
         DevBuf hb;                                // HBC rows: the h of pt's pairs once the model's buffer is reused
         bool in_model = false;                    // ph points into the model's h_n rows (until another call)
@@ -695,6 +702,7 @@ private:
         const int N = (int) T.size();
         out.n_prompt = N;
         gone_check(s);   // before anything of the slot changes
+        S.kept = 0;
         S.max_new = std::min(j.r.max_tokens, n_ctx_ - N - 8);
         S.maxstop = 0;
         for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
@@ -1360,6 +1368,10 @@ private:
         S.done = true; S.bl_ok = false; S.in_model = false; S.pt.clear();
         if (S.job->gone() && !S.ready) {   // stopped while it was read: cur is still what the slot shared with the prompt (read())
             S.job->cancel = true; S.job->out.finish = "cancelled"; S.mtp_n = std::min(S.mtp_n, S.cur.size()); S.t1 = clk::now();
+            if (S.kept > S.cur.size() && S.kept < S.job->T.size()) {   // G9_READ_KEEP: the slot holds what was read (dirty: the next read restores it)
+                S.cur.assign(S.job->T.begin(), S.job->T.begin() + S.kept);
+                S.mtp_n = mtp_d_ > 0 ? S.kept : 0;
+            }
             return;
         }
         S.job->err = what; S.cur.clear(); S.mtp_n = 0;
@@ -1477,6 +1489,7 @@ private:
             if (S.need >= 4096) {   // a long read: where the prompt stops being one of the chats the slots hold
                 size_t at = 0; int w = -1;
                 for (int s = 0; s < (int) S_.size(); ++s) {
+                    if (s == rd_slot_ && rd_skip_) continue;   // the reader thread may be assigning its cur
                     const auto & c = S_[s].cur; size_t L = 0;
                     while (L < c.size() && L < T.size() && c[L] == T[L]) ++L;
                     if (c.size() >= 4096 && L < c.size() && (w < 0 || L > at)) { w = s; at = L; }
@@ -1567,10 +1580,10 @@ private:
         }
         rd_->set_cus(rd_cus_);
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
-        rd_->yield_fn = [](bool) {};
+        rd_->yield_fn = [this](bool in_chunk) { if (!in_chunk) gone_edge(rd_slot_, *rd_); };
         rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); g_pf.mark(pf_off_ + rd_slot_, rd_->n_past()); };
         rd_->yield_want = [this] {   // between two layers
-            gone_check(rd_slot_);
+            gone_mid(rd_slot_);
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
             rd_left_ = rd_total_ - std::min(rd_total_, (size_t) rd_->n_past());
             return false;
@@ -1710,9 +1723,33 @@ private:
     std::condition_variable rcv_;
     bool rd_go_ = false, rstop_ = false, rd_done_ = false;   // rd_done_: under qm_
     int rd_slot_ = -1, rd_cus_ = 40;       // the slot lent to it (-1: idle)
+    // G9_RD_SKIP (default 1): admit()'s log of where a long prompt leaves a slot's chat skips the slot lent to the reader,
+    // whose cur the reader thread assigns meanwhile (a read of a vector being reallocated). 0: as 2.1.2
+    const bool rd_skip_ = !getenv("G9_RD_SKIP") || atoi(getenv("G9_RD_SKIP")) != 0;
     // the client of slot s's request has left: stop reading (read_prompt / the reader catch it, fail() keeps what is valid)
     void gone_check(int s) const {
         if (s >= 0 && S_[s].job && S_[s].job->gone()) throw std::runtime_error("client gone");
+    }
+    // G9_READ_KEEP (default 1): a prompt read whose client left stops at the start of its next chunk, not between two layers,
+    // and keeps what it read: a checkpoint of those tokens, and the slot holds them (fail()), so a retry of the same prompt
+    // reads only the rest. 2.1.2 threw that work away: a prompt that takes longer to read than the client waits was read
+    // from its start on every retry, and never finished (issue 35's loop). It costs at most one chunk's read after the
+    // client left. 0: stop between two layers, keep nothing (2.1.2).
+    const bool keep_read_ = !getenv("G9_READ_KEEP") || atoi(getenv("G9_READ_KEEP")) != 0;
+    void gone_mid(int s) const { if (!keep_read_) gone_check(s); }   // between two layers of a chunk
+    void gone_edge(int s, Qwen35 & m) {                               // at a chunk's start: every earlier chunk done, nothing of this one
+        if (s < 0 || !S_[s].job || !S_[s].job->gone()) return;
+        Slot & S = S_[s];
+        const std::vector<int32_t> & T = S.job->T;
+        const size_t n = (size_t) std::max(0, m.n_past());
+        if (keep_read_ && S.job->r.imgs.empty() && n > S.cur.size() && n + 1 < T.size()) {
+            m.prepare_checkpoint();
+            S.ck->save(std::vector<int32_t>(T.begin(), T.begin() + n), m.stream());
+            G9_CK(hipStreamSynchronize(m.stream()));
+            S.kept = n;
+            fprintf(stderr, "g9-server: slot %d: the client left while its prompt was read: the %zu tokens read so far are kept\n", s, n);
+        }
+        throw std::runtime_error("client gone");
     }
     void mark_read(int s, int pos) {   // GET /slots: after each chunk of the prompt
         if (s >= 0) live_[s].n_prompt_processed.store(std::max(0, pos - live_[s].n_prompt_cache.load(std::memory_order_relaxed)), std::memory_order_relaxed);
@@ -1856,7 +1893,7 @@ public:
         InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8;
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
-        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, (size_t) 4 << 30);
+        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, ckpt_host_bytes());
         warmup();
     }
     // G9_WARMUP (default 1; --no-warmup): at load, a dummy prompt of one ubatch + 160 tokens through forward, its last
@@ -2090,7 +2127,7 @@ public:
         const int nv = ckpt_vram_per_slot((int) S_.size());
         for (int s = 0; s < (int) S_.size(); ++s) {   // a store a slot (each slot's state keeps its addresses)
             m_->use_slot(s);
-            S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ((size_t) 4 << 30) / S_.size());
+            S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ckpt_host_bytes() / S_.size());
         }
         m_->use_slot(0);
         warmup();
@@ -2469,9 +2506,19 @@ struct Reply {
 };
 // not streamed: the whole reply, parsed with the same rescue as streaming; a half-read call is given as the text it
 // was, not as a call
-static Reply run_whole(GenEngine & eng, const Prep & p) {
+// G9_WHOLE_PROBE (default 1): a request answered in one piece (no stream) stops when its client leaves. Its socket is looked
+// at once a second (as a stream's KeepAlive does) and the request ends as cancelled. 2.1.2 never set `gone` for these: a
+// client that timed out left its request reading and writing to the end, holding a slot, while its retry queued behind
+// it. 0: run to the end (2.1.2).
+static bool whole_probe() { static const bool on = !getenv("G9_WHOLE_PROBE") || atoi(getenv("G9_WHOLE_PROBE")) != 0; return on; }
+static Reply run_whole(GenEngine & eng, const Prep & p, const httplib::Request * rq = nullptr) {
     Reply r;
+    std::unique_ptr<KeepAlive> watch;
+    if (rq && p.g.gone && whole_probe())
+        watch = std::make_unique<KeepAlive>([](const char *, size_t) { return true; }, std::chrono::milliseconds(0), "", p.g.gone,
+                                            [rq] { return !rq->is_connection_closed(); });
     r.o = gen_counted(eng, p.toks, p.g, [](const std::string &, bool) { return true; });
+    watch.reset();
     StreamGuard guard;
     guard.consumed_end = p.consumed;
     guard.step(r.o.text, true, p.parse);
@@ -3130,7 +3177,7 @@ int main(int argc, char ** argv) {
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
-            try { r = run_whole(eng, p); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
+            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { oai_err(res, 500, e.what(), "server_error"); return; }
             const std::string fin = !r.msg.tool_calls.empty() ? "tool_calls" : r.o.finish;
             json ch = {{"index", 0}, {"message", oai_message(r.msg)}, {"finish_reason", fin}};
             if (want_lp) ch["logprobs"] = lp_json(r.o);
@@ -3268,7 +3315,7 @@ int main(int argc, char ** argv) {
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
-            try { r = run_whole(eng, p); } catch (const std::exception & e) { ollama_err(res, 500, e.what()); return; }
+            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { ollama_err(res, 500, e.what()); return; }
             json j = {{"model", model}, {"created_at", g9api::rfc3339_now()}};
             if (gen) {
                 j["response"] = r.msg.content;
@@ -3399,7 +3446,7 @@ int main(int argc, char ** argv) {
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
-            try { r = run_whole(eng, p); } catch (const std::exception & e) { anth_err(res, 500, e.what(), "api_error"); return; }
+            try { r = run_whole(eng, p, &rq); } catch (const std::exception & e) { anth_err(res, 500, e.what(), "api_error"); return; }
             json content;
             try { content = g9api::anth_content(oai_message(r.msg)); }
             catch (const std::exception &) { common_chat_msg m = r.msg; m.tool_calls.clear(); m.content = r.o.text; content = g9api::anth_content(oai_message(m)); }

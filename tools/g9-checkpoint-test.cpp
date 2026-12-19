@@ -177,7 +177,65 @@ static void test_archive() {
     G9_CK(hipFree(st));
 }
 
+#ifdef G9_SHIM_COUNTS   // the CPU shim (tests/ckpt-image/hip_shim) counts pins: audit 12-16 cases
+// G9_CKPT_POOL: with the pool of pinned memory nearly full the store pins nothing more and evicts its oldest host checkpoint;
+// the newest is always kept
+static void test_pool() {
+    setenv("G9_CKPT_POOL_TEST_MB", "0", 1);
+    {
+        Session s(2, 8 * sizeof(uint32_t));
+        const int a0 = g_shim_host_allocs;
+        for (int c = 0; c < 6; ++c) {
+            const uint32_t v = 500 + c;
+            G9_CK(hipMemcpy(s.device, &v, sizeof(v), hipMemcpyHostToDevice));
+            s.store.save(std::vector<int32_t>(50, 10 + c), nullptr);
+            uint32_t r = 0;
+            check(s.store.restore_longest(std::vector<int32_t>(50, 10 + c), nullptr) == 50, "pool: the newest checkpoint was dropped");
+            G9_CK(hipMemcpy(&r, s.device, sizeof(r), hipMemcpyDeviceToHost));
+            check(r == v, "pool: wrong state");
+        }
+        check(g_shim_host_allocs == a0, "pool: pinned past the pool's spare");
+        check(s.store.count() == 2, "pool: only the VRAM checkpoints fit");
+    }
+    unsetenv("G9_CKPT_POOL_TEST_MB");
+    {   // a refused pin (PR 16's cgroup case): the store keeps working with what it has
+        Session s(1, 8 * sizeof(uint32_t));
+        for (int c = 0; c < 3; ++c) s.store.save(std::vector<int32_t>(40, 20 + c), nullptr);
+        g_shim_host_fail = 100;
+        for (int c = 3; c < 9; ++c) {
+            s.store.save(std::vector<int32_t>(40, 20 + c), nullptr);
+            check(s.store.restore_longest(std::vector<int32_t>(40, 20 + c), nullptr) == 40, "refused pin: newest dropped");
+        }
+        g_shim_host_fail = 0;
+    }
+}
+// G9_CKPT_KEEP_PINNED: edits drop host checkpoints; their buffers are reused, never freed while the store lives
+static void test_keep_pinned() {
+    const int f0 = g_shim_host_frees;
+    int a0 = 0;
+    {
+        Session s(1, 4 * sizeof(uint32_t));
+        std::vector<int32_t> t(2000);
+        std::iota(t.begin(), t.end(), 5);
+        for (int k = 0; k < 20; ++k) {
+            auto e = t;
+            e[1990 - k] = 99 + k;            // an edit of the tail
+            if (k % 3 == 0) e[600 + k] = 7;  // now and then further back: host checkpoints past it are dropped
+            s.prompt(e);
+            if (k == 0) a0 = g_shim_host_allocs;
+        }
+        check(g_shim_host_frees == f0, "keep pinned: a host buffer was freed during edits");
+        check(g_shim_host_allocs - a0 <= 4, "keep pinned: more pins than the host budget holds");
+    }
+    check(g_shim_host_frees > f0, "keep pinned: the store's destructor freed nothing");
+}
+#endif
+
 int main() {
+#ifdef G9_SHIM_COUNTS
+    test_pool();
+    test_keep_pinned();
+#endif
     test_sys_cut();
     test_archive();
     test_full_host(0, 6);

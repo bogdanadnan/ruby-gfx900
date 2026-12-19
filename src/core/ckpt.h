@@ -82,6 +82,9 @@ private:
     struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; bool before_tail = false; };
     void discard_from(size_t first_length);
     void * alloc_host();
+    void say(int what, const char * text);   // a log line, once a store and reason (audit 12-16: these were silent)
+    std::vector<void *> free_host_;          // G9_CKPT_KEEP_PINNED: pinned buffers of dropped checkpoints, kept for reuse
+    unsigned said_ = 0;
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);
     void sync_all(hipStream_t s);
