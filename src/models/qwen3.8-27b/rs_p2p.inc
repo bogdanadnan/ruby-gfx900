@@ -1,0 +1,97 @@
+// Two-card exchanges over P2P (G9_RS_P2P, default off), included by tsplit.inc after TsComm (inside namespace g9). From upstream
+// ruby-gfx906 95af337 (one way), made symmetric for two cards that both reach the other's VRAM (two MI25s with a 16 GiB BAR each).
+//
+// Every TsComm exchange has one writer and one reader per buffer: rank q writes its half and raises its flags in its own buffers,
+// rank q^1 polls those flags and reads the half. Through pinned host memory (the default) both the writes and the polling reads
+// cross PCIe. Here rank q's buffers live in the READER's VRAM (card q^1): the writer's stores go over P2P (posted writes) and the
+// reader polls and reads its own memory.
+//   G9_RS_P2P=2  symmetric: both ranks' buffers in the other card's VRAM when each card reaches the other's (else as 1)
+//   G9_RS_P2P=1  one way (upstream): only the rank whose card reaches the other's (rank 1 when both do); the other rank's stay in host memory
+//   unset / 0    nothing here runs: host memory, as before
+//   G9_RS_P2P_LONG=0/1  the long sums' buffers too (lb, lf: k_ts_suml, k_ts_xch, prefill). Default 1 when symmetric, 0 one way:
+//                       on two MI25s (Skylake-W, PCIe 3) a 64 KiB - 4 MiB exchange one way is 25 - 35 % slower than through host
+//                       memory, symmetric 8 - 14 % faster (p2pbench, wave 10)
+// Only pointers change (dbuf, dfl, rb, rf and with LONG lb, lf of a moved rank, as both cards see them, fixed here at start: a decode
+// graph freezes them, which is right, qwen4_graph.inc rule 7): every kernel, slot, sequence number, deadline, byte and sum order is the
+// host path's. Covers TsComm::sum, ::sum_own, ::join (k_ts_sum, k_ts_sum_own, k_rs_join), k_ffm / k_ffn / k_ffn2's xswap and k_rs_out
+// (rb, rf), and with LONG k_ts_suml / k_ts_xch (lb, lf). The copy-engine path of join (G9_RS_DMA) still moves both halves through host
+// memory (buf[], host pointers), with the flags where dfl says. err stays in host memory (the host reads it: TsComm::check).
+// Ordering is the host path's: the writer stores the data, __threadfence_system, then the flag (system scope); the reader polls the
+// flag with a volatile / system-scope acquire load and reads the data after a system fence. The buffers are uncached device memory
+// (fine-grained if uncached is refused), so the reader's L2 never holds a line the writer's P2P stores have made stale.
+inline void TsComm::p2p_init() {
+    const char * e = getenv("G9_RS_P2P");
+    const int want = e ? atoi(e) : 0;
+    if (want <= 0) return;
+    int can[2] = {0, 0};   // can[r]: rank r's card reaches the other card's VRAM
+    for (int r = 0; r < 2; ++r)
+        if (dev[0] == dev[1] || hipDeviceCanAccessPeer(&can[r], dev[r], dev[r ^ 1]) != hipSuccess) { (void) hipGetLastError(); can[r] = 0; }
+    bool mv[2] = {false, false};   // rank q's buffers move into card q^1's VRAM
+    if (want >= 2 && can[0] && can[1]) mv[0] = mv[1] = true;
+    else if (can[1]) mv[1] = true;
+    else if (can[0]) mv[0] = true;
+    if (!mv[0] && !mv[1]) {
+        fprintf(stderr, "g9: G9_RS_P2P: neither card reaches the other's memory (can-access-peer %d->%d %d, %d->%d %d): exchanges through host memory\n",
+                dev[0], dev[1], can[0], dev[1], dev[0], can[1]);
+        return;
+    }
+    const char * le = getenv("G9_RS_P2P_LONG");
+    const bool lng = lbuf[0] && lbuf[1] && (le ? atoi(le) != 0 : mv[0] && mv[1]);
+    // a rank's region: dbuf (2 slots), its flags (2 slots), rb, rf, and with lng lb (2 slots), lf (2 slots). All multiples of 1 KiB
+    const size_t nb = 2 * TS_FLOATS * 4, nf = (size_t) 2 * TS_NB * TS_FS * 4, nr = RS_INTS * 4, nrf = RS_FLAGS * 4;
+    const size_t nl = lng ? 2 * TSL_FLOATS * 4 : 0, nlf = lng ? 2 * LF_INTS * 4 : 0, all = nb + nf + nr + nrf + nl + nlf;
+    for (int q = 0; q < 2; ++q) {
+        if (!mv[q]) continue;
+        const int w = dev[q], h = dev[q ^ 1];   // writer's card, holder's (reader's) card
+        G9_CK(hipSetDevice(w));
+        const hipError_t pe = hipDeviceEnablePeerAccess(h, 0);
+        (void) hipGetLastError();
+        if (pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled) {
+            fprintf(stderr, "g9: G9_RS_P2P: card %d refused peer access to card %d (%s): rank %d's exchanges through host memory\n", w, h,
+                    hipGetErrorString(pe), q);
+            continue;
+        }
+        G9_CK(hipSetDevice(h));
+        void * p = nullptr;
+        const char * kind = "uncached";
+#ifdef hipDeviceMallocUncached
+        if (hipExtMallocWithFlags(&p, all, hipDeviceMallocUncached) != hipSuccess) { (void) hipGetLastError(); p = nullptr; }
+#endif
+        if (!p) {
+            kind = "fine-grained";
+            if (hipExtMallocWithFlags(&p, all, hipDeviceMallocFinegrained) != hipSuccess) {
+                (void) hipGetLastError();
+                fprintf(stderr, "g9: G9_RS_P2P: no uncached / fine-grained memory on card %d: rank %d's exchanges through host memory\n", h, q);
+                continue;
+            }
+        }
+        G9_CK(hipMemset(p, 0, all));   // flags and sequence numbers start at 0 as the host buffers' (k_ffn2's flags live in rb)
+        G9_CK(hipDeviceSynchronize());
+        p2p_mem[q] = p; p2p[q] = true;
+        char * c = (char *) p;
+        for (int r = 0; r < 2; ++r) {   // the same address on both cards (the writer maps the holder's memory at the holder's addresses)
+            dbuf[r][q] = (float *) c;
+            dfl[r][q] = (int *) (c + nb);
+            rb[r][q] = (int *) (c + nb + nf);
+            rf[r][q] = (int *) (c + nb + nf + nr);
+            if (lng) {
+                lb[r][q] = (float *) (c + nb + nf + nr + nrf);
+                lf[r][q] = (int *) (c + nb + nf + nr + nrf + nl);
+            }
+        }
+        fprintf(stderr, "g9: G9_RS_P2P: rank %d (card %d) writes its halves and flags into card %d's VRAM (%s, %.1f MiB%s)\n", q, w, h, kind,
+                all / 1048576.0, lng ? ", long sums too" : "");
+    }
+    p2p_long = lng && (p2p[0] || p2p[1]);
+    fprintf(stderr, "g9: G9_RS_P2P=%d: %s (can-access-peer %d->%d %d, %d->%d %d)\n", want,
+            p2p[0] && p2p[1] ? "symmetric" : p2p[0] || p2p[1] ? "one way" : "host memory", dev[0], dev[1], can[0], dev[1], dev[0], can[1]);
+    G9_CK(hipSetDevice(dev[0]));
+}
+inline void TsComm::p2p_free() {
+    for (int q = 0; q < 2; ++q) {
+        if (!p2p_mem[q]) continue;
+        (void) hipSetDevice(dev[q ^ 1]);
+        (void) hipFree(p2p_mem[q]);
+        p2p_mem[q] = nullptr;
+    }
+}
