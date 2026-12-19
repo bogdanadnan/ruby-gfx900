@@ -396,6 +396,16 @@ static size_t ckpt_host_bytes() {
     static const size_t b = (size_t) (getenv("G9_CKPT_HOST_MB") ? std::max(0, atoi(getenv("G9_CKPT_HOST_MB"))) : 4096) << 20;
     return b;
 }
+// G9_CKPT_DROP_PAST (default 1): before a prompt is read, a slot drops its checkpoints longer than the prefix it keeps (as
+// --edit-checkpoint's prefill always did). The KV rows past that prefix are rewritten, so those checkpoints can never be
+// restored correctly again: a chat that lost its slot left them holding the host budget until they were the oldest, pushing
+// out checkpoints that could still be used, and one with the same token ids came back with stale bytes. 0: kept (2.1.2).
+static bool ckpt_drop_past() { static const bool on = !getenv("G9_CKPT_DROP_PAST") || atoi(getenv("G9_CKPT_DROP_PAST")) != 0; return on; }
+// G9_INK_GONE (default 1): Inkling (one slot and --slots) checks between prompt chunks whether the client has left; then it
+// stops reading, keeps what it read (text prompts: the state and a checkpoint there, so a retry goes on from it) and ends the
+// request as cancelled. 0: the prompt is read to its end (2.1.2).
+static bool ink_gone() { static const bool on = !getenv("G9_INK_GONE") || atoi(getenv("G9_INK_GONE")) != 0; return on; }
+struct ReadGone : std::runtime_error { ReadGone() : std::runtime_error("client gone") {} };
 static size_t vision_vram = 0;   // --mmproj: what the vision model will take of the card, loaded after the engine
 static int chat_resume_min = 512;
 
@@ -769,6 +779,7 @@ private:
             L = rr;
         }
         out.n_reused = (int) L;
+        if (ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
         S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
         ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
@@ -1960,6 +1971,7 @@ public:
             cur_.assign(T.begin(), T.begin() + rr);
             L = rr;
         }
+        if (ckpt_drop_past()) ck_->drop_after(L);
         cur_imgs_.clear();   // the state's spans: below L now, the request's as the prefill goes (whole spans)
         for (auto & k : req) if ((size_t) k.at < L) cur_imgs_.push_back(k);
         out.n_reused = (int) L;
@@ -1986,6 +1998,7 @@ public:
                     else m.forward(&T[a], n, false);
                     cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
                     a += n;
+                    if (a < N && ink_gone() && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
                 }
             };
             // images: a checkpoint where the last image span ends, so a later question about the same images (an
@@ -2082,6 +2095,14 @@ public:
                 for (int i = 0; i < launched; ++i) cur_.push_back(i < read ? got[i] : m.argmax_wait(i & 1));
             }
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
+        } catch (const ReadGone &) {   // G9_INK_GONE: the client left while its prompt was read
+            if (r.imgs.empty() && m.n_past() == (int) cur_.size() && cur_.size() > L) {
+                ck_save(cur_, req);   // a retry, or another request in between, goes on from here
+                G9_CK(hipStreamSynchronize(m.stream()));
+                fprintf(stderr, "g9-server: the client left while its prompt was read: the %zu tokens read so far are kept\n", cur_.size());
+            } else { m.reset(); cur_.clear(); cur_imgs_.clear(); }
+            out.finish = "cancelled";
+            out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
         } catch (...) {
             m.reset(); cur_.clear(); cur_imgs_.clear();   // the state is unknown after an error: the next request restores or starts over
             throw;
@@ -2306,6 +2327,7 @@ private:
             S.cur.assign(T.begin(), T.begin() + rr);
             L = rr;
         }
+        if (ckpt_drop_past()) S.ck->drop_after(L);
         S.cur_imgs.clear();
         for (auto & k : req) if ((size_t) k.at < L) S.cur_imgs.push_back(k);
         out.n_reused = (int) L;
@@ -2331,6 +2353,7 @@ private:
                 else m.forward(&T[a], n, false);
                 S.cur.insert(S.cur.end(), T.begin() + a, T.begin() + a + n);
                 a += n;
+                if (a < N && ink_gone() && j.gone()) throw ReadGone();   // the other slots wait while this one reads
             }
         };
         auto ck_save = [&](const std::vector<int32_t> & p) { S.ck->save(p, m.stream(), img_ident(req, p.size())); };
@@ -2429,6 +2452,17 @@ private:
                 const int s = started[i];
                 g_pf.begin(s, (int) (S_[s].job->T.size() - reuse[i]), (int) reuse[i]);
                 try { start(s); }
+                catch (const ReadGone &) {   // G9_INK_GONE: the client left while its prompt was read
+                    Slot & S = S_[s];
+                    Job & j = *S.job;
+                    j.cancel = true; j.out.finish = "cancelled"; S.done = true; S.t1 = clk::now();
+                    m_->use_slot(s);
+                    if (j.r.imgs.empty() && m_->n_past() == (int) S.cur.size() && S.cur.size() > (size_t) j.out.n_reused) {
+                        S.ck->save(S.cur, m_->stream());   // a retry, or another request in between, goes on from here
+                        G9_CK(hipStreamSynchronize(m_->stream()));
+                        fprintf(stderr, "g9-server: slot %d: the client left while its prompt was read: the %zu tokens read so far are kept\n", s, S.cur.size());
+                    } else { S.cur.clear(); S.cur_imgs.clear(); m_->reset(); }
+                }
                 catch (const std::exception & e) {
                     S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear();
                     m_->use_slot(s); m_->reset();

@@ -38,6 +38,11 @@ static long long ckpt_pool_room() {
     return g9_pinned_room();
 }
 static bool ckpt_pool_on() { static const bool on = !getenv("G9_CKPT_POOL") || atoi(getenv("G9_CKPT_POOL")) != 0; return on; }
+// G9_CKPT_REFRESH (default 1): a save whose prefix and ident match a kept checkpoint copies the state again. The prompt may have
+// been read again since (another chat rewrote the rows in between, then this one came back): the kept bytes belong to the
+// first read and the KV rows to the second, so a later restore mixed them (same token ids, different last bits; PR 17's
+// class). 0: only moved to the front (2.1.2).
+static bool ckpt_refresh() { static const bool on = !getenv("G9_CKPT_REFRESH") || atoi(getenv("G9_CKPT_REFRESH")) != 0; return on; }
 
 void CheckpointStore::say(int what, const char * text) {
     if (said_ & (1u << what)) return;
@@ -112,6 +117,10 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
         if (it->prefix == prefix && it->ident == ident) {
             if (!before_tail) it->before_tail = false;
             items_.splice(items_.begin(), items_, it);
+            if (ckpt_refresh()) {
+                if (it->vram) copy_out(it->vram, hipMemcpyDeviceToDevice, s);
+                else if (it->host) { copy_out(it->host, hipMemcpyDeviceToHost, s); sync_all(s); }
+            }
             return;
         }
     Item item;

@@ -70,6 +70,9 @@ public:
     size_t restore_longest(const std::vector<int32_t> & tokens, hipStream_t s,
                            const std::function<bool(const std::vector<int32_t> &, const std::string &)> & accept);
     void clear();
+    // drop every checkpoint longer than n tokens: the KV rows from n on are about to be rewritten, so none of them can be
+    // restored correctly again (audit 12-16, G9_CKPT_DROP_PAST in the server)
+    void drop_after(size_t n) { discard_from(n + 1); }
     size_t count() const { return items_.size(); }
     // the length restore_longest(tokens, s) would restore, without restoring (0: none)
     size_t longest(const std::vector<int32_t> & tokens) const;
