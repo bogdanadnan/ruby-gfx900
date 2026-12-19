@@ -1,0 +1,54 @@
+Wave 10, kernel target 1: G9_RS_P2P (symmetric P2P exchanges), wave10/kernel-p2p 3d380bf, toaster (2x MI25 / WX 9100 VBIOS, gfx900,
+16 GiB BAR each at 0000:19:00.0 and 0000:67:00.0, Dell Precision 5820 Skylake-W, PCIe 3), ROCm 6.3.4 (ruby-gfx900-build), 2026-12-19 UTC.
+Every GPU run under flock /tmp/bench.lock, cooled to < 45 C first, thermal watchdog (edge 75 / junction 85 / HBM 80 C), kernel log read after.
+
+=== 0. feasibility: tools/p2p_bench.hip (k_ts_sum's protocol; each rank's outbox in host memory or in the reader's uncached VRAM) ===
+hipDeviceCanAccessPeer(0,1)=1  hipDeviceCanAccessPeer(1,0)=1; hipDeviceEnablePeerAccess both ways: no error; hipDeviceMallocUncached: OK on both
+us an exchange, median of 15 (7 for the large sizes) x 100 (40) back-to-back exchanges; every word checked: 0 bad words, 0 timeouts
+                persistent kernel (barrier alone)              one launch an exchange (host wall)
+bytes   blocks  host    1-way 1->0  1-way 0->1  symmetric      host    1-way 1->0  1-way 0->1  symmetric
+64        1     3.33    3.23        3.28        2.95           6.06    5.80        5.82        5.50
+4 KiB     4     3.44    3.31        3.34        2.93           6.15    5.95        5.96        5.60
+16 KiB    8     4.38    4.50        4.51        4.14           7.95    7.86        7.90        6.95
+64 KiB    8     11.18   13.19       13.09       10.46          16.31   17.35       17.45       14.80
+256 KiB  16     31.16   38.72       38.48       26.91          43.81   50.84       50.46       39.58
+1 MiB    16     103.72  139.13      140.71      91.64          158.88  186.34      186.38      144.72
+4 MiB    16     412.72  555.95      575.51      379.54         619.52  734.56      733.98      565.13
+-> symmetric beats host memory at every size (-8 to -14 %); one way only helps below 16 KiB and loses 18 - 35 % from 64 KiB
+   (so G9_RS_P2P_LONG, the prefill sums' buffers, defaults on only when symmetric). Kernel log: clean.
+
+=== 1. g9-vbench, ms a pass, G9_RSPLIT=0,1 G9_KV_HOST=1, edit_src.py --ctx 8192, 4 runs a mode interleaved (0 1 2 2 1 0 2 0 1 1 0 2), median ===
+width  host (P2P=0)  1-way (P2P=1)  symmetric (P2P=2)  sym vs host
+  1      8.90          8.82           8.73             -0.17 ms (-1.9 %)
+  2     10.25         10.07           9.91             -0.35 ms (-3.4 %)
+  4     14.28         14.07          13.82             -0.46 ms (-3.2 %)
+  8     18.31         18.10          17.63             -0.68 ms (-3.7 %)
+ 12     22.51         21.98          21.52             -0.98 ms (-4.4 %)
+ 16     28.27         28.00          27.41             -0.86 ms (-3.1 %)
+ 20     32.67         32.47          31.80             -0.87 ms (-2.7 %)
+ 24     38.40         38.28          37.33             -1.07 ms (-2.8 %)
+(run-to-run spread within a mode about +-0.05 ms; one P2P=0 width-2 sample of 21.61 ms, a capture outlier, is outside the median)
+vbench --check, widths 1,2,4,8,12,16,20,24, P2P=0/1/2 x 2 rounds each: 48 of 48 PASS, 0 bad
+
+=== 2. g9-gen code.txt -n 300, G9_KV_HOST=1, decode tok/s (all runs the same text, md5 4c16f7ba89) ===
+--mtp 0:     P2P=0 107.9 110.6 108.7 110.9 110.6 110.6 (mean 109.9) | P2P=1 mean 111.2 (8 runs) | P2P=2 mean 111.0 (8 runs)   (2.7 s runs: +-1.5 noise)
+--mtp auto:  P2P=0 162.1 161.7 161.7 162.2 (mean 161.9) | P2P=1 165.5 163.2 (164.4) | P2P=2 167.0 168.1 166.2 167.4 (mean 167.2, +3.3 %)
+prefill pp4096 (runs 1-2): P2P=0 1740 tok/s, P2P=2 1736, P2P=2 LONG=0 1734: neutral (prefill is not exchange-bound)
+
+=== 3. gates (P2P=2 full matrix; P2P=1 the same) ===
+check-n --mtp 1 --ctx 8192, G9_RS_P2P=2 and =1, each: KV_HOST=1/0 x HC_CS=5/0 x code.txt / edit_src.py:
+  16 of 16 PASS: code.txt 0 of 45 columns differ, edit_src.py 0 of 2732 columns differ (max |diff| 0)
+g9-kld 4x512 (decode), G9_RS_P2P=2 and =1: Mean KLD 0.026472 +- 0.003219, same top 94.902 %, PPL 5.3646 (base 5.2977): bit-identical to W9
+G9_GRAPH_CHECK=1 (tools/dgraph_check.cpp, args from the binaries), G9_RS_P2P=2 and =1, each:
+  vbench --check w1-24: 58 keys, 187318 args compared, 0 differ, 24/24 PASS
+  g9-gen code.txt MTP auto: 14 keys, 96468 compared, 0 differ
+  g9-gen --check-n edit_src.py KV_HOST=1: 194 keys, 1382256 compared, 0 differ, 0 of 2732 columns differ
+g9-api-test: 58 checks, 0 failed
+derr: 0 "waited 30 s" (TsComm::check) in 85 GPU runs; no thermal or watchdog abort
+peak temperatures over all runs: edge 55 C, junction 64 C, HBM 65 C
+kernel log over all runs: 0 page faults, GPU resets, ring timeouts, AER or IOMMU errors. Present at the same rate with P2P off and before this
+  branch: "ih2 ring buffer overflow" on 0000:19:00.0 (runs with it: P2P=0 3/20, P2P=1 6/28, P2P=2 4/36 (incl. smoke / checker runs); 15 lines on Dec 17-18) and
+  "svm_range_deferred_list_work hogged CPU" (87 since Dec 17).
+g9-server, the README's two-card config with G9_RS_P2P=2 (G9_RSPLIT=0,1 G9_KV_HOST=1 --ctx 196608 --mtp auto --mtp-file): loads (fit: 16.8 of
+  17.1 GB, most that fits --ctx 580608; the P2P buffers are 19.3 MiB a card symmetric, 3.0 MiB one way), serves a chat completion,
+  218.1 tok/s, 3.08 drafts accepted a cycle
