@@ -3888,6 +3888,10 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
     const std::string lm = tied ? "token_embd.weight" : "output.weight";
     int P = 0;
     const int nch = (n + pm_ - 1) / pm_;
+    // G9_IMG_POS_CLEAR (default 1): a throw inside an image chunk clears img_pos_ (as Qwen4's q4_prefill_image), else every
+    // later attention call took the dead chunk's M-RoPE positions until the next image. 0: 2.1.2.
+    static const bool ipc = !getenv("G9_IMG_POS_CLEAR") || atoi(getenv("G9_IMG_POS_CLEAR")) != 0;
+    try {
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         P = (n - s + nch - ci - 1) / (nch - ci);
         go_far();   // layer split: the first layers' card (no-op on one card)
@@ -3920,6 +3924,10 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
         n_past_ += P;
         if (chunk_done) chunk_done();
         G9_CK(hipStreamSynchronize(st_));   // pos[] is a local the async copy reads
+    }
+    } catch (...) {
+        if (ipc) { img_pos_ = nullptr; (void) hipStreamSynchronize(st_); }
+        throw;
     }
     mv(lm, hbuf_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);
     last_n_ = 0;
