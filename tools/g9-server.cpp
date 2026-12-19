@@ -92,7 +92,7 @@ struct GenReq {
     // Inkling, tool_choice required: a text block, or a second thinking block, opens a tool block instead
     int32_t ink_call = -1, ink_text = -1, ink_think = -1;   // <|content_invoke_tool_json|>, <|content_text|>, <|content_thinking|>
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
-    std::shared_ptr<std::atomic<bool>> gone;   // streaming: set by the writer when the client is gone; checked at chunk/step boundaries
+    std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
@@ -285,6 +285,7 @@ struct Job {
     LookupIndex alt;                // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
     const std::chrono::steady_clock::time_point t_in = std::chrono::steady_clock::now();
     GenReq r;
+    bool gone() const { return r.gone && r.gone->load(std::memory_order_relaxed); }
     std::mutex mu;
     std::condition_variable cv;
     std::string text;               // text so far that is safe to show (no half stop string or UTF-8 character)
@@ -446,10 +447,11 @@ public:
         warmup();
         for (int h : {0, 1}) { pl_ms_[h].assign(n_slots + 1, 0); pl_n_[h].assign(n_slots + 1, 0); }
         if (mtp_d_ > 0) for (auto & S : S_) S.hb.alloc((size_t) HBC * m_->h_width() * 4);
-        if (sched_ && n_slots > 1) {
-            m_->yield_fn = [this](bool in_chunk) { breathe(in_chunk); };
-            m_->yield_want = [this] { gone_check(cur_rs_); return !decoding().empty(); };
-        }
+        // while a prompt is read: is its client still there (between two chunks, and between two layers on one card), and with
+        // several slots the steps of the other chats
+        const bool share = sched_ && n_slots > 1;
+        m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
+        m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
@@ -554,6 +556,7 @@ private:
         int mode = 0;                             // 0 plain sampling, 1 greedy MTP, 2 sampled MTP
         bool ready = false, reading = false;      // prompt read: decoding; its prefill is running
         size_t need = 0; int skips = 0;           // tokens left to read (estimate); times another prefill went first
+        bool dirty = false;                       // a read did not finish: the state is past cur, so the next read rewinds
         bool bl_ok = false;                       // ph / pt complete: MTP can go on
         DevBuf hb;                                // HBC rows: the h of pt's pairs once the model's buffer is reused
         bool in_model = false;                    // ph points into the model's h_n rows (until another call)
@@ -588,7 +591,7 @@ private:
         Job & j = *S.job;
         GenOut & out = j.out;
         if (S.done) return false;
-        if (j.cancel || (j.r.gone && j.r.gone->load())) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
+        if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(t)) { out.finish = "stop"; S.done = true; return false; }
         if (row && j.r.logprobs >= 0) {   // only when the request asks: the row to the host, then its log-softmax
             std::vector<float> lg(m_->n_vocab());
@@ -680,12 +683,12 @@ private:
     const float * read(int s, Qwen35 & m) {
         const bool own_m = &m == m_.get();
         Slot & S = S_[s];
-        cur_rs_ = s;
         Job & j = *S.job;
         GenOut & out = j.out;
         const std::vector<int32_t> & T = j.T;
         const int N = (int) T.size();
         out.n_prompt = N;
+        gone_check(s);   // before anything of the slot changes
         S.max_new = std::min(j.r.max_tokens, n_ctx_ - N - 8);
         S.maxstop = 0;
         for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
@@ -713,7 +716,7 @@ private:
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
         // nothing shared: always from a cleared state. A read that failed inside its first chunk left the layers it reached
         // updated while n_past was still 0, the same as an empty slot
-        const bool rewind = L == 0 || L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size() || mtp_stale;
+        const bool rewind = S.dirty || L == 0 || L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size() || mtp_stale;
         std::vector<int32_t> pre;
         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
         // chat resume: a kept conversation that covers more of T than this slot can give
@@ -752,6 +755,7 @@ private:
             L = rr;
         }
         out.n_reused = (int) L;
+        S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
         ls.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         ls.n_prompt_tokens.store(N, std::memory_order_relaxed);
@@ -812,6 +816,7 @@ private:
         feed(N - 1, N);
         S.cur = T;
         S.mtp_n = mtp_d_ > 0 ? T.size() : 0;
+        S.dirty = false;
         const float * row = m.logits_n(nl - 1);
         G9_CK(hipStreamSynchronize(st));   // the stream is non-blocking: the prefill is done here, not just queued (prompt ms / decode tok/s)
         mark_pf(N);
@@ -1346,7 +1351,12 @@ private:
     }
     void fail(int s, const char * what) {
         Slot & S = S_[s];
-        S.job->err = what; S.done = true; S.cur.clear(); S.mtp_n = 0; S.bl_ok = false; S.in_model = false; S.pt.clear();
+        S.done = true; S.bl_ok = false; S.in_model = false; S.pt.clear();
+        if (S.job->gone() && !S.ready) {   // stopped while it was read: cur is still what the slot shared with the prompt (read())
+            S.job->cancel = true; S.job->out.finish = "cancelled"; S.mtp_n = std::min(S.mtp_n, S.cur.size()); S.t1 = clk::now();
+            return;
+        }
+        S.job->err = what; S.cur.clear(); S.mtp_n = 0;
     }
 
     // what the decoding slots act do next, mt of them able to use MTP: one batched plain step, MTP cycles in turn, or (2
@@ -1438,6 +1448,13 @@ private:
     void admit() {
         std::lock_guard<std::mutex> lk(qm_);
         while (!q_.empty()) {
+            if (q_.front()->gone()) {   // its client left while it waited: it takes no slot from a chat
+                q_.front()->out.finish = "cancelled";
+                fprintf(stderr, "g9-server: a waiting request was dropped: its client has left\n");
+                publish(*q_.front(), "", true);
+                q_.pop_front();
+                continue;
+            }
             int best = -1; size_t bl = 0;
             const auto & T = q_.front()->T;
             for (int s = 0; s < (int) S_.size(); ++s) {
@@ -1682,13 +1699,9 @@ private:
     std::condition_variable rcv_;
     bool rd_go_ = false, rstop_ = false, rd_done_ = false;   // rd_done_: under qm_
     int rd_slot_ = -1, rd_cus_ = 40;       // the slot lent to it (-1: idle)
-    int cur_rs_ = -1;                      // the slot read() is working on now (the main yield_want's gone check)
-    void gone_check(int s) {               // client gone mid-prefill: abort at the next layer boundary
-        if (s < 0 || s >= (int) S_.size()) return;
-        Slot & SL = S_[s];
-        if (!SL.job) return;
-        auto g = SL.job->r.gone;
-        if (g && g->load()) throw std::runtime_error("client gone");
+    // the client of slot s's request has left: stop reading (read_prompt / the reader catch it, fail() keeps what is valid)
+    void gone_check(int s) const {
+        if (s >= 0 && S_[s].job && S_[s].job->gone()) throw std::runtime_error("client gone");
     }
     const float * rd_row_ = nullptr;
     std::string rd_err_;
@@ -2165,7 +2178,7 @@ private:
         GenOut & out = j.out;
         const GenReq & r = j.r;
         if (S.done) return false;
-        if (j.cancel || (r.gone && r.gone->load())) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
+        if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
         if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
         out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
@@ -3347,7 +3360,7 @@ int main(int argc, char ** argv) {
         res.set_chunked_content_provider("text/event-stream", [&eng, p, id, model, usage, stop_seq](size_t, httplib::DataSink & sink) {
             const int ping = getenv("G9_SSE_PING") ? atoi(getenv("G9_SSE_PING")) : 15;
             KeepAlive ka([&sink](const char * b, size_t n) { return sink.write(b, n); }, std::chrono::seconds(ping),
-                         "event: ping\ndata: {\"type\": \"ping\"}\n\n", p.g.gone);
+                         "event: ping\ndata: {\"type\": \"ping\"}\n\n", p.g.gone, [&sink] { return sink.is_writable(); });
             auto send = [&](const char * ev, const json & j) { return ka.write(std::string("event: ") + ev + "\ndata: " + j.dump(-1, ' ', false, json::error_handler_t::replace) + "\n\n"); };
             send("message_start", json{{"type", "message_start"},
                                        {"message", {{"id", id}, {"type", "message"}, {"role", "assistant"}, {"model", model}, {"content", json::array()},
