@@ -52,7 +52,8 @@ std::vector<int32_t> Text::tokenize(const std::string & s, bool add_special, boo
     return common_tokenize(vocab_, s, add_special, parse_special);
 }
 
-std::string Text::piece(int32_t tok, bool special) const { return common_token_to_piece(vocab_, tok, special); }
+// tok < 0: an image row's placeholder in a prompt (g9-server's image spans), not a vocabulary entry: no text
+std::string Text::piece(int32_t tok, bool special) const { return tok < 0 ? std::string() : common_token_to_piece(vocab_, tok, special); }
 bool Text::is_eog(int32_t tok) const { return llama_vocab_is_eog(vocab_, tok); }
 int Text::n_vocab() const { return llama_vocab_n_tokens(vocab_); }
 
