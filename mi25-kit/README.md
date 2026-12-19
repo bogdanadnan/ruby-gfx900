@@ -48,6 +48,45 @@ cat /sys/module/vega10_avfs_keep/parameters/flips
 
 > **SMU safety rule:** Never write duplicate frequencies into `SocclkDependencyTable` or `MclkDependencyTable`, and always keep `SOCCLK >= MCLK`. Violating this wedges the Vega 10 SMU until a cold AC power cycle.
 
+### Check the HBM2 clock table
+
+The script above changes only `SocketPowerLimit`; it leaves the memory clock alone. It runs on every MI25 / WX 9100
+(`0x6860` / `0x6861`) in the machine. Other power table scripts passed around with the flashing kits may also raise the
+HBM2 clock. Check that the top memory state is the stock **945 MHz at 1000 mV** on every card:
+
+```bash
+for d in /sys/class/drm/card*/device; do [ -f $d/pp_dpm_mclk ] && { echo $d; cat $d/pp_dpm_mclk; grep -A4 OD_MCLK $d/pp_od_clk_voltage; }; done
+```
+
+Our reference cards read:
+
+```
+0: 167Mhz
+1: 500Mhz
+2: 800Mhz
+3: 945Mhz *
+OD_MCLK:
+0:        167Mhz        800mV
+1:        500Mhz        800mV
+2:        800Mhz        950mV
+3:        945Mhz       1000mV
+```
+
+945 MHz is what the cards' 484 GB/s rating works out to. A card with a higher top state (1100 MHz has been reported)
+can corrupt generation: the output turns into repeated punctuation, then the run dies with
+`HSA_STATUS_ERROR_ILLEGAL_INSTRUCTION`. Masking states with `pp_dpm_mclk` does not hold under load. Redefine the top
+state instead, as root, for each card:
+
+```bash
+echo "m 3 945 1000" > /sys/class/drm/cardN/device/pp_od_clk_voltage   # state, MHz, mV: the last number is voltage
+echo c > /sys/class/drm/cardN/device/pp_od_clk_voltage                # commit
+grep -A4 OD_MCLK /sys/class/drm/cardN/device/pp_od_clk_voltage        # check it took
+```
+
+This is runtime state: reapply it after every reboot, after the power table script. A commit can reset a
+`pp_dpm_mclk` mask, so set any mask after it. Do not give state 3 a clock that another state already has (800, for
+example): duplicate clocks wedge the SMU until a cold power-off (see the rule above).
+
 ## 4. Run `ruby-gfx900` in Docker
 
 ```bash

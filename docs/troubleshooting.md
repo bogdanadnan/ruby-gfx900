@@ -14,6 +14,7 @@ with the full log and the output of `g9-info` on your model file.
 - [The server can't be reached](#the-server-cant-be-reached)
 - [It is slower than expected](#it-is-slower-than-expected)
 - [MTP head files](#mtp-head-files)
+- [Garbled output, then an illegal instruction (MI25 / WX 9100)](#garbled-output-then-an-illegal-instruction-mi25--wx-9100)
 - [Request errors](#request-errors)
 
 ## The GPU is not found
@@ -253,6 +254,15 @@ extra block in the GGUF (`blk.64.nextn.*` for Qwen3.8-27B).
   with `qwen35: F has no blk.64.nextn block`.
 - Inkling 2 Mini has no MTP in v1.0.
 - If the MTP head makes the model just miss a 16 GB card, `--mtp 0` leaves it unloaded.
+
+## Garbled output, then an illegal instruction (MI25 / WX 9100)
+
+**Replies turn into repeated punctuation, then `HSA_STATUS_ERROR_ILLEGAL_INSTRUCTION`**
+
+- Cause: the card's top HBM2 clock state is above stock (1100 MHz has been reported; stock is 945 MHz at 1000 mV),
+  usually from a modified power table.
+- Fix: check the table and set state 3 back to stock: see
+  [Check the HBM2 clock table](../mi25-kit/README.md#check-the-hbm2-clock-table).
 
 ## Request errors
 
