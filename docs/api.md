@@ -34,6 +34,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `POST /api/show` | Ollama | details, context length, capabilities |
 | `GET /api/version` | Ollama | reports `0.13.0`, so clients that check the version accept the server |
 | `POST /v1/messages` | Anthropic | streamed (SSE events) or not |
+| `GET /slots` | llama-server | what each slot is doing, for dashboards: prompt tokens read so far, tokens written |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt's token count, images included |
 
 ## OpenAI: `/v1/chat/completions`

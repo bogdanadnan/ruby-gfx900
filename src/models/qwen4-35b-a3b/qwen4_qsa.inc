@@ -607,10 +607,53 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
             host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
 }
 
-// Host KV blocks: pinned driver memory while the pool for it has room, else pages of this process the GPU may read (2.1.0's
-// way: Linux can move them, which stops the GPU for a moment).
-static std::unordered_map<void *, size_t> kvh_mov_;   // the movable blocks
-static size_t kvh_mov_b_ = 0;
+// Pages of this process pinned for good, as buffers registered with one io_uring (no I/O is done with it): Linux skips
+// pinned pages when it compacts memory, so the driver has no reason to stop the GPU. mlock does not do that: it only keeps
+// pages from being swapped. Counts against the memlock limit. G9_KV_HOST_PIN=0: off.
+struct PagePins {
+    static constexpr unsigned NR = 16384;          // the most buffers a ring takes
+    static constexpr size_t MAX = (size_t) 1 << 30;   // the largest buffer
+    int fd = -1, err = 0;
+    unsigned next = 0;
+    std::mutex mu;
+    PagePins() {
+        if (getenv("G9_KV_HOST_PIN") && atoi(getenv("G9_KV_HOST_PIN")) == 0) return;
+        io_uring_params q = {};
+        fd = (int) syscall(SYS_io_uring_setup, 4, &q);
+        if (fd < 0) { err = errno; return; }
+        io_uring_rsrc_register g = {};
+        g.nr = NR; g.flags = IORING_RSRC_REGISTER_SPARSE;
+        if (syscall(SYS_io_uring_register, fd, IORING_REGISTER_BUFFERS2, &g, (unsigned) sizeof g) < 0) { err = errno; ::close(fd); fd = -1; }
+    }
+    ~PagePins() { if (fd >= 0) ::close(fd); }
+    // the first buffer number for [p, p + n), or -1: not pinned (err says why)
+    int pin(void * p, size_t n) {
+        std::lock_guard<std::mutex> lk(mu);
+        const unsigned k = (unsigned) ((n + MAX - 1) / MAX), at = next;
+        if (fd < 0 || next + k > NR) return -1;
+        for (unsigned i = 0; i < k; ++i) {
+            iovec v = {(uint8_t *) p + (size_t) i * MAX, std::min(MAX, n - (size_t) i * MAX)};
+            if (!set(at + i, v)) { err = errno; drop(at, i); return -1; }
+        }
+        next += k;
+        return (int) at;
+    }
+    void unpin(int at, size_t n) { std::lock_guard<std::mutex> lk(mu); drop((unsigned) at, (unsigned) ((n + MAX - 1) / MAX)); }
+private:
+    bool set(unsigned i, const iovec & v) {
+        io_uring_rsrc_update2 u = {};
+        u.offset = i; u.data = (uint64_t) (uintptr_t) &v; u.nr = 1;
+        return syscall(SYS_io_uring_register, fd, IORING_REGISTER_BUFFERS_UPDATE, &u, (unsigned) sizeof u) == 1;
+    }
+    void drop(unsigned at, unsigned k) { const iovec none = {nullptr, 0}; for (unsigned i = 0; i < k; ++i) (void) set(at + i, none); }
+};
+static PagePins & page_pins() { static PagePins p; return p; }
+
+// Host KV blocks: pinned driver memory while the pool for it has room, else pages of this process that the GPU may read,
+// pinned when the system allows it (PagePins), else movable: Linux can move those, which stops the GPU for a moment.
+struct KvhBlock { size_t n; int pin; };
+static std::unordered_map<void *, KvhBlock> kvh_own_;   // the blocks outside the pool
+static size_t kvh_mov_b_ = 0, kvh_pin_b_ = 0;           // of them: movable, pinned
 static void * kvh_block(size_t n, bool both) {
     void * p = nullptr;
     const long long room = g9_pinned_room();
@@ -619,18 +662,34 @@ static void * kvh_block(size_t n, bool both) {
         hipHostMalloc(&p, n, both ? hipHostMallocPortable | hipHostMallocMapped : hipHostMallocDefault) == hipSuccess) return p;
     p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return nullptr;
-    if (hipHostRegister(p, n, hipHostRegisterMapped | (both ? hipHostRegisterPortable : 0)) != hipSuccess) { munmap(p, n); return nullptr; }
-    kvh_mov_[p] = n; kvh_mov_b_ += n;
+    const int pin = page_pins().pin(p, n);
+    if (hipHostRegister(p, n, hipHostRegisterMapped | (both ? hipHostRegisterPortable : 0)) != hipSuccess) {
+        if (pin >= 0) page_pins().unpin(pin, n);
+        munmap(p, n);
+        return nullptr;
+    }
+    kvh_own_[p] = {n, pin}; (pin >= 0 ? kvh_pin_b_ : kvh_mov_b_) += n;
     return p;
 }
 static void kvh_report() {   // once all slots have their rows
-    if (kvh_mov_b_) fprintf(stderr, "qwen4: host KV: %.1f GB of it is movable memory: the pool of pinned memory (half of the RAM, all cards and programs) is nearly full. "
-        "Linux can move those pages, which pauses replies, at times for seconds; a smaller --ctx or fewer slots fit the pool\n", kvh_mov_b_ / 1e9);
+    if (kvh_pin_b_) fprintf(stderr, "qwen4: host KV: %.1f GB of it is outside the pool of pinned memory (half of the RAM, all cards and programs), pinned by the server itself\n", kvh_pin_b_ / 1e9);
+    if (!kvh_mov_b_) return;
+    const int e = page_pins().err;
+    fprintf(stderr, "qwen4: host KV: %.1f GB of it is movable memory: the pool of pinned memory (half of the RAM, all cards and programs) is nearly full. "
+        "Linux can move those pages, which pauses replies, at times for seconds. %s; a smaller --ctx or fewer slots fit the pool\n", kvh_mov_b_ / 1e9,
+        e == ENOMEM ? "Start the container with --ulimit memlock=-1 and the server pins them itself"
+        : e == EPERM || e == ENOSYS ? "The server could not pin them itself: io_uring is blocked here (--security-opt seccomp=unconfined, sysctl kernel.io_uring_disabled=0)"
+        : "The server could not pin them itself");
 }
 static void kvh_free(void * p) {
-    auto it = kvh_mov_.find(p);
-    if (it == kvh_mov_.end()) { (void) hipHostFree(p); return; }
-    (void) hipHostUnregister(p); munmap(p, it->second); kvh_mov_b_ -= it->second; kvh_mov_.erase(it);
+    auto it = kvh_own_.find(p);
+    if (it == kvh_own_.end()) { (void) hipHostFree(p); return; }
+    const KvhBlock b = it->second;
+    (void) hipHostUnregister(p);
+    if (b.pin >= 0) page_pins().unpin(b.pin, b.n);
+    munmap(p, b.n);
+    (b.pin >= 0 ? kvh_pin_b_ : kvh_mov_b_) -= b.n;
+    kvh_own_.erase(it);
 }
 
 size_t Qwen35::kvh_alloc(int n_ctx) {

@@ -72,7 +72,7 @@ scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576 --kv-host
 Through the server (Docker), set the context and `G9_KV_HOST`:
 
 ```bash
-docker run ... -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -e CTX=524288 -e G9_KV_HOST=1 ghcr.io/g0ldd1/ruby-gfx906:latest
+docker run ... --ulimit memlock=-1 -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -e CTX=524288 -e G9_KV_HOST=1 ghcr.io/g0ldd1/ruby-gfx906:latest
 ```
 
 Checked on the server (UD-Q4_K_XL, MTP 1, one MI50 32 GB): a code at the start of an 86K-token prompt is found
@@ -81,7 +81,8 @@ with the KV cache in VRAM and in host RAM (the same reply), and with host KV at 
 1 s, against 12 minutes for the same conversation sent to a fresh server.
 
 **Pinned memory:** the host KV is pinned, and all cards and programs share one pool of pinned memory, about half of the RAM.
-What does not fit stays movable (the log says how much). When Linux moves such pages the driver stops the GPU and replies can
+What does not fit is pinned by the server itself, which Docker only allows with `--ulimit memlock=-1`: add it to `docker run`.
+Without it that part stays movable (the log says how much): when Linux moves such pages the driver stops the GPU and replies can
 pause for seconds. A smaller context or fewer slots keeps it all in the pool.
 
 Variables: `G9_KV_HOST`, `G9_KV_SLOTS`, `G9_QSA`, `G9_QSA_QG` (see [env.md](env.md)).
