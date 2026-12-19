@@ -402,8 +402,13 @@ bool Sampler::release_if_cut(int32_t wanted) {
     return true;
 }
 
+// G9_PEN_ONCE (default 1): the penalties see each reply token once. 2.1.2 fed it to the chain twice when penalties were
+// set (here and at the end), so frequency_penalty acted twice as strong and repeat_last_n covered half the tokens.
+// 0: as 2.1.2.
+static bool pen_once() { static const bool on = !getenv("G9_PEN_ONCE") || atoi(getenv("G9_PEN_ONCE")) != 0; return on; }
+
 void Sampler::accept(int32_t tok) {
-    if (pen_) llama_sampler_accept(chain_, tok);
+    if (pen_ && !pen_once()) llama_sampler_accept(chain_, tok);
     if (gmr_) {
         tail_ += tx_->piece(tok, true);
         if (tail_.size() > 64) tail_.erase(0, tail_.size() - 64);

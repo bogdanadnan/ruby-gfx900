@@ -126,6 +126,18 @@ int main() {
         printf("%s %s\n", ok ? "PASS" : "FAIL", "unfinished call detected, complete ones not");
         if (!ok) ++fails;
     }
+    {   // G9_CUT_CALL: a call cut by max_tokens (arguments never closed) is a cut reply, not a call; G9_CUT_CALL=0 fails it
+        StreamGuard half, whole, none;
+        common_chat_tool_call c; c.name = "write_file"; c.id = "c1";
+        c.arguments = "{\"path\":\"/a.txt\",\"content\":\"line one\\nline";
+        half.prev.tool_calls.push_back(c);
+        c.arguments = "{\"path\":\"/a.txt\",\"content\":\"line one\"}";
+        whole.prev.tool_calls.push_back(c);
+        none.prev.content = "Hi";
+        const bool ok = cut_in_call(half, "length") && !cut_in_call(half, "stop") && !cut_in_call(whole, "length") && !cut_in_call(none, "length");
+        printf("%s %s\n", ok ? "PASS" : "FAIL", "a call cut by max_tokens is a cut reply; whole calls and stop ends are not");
+        if (!ok) ++fails;
+    }
     printf(fails ? "FAILED: %d\n" : "all passed\n", fails);
     return fails ? 1 : 0;
 }

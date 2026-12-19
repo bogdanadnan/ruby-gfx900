@@ -2477,7 +2477,7 @@ static Reply run_whole(GenEngine & eng, const Prep & p) {
     guard.step(r.o.text, true, p.parse);
     r.msg = guard.prev;
     r.msg.role = "assistant";
-    if (r.o.finish == "stop" && guard.unfinished_call()) { r.msg.tool_calls.clear(); r.msg.content = r.o.text; }
+    if ((r.o.finish == "stop" && guard.unfinished_call()) || cut_in_call(guard, r.o.finish)) { r.msg.tool_calls.clear(); r.msg.content = r.o.text; }
     return r;
 }
 // streamed: each delta to on_diff (false: the client is gone, the request is cancelled); guard holds what was sent
@@ -3060,6 +3060,23 @@ int main(int argc, char ** argv) {
         try { body = json::parse(rq.body); } catch (const std::exception & e) { return std::string("bad json: ") + e.what(); }
         return "";
     };
+    // G9_CTX_400 (default 1): a prompt the context cannot hold is a 400 in each API's own words before anything is sent
+    // (OpenAI context_length_exceeded, Anthropic "prompt is too long: N tokens > M maximum"), which clients read as
+    // "compact the chat" and do not retry. 2.1.2 found it in the engine: a 500 (streams: a 200, then an error event),
+    // which agents retry as a server fault. 0: as 2.1.2. The engine's own limit: the prompt and 8 tokens.
+    static const bool ctx_400 = !getenv("G9_CTX_400") || atoi(getenv("G9_CTX_400")) != 0;
+    auto too_long = [&](const Prep & p) { return ctx_400 && (int) p.toks.size() + 8 > n_ctx; };
+    auto too_long_msg = [&](const Prep & p) {
+        fprintf(stderr, "g9-server: prompt of %zu tokens refused: the context holds %d (400)\n", p.toks.size(), n_ctx);
+        return "This model's maximum context length is " + std::to_string(n_ctx) + " tokens, and a reply needs at least 8 of them. However, your messages resulted in " +
+               std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
+    };
+    auto oai_too_long = [&](httplib::Response & res, const Prep & p) {
+        res.status = 400;
+        res.set_content(json{{"error", {{"message", too_long_msg(p)}, {"type", "invalid_request_error"}, {"param", "messages"},
+                                        {"code", "context_length_exceeded"}, {"n_prompt_tokens", (int) p.toks.size()}, {"n_ctx", n_ctx}}}}.dump(),
+                        "application/json");
+    };
 
     // ======================================================== OpenAI: POST /v1/chat/completions
     svr.Post("/v1/chat/completions", [&](const httplib::Request & rq, httplib::Response & res) {
@@ -3067,6 +3084,7 @@ int main(int argc, char ** argv) {
         if (auto e = parse_body(rq, body); !e.empty()) { oai_err(res, 400, e); return; }
         Prep p;
         try { p = prepare(body); } catch (const std::exception & e) { oai_err(res, 400, e.what()); return; }
+        if (too_long(p)) { oai_too_long(res, p); return; }
         const std::string id = rand_id("chatcmpl-");
         const int64_t created = time(nullptr);
         auto usage = [](const GenOut & o) {
@@ -3162,7 +3180,7 @@ int main(int argc, char ** argv) {
                 c["choices"][0]["logprobs"] = lp_json(o);
                 send(c);
             }
-            json last = chunk(json::object(), any_tool ? std::string("tool_calls") : o.finish);
+            json last = chunk(json::object(), any_tool && !cut_in_call(guard, o.finish) ? std::string("tool_calls") : o.finish);
             last["usage"] = usage(o); last["timings"] = timings(o);
             send(last);
             ka.write("data: [DONE]\n\n");
@@ -3236,6 +3254,7 @@ int main(int argc, char ** argv) {
                 } else p = prepare(o);
             } else p = prepare(g9api::ollama_chat_to_oai(body));
         } catch (const std::exception & e) { ollama_err(res, 400, e.what()); return; }
+        if (too_long(p)) { ollama_err(res, 400, too_long_msg(p)); return; }
         p.g.gone = std::make_shared<std::atomic<bool>>(false);
         if (!p.stream) {
             Reply r;
@@ -3283,7 +3302,7 @@ int main(int argc, char ** argv) {
                 sink.done();
                 return true;
             }
-            if (!gen && !guard.prev.tool_calls.empty()) {
+            if (!gen && !guard.prev.tool_calls.empty() && !cut_in_call(guard, o.finish)) {
                 json j = part("", "");
                 try { j["message"]["tool_calls"] = g9api::ollama_tool_calls(oai_message(guard.prev)["tool_calls"]); line(j); }
                 catch (const std::exception &) { line(json{{"error", "server error: the model wrote tool call arguments that are not a JSON object"}}); sink.done(); return true; }
@@ -3352,6 +3371,11 @@ int main(int argc, char ** argv) {
             if (o.contains("stop")) for (auto & s : o["stop"]) user_stops.push_back(s.get<std::string>());
             p = prepare(o);
         } catch (const std::exception & e) { anth_err(res, 400, e.what()); return; }
+        if (too_long(p)) {
+            too_long_msg(p);   // the log line
+            anth_err(res, 400, "prompt is too long: " + std::to_string(p.toks.size()) + " tokens > " + std::to_string(n_ctx - 8) + " maximum");
+            return;
+        }
         const std::string id = rand_id("msg_");
         const std::string model = body.is_object() && body.contains("model") && body["model"].is_string() ? body["model"].get<std::string>() : alias;
         auto usage = [](const GenOut & o) {   // input_tokens counts the prompt tokens processed; the reused prefix is a cache read
@@ -3408,7 +3432,7 @@ int main(int argc, char ** argv) {
             blocks.close();
             const std::string ss = stop_seq(o);
             send("message_delta", json{{"type", "message_delta"},
-                                       {"delta", {{"stop_reason", g9api::anth_stop_reason(blocks.any_tool, o.finish, ss)}, {"stop_sequence", ss.empty() ? json() : json(ss)}}},
+                                       {"delta", {{"stop_reason", g9api::anth_stop_reason(blocks.any_tool && !cut_in_call(guard, o.finish), o.finish, ss)}, {"stop_sequence", ss.empty() ? json() : json(ss)}}},
                                        {"usage", usage(o)}});
             send("message_stop", json{{"type", "message_stop"}});
             ka.stop();

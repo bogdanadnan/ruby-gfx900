@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <memory>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -187,3 +188,15 @@ struct StreamGuard {
         return false;
     }
 };
+
+// G9_CUT_CALL (default 1): a reply that reached max_tokens inside a tool call ends as "length" (OpenAI finish_reason,
+// Anthropic stop_reason max_tokens, Ollama done_reason), and the half-written call is not given as a call: whole replies
+// carry its text, streams end without the tool_calls / tool_use reason. 2.1.2 checked half-written calls only on a
+// "stop" end, so a call cut by max_tokens went out as finish_reason "tool_calls" (stop_reason "tool_use") with its
+// arguments cut mid-value, and a client could run it. 0: as 2.1.2.
+inline bool cut_call_on() { static const bool on = !getenv("G9_CUT_CALL") || atoi(getenv("G9_CUT_CALL")) != 0; return on; }
+inline bool cut_in_call(const StreamGuard & g, const std::string & finish) {
+    if (finish != "length" || !cut_call_on() || !g.unfinished_call()) return false;
+    fprintf(stderr, "g9-server: max_tokens reached inside a tool call: the reply ends as length, the cut call is not given as a call\n");
+    return true;
+}
