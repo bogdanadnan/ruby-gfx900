@@ -2,6 +2,11 @@
 // doesn't also need to save the host ping-pong selector.
 void Qwen35::prepare_checkpoint() {
     if (ts_fan()) { ts_run([](Qwen35 & r) { r.prepare_checkpoint(); }); return; }
+    if (ts_ && ts_->met) {   // G9_SPLIT_CANCEL's split_edge: rank 1 waits at a chunk's start inside the fanned prefill, its thread idle
+        G9_CK(hipSetDevice(ts_->comm.dev[1]));
+        ts_->peer->prepare_checkpoint();
+        G9_CK(hipSetDevice(ts_dev_));
+    }
     if (!pconv_.p || pcp_ == 0) return;
     const size_t bytes = pconv_.n / 2;
     hipStream_t s = split_ && c_.ple_layer < split_ ? far_st() : st_;   // layer split: pconv_ lives on the far card
