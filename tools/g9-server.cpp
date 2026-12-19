@@ -709,7 +709,9 @@ private:
         // restore a checkpoint when the state went past the shared prefix, covers all of T, is stale after an error, or
         // (MTP) the slot decoded plainly past mtp_n: its MTP KV has no rows for those tokens, so prefill them again
         const bool mtp_stale = mtp_d_ > 0 && L > S.mtp_n;
-        const bool rewind = L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size() || mtp_stale;
+        // nothing shared: always from a cleared state. A read that failed inside its first chunk left the layers it reached
+        // updated while n_past was still 0, the same as an empty slot
+        const bool rewind = L == 0 || L < S.cur.size() || L >= (size_t) N || m.n_past() != (int) S.cur.size() || mtp_stale;
         std::vector<int32_t> pre;
         if (rewind) pre.assign(T.begin(), T.begin() + std::min<size_t>(mtp_stale ? std::min(L, S.mtp_n) : L, N - 1));
         // chat resume: a kept conversation that covers more of T than this slot can give
