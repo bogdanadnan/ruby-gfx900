@@ -11,6 +11,7 @@ These were tested against `g9-server` with Qwen3.8-27B UD-IQ3_XXS.
 | [Open WebUI](#open-webui) | Works | Chat, streaming, the thinking section, code blocks, its built-in tools, title and follow-up generation |
 | [SillyTavern](#sillytavern) | Works | Model list, character chat, streaming, reasoning shown separately |
 | [pi](#pi-coding-agent) | Works | Multi-step tool use (writes a file, runs it, reports the result), prompt reuse between turns |
+| [Claude Code](#claude-code) | Works | Writing, running and editing files, images, plan mode (with Qwen4-35B-A3B on 2.1.3) |
 | [OpenAI Python SDK](#openai-sdk-and-scripts) | Works | 15 request shapes, see below |
 
 ## Open WebUI
@@ -61,6 +62,24 @@ Add a provider to `models.json`:
 Start the server with `--alias ruby` (Docker: `-e ALIAS=ruby`) so the id matches, and set `contextWindow` to
 the context the server prints at startup.
 
+## Claude Code
+
+Claude Code uses the Anthropic API. Start the server with `--alias ruby` (Docker: `-e ALIAS=ruby`), then:
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_AUTH_TOKEN=none
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=ruby
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=140000
+claude --model ruby
+```
+
+**Set the compaction window.** Claude Code does not know how much context your server has, so a long session can grow until
+the server answers 400 (`prompt is too long`). `CLAUDE_CODE_AUTO_COMPACT_WINDOW` tells it when to compact: pick a number some
+way below the context the server prints at startup (140000 above is for a context of 163840). Its minimum is 100000, so with
+a smaller context, run `/compact` yourself before it fills up. This is Claude Code's own setting; we have not yet
+tested it over a long session.
+
 ## OpenAI SDK and scripts
 
 ```python
@@ -87,5 +106,10 @@ What the server supports:
 | `/v1/completions` (legacy text completion) | Not supported: use chat completions |
 
 **Sampling defaults.** A request that leaves out `temperature`, `top_p`, `top_k` or `min_p` gets Qwen's recommended values (0.6 / 0.95 / 20 / 0). To change them for every request that doesn't send its own, set server-wide defaults on the container, for example `ARGS="--top-k 40 --min-p 0.05"` (llama-server's defaults); a value a request sends still wins. Qwen4-35B-A3B at 4-bit sometimes switches language for a word in non-English replies (in German: a Chinese or Russian word in about 1 short answer in 15 at temperature 0.7, measured). Upstream llama.cpp does the same with the same file, and `min_p` 0.05 does not remove it: these are likely words to the model, not sampling noise.
+
+**Many requests with the same system prompt.** For a batch of short requests that share a long system prompt or tool list,
+start a Qwen model with `--sys-checkpoint` (Docker: `-e G9_SYS_CHECKPOINT=1`). The shared part is then read once and each
+request reads only its own messages. It is off by default because Qwen4's replies can differ in a few tokens from a server
+without it. Text prompts only, and the shared part has to be at least 256 tokens ([env.md](env.md)).
 
 Each response also carries a `timings` object (prompt and decode speed, MTP drafts accepted a cycle).
