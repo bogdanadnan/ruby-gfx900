@@ -2330,6 +2330,7 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 #include "tsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_graph.inc"
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
+#include "../qwen4-35b-a3b/qwen4_rsmtph.inc"
 
 bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
 
@@ -4175,7 +4176,10 @@ void Qwen35::commit(int a) {
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
-    if (ts_fan()) return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    if (ts_fan()) {
+        rs_mtp_tag(h); const rsmh::Scope rs_mtp_h_clear;   // qwen4_rsmtph.inc (G9_RS_MTP_H)
+        return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    }
     const QwenConfig & c = c_;
     const int E = c.n_embd, il = c.n_layer;
     if (c.qwen4) return q4_mtp(h, toks, n, pos0, want_logits, embd);

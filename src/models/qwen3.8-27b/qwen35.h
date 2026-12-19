@@ -238,6 +238,8 @@ private:
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
     const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
+    void rs_mtp_tag(const float * h);                // qwen4_rsmtph.inc (G9_RS_MTP_H): rank 0 tags h's engine buffer before a fanned mtp()
+    const float * rs_mtp_hin(const float * h, size_t n);   // q4_mtp's h: this rank's own copy when tagged, else ts_h
     DevBuf ts_hin_;
 
     std::unique_ptr<DFlash2> dfl_;
