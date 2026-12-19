@@ -2615,6 +2615,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     qkv_.alloc(NB * c.conv_dim() * 4); co_.alloc(c.conv_dim() * 4);
     z_.alloc(NB * c.ssm_inner * 4); go_.alloc(c.ssm_inner * 4); gn_.alloc(NB * std::max(c.ssm_inner, c.n_head * hd) * 4);
     if (rs_) rsj_.alloc(NB * 2 * std::max(c.ssm_inner, c.n_head * hd) * 4);
+    rsg_alloc();   // qwen4_rsgdn.inc (G9_RS_GDN_P4)
     beta_.alloc(16 * c.ssm_v_heads * 4); alpha_.alloc(16 * c.ssm_v_heads * 4);   // up to 16 split-K partials
     g_.alloc(c.ssm_v_heads * 4); b_.alloc(c.ssm_v_heads * 4);
     qg_.alloc(NB * 2 * c.n_head * hd * 4); kk_.alloc(NB * c.n_head_kv * hd * 4); vv_.alloc(NB * c.n_head_kv * hd * 4);
@@ -3214,6 +3215,8 @@ void Qwen35::out_attn(int il, int nt) {
     q8_src_ = nullptr;
 }
 
+#include "../qwen4-35b-a3b/qwen4_rsgdn.inc"
+
 void Qwen35::layer_gdn(int il) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
@@ -3233,6 +3236,7 @@ void Qwen35::layer_gdn(int il) {
         static const bool gpf = !getenv("G9_GDN_PF") || atoi(getenv("G9_GDN_PF")) != 0;   // 0: state loaded in step 4 (A/B)
         auto * kern = gpf ? ((ff32 ? k_gdn_head<128, 2, true> : fbf ? k_gdn_head<128, 1, true> : k_gdn_head<128, 0, true>))
                           : ((ff32 ? k_gdn_head<128, 2, false> : fbf ? k_gdn_head<128, 1, false> : k_gdn_head<128, 0, false>));
+        if (!rsg_head(il, zp))   // qwen4_rsgdn.inc (G9_RS_GDN_P4): the same head over 64 blocks, the same bits
         kern<<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), q4g_on() ? cs : cs + p * half, q4g_on() ? cs : cs + (p ^ 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,

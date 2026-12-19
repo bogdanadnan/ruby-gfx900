@@ -197,6 +197,9 @@ private:
     std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too
     void part(int kind, bool end = false);
     DevBuf rsj_;                           // row split: both cards' head outputs, joined
+    DevBuf rsg_;                           // qwen4_rsgdn.inc (G9_RS_GDN_P4): k_rsg_head's counters and step outputs
+    void rsg_alloc();                      // at load: rsg_ (none unless G9_RS_GDN_P4 and the row split with 16 heads a card)
+    bool rsg_head(int il, float * zp);     // layer_gdn's head as k_rsg_head (64 blocks); false: k_gdn_head
     void out_gdn(int il, int nt);          // ssm_out on the GDN heads' q8_1 output (q8b_) -> t_
     void out_gdn_f(int il, int nt);        // the same from fp32 (gn_)
     bool rs_out_i8(const std::string & name, const float * x, int kd, int nt, float * out = nullptr);   // out null: t_
