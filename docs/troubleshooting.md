@@ -66,6 +66,14 @@ fit: weights 11.9 GB + buffers 3.8 GB + KV 36 KiB a token x 32768 tokens: 16.9 o
   programs using the GPU. If "free" is much lower than your card's size, something else holds VRAM: see
   [another process on the GPU](#another-process-on-the-gpu).
 
+**`G9_CKPT_VRAM=0 keeps the server's prompt checkpoints in host RAM instead (X GB of VRAM ...): then --ctx M fits.`**
+
+- `g9-server` keeps a few copies of each slot's recurrent state in VRAM (4 for one slot; about 160 MB each for
+  Qwen3.8-27B, 80 MB for Qwen4-35B-A3B) so it can restore a prompt prefix in 0.4 ms. `g9-gen` keeps none, so a shape can run in `g9-gen` and be
+  refused by `g9-server` when the card is this close.
+- Fix: `-e G9_CKPT_VRAM=0` (or a smaller number) puts them in pinned host RAM; a restore then takes ~11 ms. With
+  two cards split, they are in host RAM already and the fit check doesn't count them.
+
 **`out of GPU memory: needed N MB more, M MB free of T GB.`** (the process exits)
 
 - Cause: an allocation after the fit check failed, usually because another program took VRAM while Ruby was
