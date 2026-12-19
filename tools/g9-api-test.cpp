@@ -163,6 +163,7 @@ int main() {
     { json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"system","content":"x"},{"role":"user","content":"y"}]})")); CHECK(o["messages"][0]["role"] == "system" && o["messages"][0]["content"] == "x", "anth.system role in messages accepted"); }
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":"http://x"}}]}]})")); }), "anth.image url refused");
     { json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]})")); CHECK(!o.contains("tools"), "anth.server tool skipped"); }
+    { bool bad = false; try { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"tools":[{"name":"x"}]})")); } catch (const std::exception &) { bad = true; } CHECK(bad, "anth.custom tool without input_schema refused"); }
     CHECK(throws([] { g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[],"tool_choice":{"type":"tool","name":"nope"}})")); }), "anth.tool_choice unknown tool refused");
     {   // ToolSearch results: tool_reference blocks (and images / other text-bearing blocks) inside a tool_result become text
         json o = g9api::anthropic_to_oai(json::parse(R"({"max_tokens":5,"messages":[

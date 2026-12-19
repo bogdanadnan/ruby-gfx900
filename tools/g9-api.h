@@ -4,6 +4,8 @@
 // caller's format. JSON only: no engine, so g9-api-test checks it on the CPU.
 #pragma once
 #include "chat.h"
+#include <set>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <cstdio>
 #include <ctime>
@@ -209,6 +211,14 @@ inline json anth_image(const json & bl) {
                                                                    str_of(need(src, "data", "image source"), "source.data")}}}};
 }
 
+// a tool type this server cannot run is left out of the prompt; the log says so once a type
+inline void skipped_tool(const std::string & type) {
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lk(mu);
+    if (seen.size() < 64 && seen.insert(type).second) fprintf(stderr, "g9-server: tools of type \"%s\" are skipped: only custom tools run here\n", type.substr(0, 64).c_str());
+}
+
 // POST /v1/messages (and count_tokens) body -> OpenAI chat body
 inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
     if (!b.is_object()) throw bad_request("the request body must be a JSON object");
@@ -286,8 +296,8 @@ inline json anthropic_to_oai(json b, bool need_max_tokens = true) {
         for (auto & t : ts) {
             if (!t.is_object()) throw bad_request("each tool must be an object");
             const std::string ty = t.value("type", "custom");
-            if (ty != "custom" || !t.contains("input_schema")) continue;   // skip Anthropic server tools (web_search, tool_search, etc.)
-            json fn = {{"name", str_of(need(t, "name", "tool"), "tool name")}, {"parameters", t.at("input_schema")}};
+            if (ty != "custom") { skipped_tool(ty); continue; }   // Anthropic's own tools (web_search_..., tool_search_...) run on their servers
+            json fn = {{"name", str_of(need(t, "name", "tool"), "tool name")}, {"parameters", need(t, "input_schema", "tool")}};
             if (t.contains("description")) fn["description"] = t.at("description");
             out.push_back(json{{"type", "function"}, {"function", fn}});
         }
