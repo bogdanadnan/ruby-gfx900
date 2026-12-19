@@ -70,6 +70,9 @@ public:
     size_t restore_longest(const std::vector<int32_t> & tokens, hipStream_t s,
                            const std::function<bool(const std::vector<int32_t> &, const std::string &)> & accept);
     void clear();
+    // drop every checkpoint longer than n tokens: the KV rows from n on are about to be rewritten, so none of them can be
+    // restored correctly again (audit 12-16, G9_CKPT_DROP_PAST in the server)
+    void drop_after(size_t n) { discard_from(n + 1); }
     size_t count() const { return items_.size(); }
     // the length restore_longest(tokens, s) would restore, without restoring (0: none)
     size_t longest(const std::vector<int32_t> & tokens) const;
@@ -82,6 +85,9 @@ private:
     struct Item { std::vector<int32_t> prefix; std::string ident; void * vram = nullptr; void * host = nullptr; bool before_tail = false; };
     void discard_from(size_t first_length);
     void * alloc_host();
+    void say(int what, const char * text);   // a log line, once a store and reason (audit 12-16: these were silent)
+    std::vector<void *> free_host_;          // G9_CKPT_KEEP_PINNED: pinned buffers of dropped checkpoints, kept for reuse
+    unsigned said_ = 0;
     void copy_out(void * dst, hipMemcpyKind k, hipStream_t s);
     void copy_in(const void * src, hipMemcpyKind k, hipStream_t s);
     void sync_all(hipStream_t s);

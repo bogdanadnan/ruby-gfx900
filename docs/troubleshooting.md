@@ -41,6 +41,9 @@ with the full log and the output of `g9-info` on your model file.
   - Check the card: `rocminfo | grep gfx` (in Docker: `docker run --rm --device=/dev/kfd --device=/dev/dri
     --group-add video --group-add $(getent group render | cut -d: -f3) ruby rocminfo`) should show `gfx906`.
   - Native ROCm without gfx906: use Docker. Its image brings a ROCm 7.14 build that still has gfx906.
+  - Another AMD GPU in the machine (a display Radeon, or a Ryzen APU's graphics): Ruby runs on GPU 0, which may be that
+    one. `rocminfo | grep gfx` lists the GPUs in order; pick the gfx906 card(s) with `-e HIP_VISIBLE_DEVICES=1` (or
+    `1,2` for two). `ruby pull` prints the right value in its command.
 
 ## Out of memory, or "does not fit"
 
@@ -127,7 +130,9 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 
 - Cause: the file stores a weight matrix in a quant type Ruby has no kernel for.
 - Fix: run `g9-info MODEL.gguf`. It lists every matrix without a supported layout and ends with
-  `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. Use another quant of the same
+  `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. The next line,
+  `matrices without a decode or prefill kernel: N GB`, counts matrices that would load but have no kernel for prompts
+  (a dense Q2_0 or MXFP4 matrix, say); Ruby stops the load on them with the tensor's name. Use another quant of the same
   model. The files listed in [bench/README.md](../bench/README.md) are the tested ones.
 
 **`config: ...`, `gguf: missing key ...`, `gguf: missing tensor ...` or `weights: missing matrix ...`**
@@ -144,7 +149,8 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 
 **Inkling slot count and projector**
 
-- Inkling 2 Mini uses one slot. For still images, set `--mmproj` / `MMPROJ` to its matching `inkling2v` projector.
+- Inkling 2 Mini takes up to 8 slots since 2.1 (`--slots N` / `SLOTS=N`; more are capped at 8). For still images, set
+  `--mmproj` / `MMPROJ` to its matching `inkling2v` projector.
 
 ## Model file not found: NAS, symlinks, spaces
 
@@ -217,7 +223,8 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
 
 **MTP is off**
 
-- Native `g9-server` starts with MTP off; add `--mtp 1`. Docker turns it on by default (`MTP=1`).
+- Native `g9-server` starts with MTP off unless an MTP head file is next to the model; add `--mtp auto` (or `--mtp 1`).
+  Docker turns it on by default (`MTP=auto`: the head file's depth, else 1; Qwen4-35B-A3B: 2).
 - Files without an MTP head run without it. The log says `g9-server: no MTP head: --mtp off`. See
   [MTP head files](#mtp-head-files).
 

@@ -33,6 +33,14 @@
 
 namespace g9 {
 
+// G9_LOOKUP_IMG (default 1; audit 2): lookup drafts end before an image row. A prompt's image rows are negative ids in the
+// slot's tokens: as a draft, forward_n's embedding throws and the reply ends in an error (a greedy retry meets the same
+// drafts). 0: as 2.1.2
+inline bool lookup_img_stop() {
+    static const bool on = !getenv("G9_LOOKUP_IMG") || atoi(getenv("G9_LOOKUP_IMG")) != 0;
+    return on;
+}
+
 struct SpecCtl {
     int dmax = 1, ngk = 0, depth = 1, probe = 0;
     bool adapt = false, agree = true;
@@ -72,7 +80,7 @@ struct SpecCtl {
                 while (q < k && h(i + q) == h(n - k + q)) ++q;
                 if (q < k) continue;
                 int c = 0;
-                while (c < nmax && i + k + c < n) { out[c] = h(i + k + c); ++c; }
+                while (c < nmax && i + k + c < n && !(h(i + k + c) < 0 && lookup_img_stop())) { out[c] = h(i + k + c); ++c; }
                 if (c > 0) return c;
             }
         return 0;

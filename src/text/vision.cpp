@@ -7,6 +7,7 @@
 #include "gguf.h"
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -23,6 +24,9 @@ Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
     mp.n_threads = n_threads > 0 ? n_threads : (int) std::max(1u, std::thread::hardware_concurrency());
     mp.print_timings = false;
     mp.warmup = false;
+    // G9_VISION_MAX_TOKENS: at most this many image tokens an image (mtmd downscales larger ones; unset: the
+    // projector's own limit, 4096 for Qwen4). Bounds the encoder's VRAM and time on large images.
+    if (const char * e = std::getenv("G9_VISION_MAX_TOKENS"); e && std::atoi(e) > 0) mp.image_max_tokens = std::atoi(e);
     ctx_ = mtmd_init_from_file(mmproj.c_str(), model, mp);
     if (!ctx_) throw std::runtime_error("Vision: could not load " + mmproj);
     if (!mtmd_support_vision(ctx_)) throw std::runtime_error("Vision: " + mmproj + " has no vision encoder");

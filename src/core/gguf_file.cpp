@@ -9,10 +9,25 @@
 #include <sstream>
 #include <cstring>
 #include <cstdio>
+#include <cstdlib>
 
 namespace g9 {
 
 const char * type_name(ggml_type t) { return ggml_type_name(t); }
+
+bool load_checks() {
+    static const bool on = !getenv("G9_LOAD_CHECK") || atoi(getenv("G9_LOAD_CHECK")) != 0;
+    return on;
+}
+
+int blk_index(const std::string & n) {
+    if (n.rfind("blk.", 0) != 0) return -1;
+    size_t i = 4;
+    int64_t v = 0;
+    while (i < n.size() && n[i] >= '0' && n[i] <= '9' && v < 100000000) v = v * 10 + (n[i++] - '0');
+    if (i == 4 || i >= n.size() || n[i] != '.' || v >= 100000000) return -1;
+    return (int) v;
+}
 
 GGUFFile::~GGUFFile() {
     if (map_) munmap((void *) map_, size_);
@@ -31,10 +46,10 @@ static const uint8_t * map_file(const std::string & path, int & fd, size_t & siz
     fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) throw std::runtime_error("gguf: cannot open " + path);
     struct stat st;
-    fstat(fd, &st);
+    if (fstat(fd, &st) != 0) { close(fd); fd = -1; throw std::runtime_error("gguf: cannot stat " + path); }
     size = (size_t) st.st_size;
     void * m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) throw std::runtime_error("gguf: mmap failed " + path);
+    if (m == MAP_FAILED) { close(fd); fd = -1; throw std::runtime_error("gguf: mmap failed " + path); }
     return (const uint8_t *) m;
 }
 
@@ -52,7 +67,7 @@ void GGUFFile::add_tensors(gguf_context * g, ggml_context * meta, size_t size, i
         t.offset = data_off + gguf_get_tensor_offset(g, i);
         t.nbytes = ggml_nbytes(gt);
         t.file = file;
-        if (t.offset + t.nbytes > size) throw std::runtime_error("gguf: tensor past end of file: " + t.name + " in " + path);
+        if (t.offset > size || t.nbytes > size - t.offset) throw std::runtime_error("gguf: tensor past end of file: " + t.name + " in " + path);
         if (idx_.count(t.name)) throw std::runtime_error("gguf: tensor " + t.name + " twice (" + path + ")");
         idx_[t.name] = tensors_.size();
         tensors_.push_back(std::move(t));
@@ -81,9 +96,12 @@ void GGUFFile::open(const std::string & path) {
         first.replace(at, 5, "00001");
         throw std::runtime_error("gguf: " + path + " is file " + std::to_string(no + 1) + " of " + std::to_string(ns) + ": open " + first);
     }
+    static const bool parts = !getenv("G9_GGUF_PARTS") || atoi(getenv("G9_GGUF_PARTS")) != 0;
+    std::vector<std::string> gone;   // files not found (G9_GGUF_PARTS: decided after the others are read)
     for (int k = 2; k <= ns; ++k) {
         std::string p = path;
         p.replace(at, 5, std::to_string(100000 + k).substr(1));
+        if (parts && access(p.c_str(), F_OK) != 0) { gone.push_back(p); continue; }
         Extra e;
         gguf_init_params ip2 = {/*no_alloc*/ true, &e.meta};
         e.g = gguf_init_from_file(p.c_str(), ip2);
@@ -93,6 +111,21 @@ void GGUFFile::open(const std::string & path) {
         extra_size_ += e.size;
         add_tensors(e.g, e.meta, e.size, k - 1, p);
     }
+    if (gone.empty()) return;
+    // only a Qwen4 n-gram table may be away from file 1 (the model looks for it: G9_PLE, QwenOptions::ple_path): exactly
+    // one tensor missing by split.tensors.count, and no table among the tensors read
+    const int64_t want = get_int("split.tensors.count", -1), miss = want - (int64_t) tensors_.size();
+    std::string list;
+    for (auto & g : gone) list += (list.empty() ? "" : ", ") + g;
+    if (arch_ == "qwen4exp" && miss == 1 && !find("per_layer_token_embd.weight")) {
+        missing_ = gone; n_missing_ = miss;
+        fprintf(stderr, "gguf: %s not found: its one tensor is taken to be the Qwen4 n-gram table, looked for next (G9_PLE)\n", list.c_str());
+        return;
+    }
+    throw std::runtime_error("gguf: cannot read " + list + ": " + path + " is file 1 of " + std::to_string(ns) +
+                             " and the other files must be next to it (" + (want >= 0 ? std::to_string(miss) : std::string("some")) +
+                             " tensors are in the missing files)" +
+                             (arch_ == "qwen4exp" ? ". For a Qwen4 n-gram table kept elsewhere: G9_PLE=/path/to/table.gguf" : ""));
 }
 
 std::string GGUFFile::key_(const std::string & k) const { return (!k.empty() && k[0] == '.') ? arch_ + k : k; }
@@ -224,7 +257,11 @@ const TensorInfo * GGUFFile::find(const std::string & name) const {
 
 const TensorInfo & GGUFFile::at(const std::string & name) const {
     const TensorInfo * t = find(name);
-    if (!t) throw std::runtime_error("gguf: missing tensor " + name + " in " + path_);
+    if (!t) {
+        std::string why;
+        for (auto & m : missing_) why += (why.empty() ? " (not found: " : ", ") + m;
+        throw std::runtime_error("gguf: missing tensor " + name + " in " + path_ + (why.empty() ? "" : why + ")"));
+    }
     return *t;
 }
 

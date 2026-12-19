@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include "device.h"
 #include "g9_dot.h"
+#include "upload.h"
 #include <hip/hip_fp16.h>
 #include <cmath>
 #include <cstring>
@@ -18,6 +19,10 @@
 #include <algorithm>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <linux/io_uring.h>
+#include <cerrno>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -2325,6 +2330,7 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 #include "tsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_graph.inc"
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
+#include "../qwen4-35b-a3b/qwen4_rsmtph.inc"
 
 bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
 
@@ -2401,7 +2407,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                         // slot it is slower than one card. Fix planned for 2.0.1 (plans/tsplit-2.0.1.md).
             throw std::runtime_error("tensor split (G9_TSPLIT) is not supported on Qwen4 in this version; for two cards, "
                                      "including two 16 GB cards, use the layer split: G9_SPLIT=1,0 (docs/multi-gpu.md)");
-        ts_ = std::make_unique<TsGroup>(a, b);
+        ts_ = std::make_unique<TsGroup>(a, b, rs_);
         comm_ = &ts_->comm; ts_rank_ = 0; ts_dev_ = a;
         if (rs_) fprintf(stderr, "g9: row split: half of the heads and of every %s rows on card %d, half on card %d, the rest on both\n", c0.moe ? "expert's" : "feed-forward matrix's", a, b);
         else fprintf(stderr, "g9: tensor split: half of every layer on card %d and half on card %d\n", a, b);
@@ -2463,6 +2469,21 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     auto far_layer = [&](const TensorInfo & t) { return split_ && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < split_; };
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return rs_ ? rs_slice(c0, t) : ts_slice(c0, t); };
+    // G9_LOAD_CHECK: a matrix of a type with no decode or prefill kernel is an error now, not at the first prompt
+    auto kernel_check = [&](const GGUFFile & g, const std::function<bool(const TensorInfo &)> & used) {
+        if (!load_checks() || o.share) return;
+        for (auto & t : g.tensors()) {
+            if (!is_mat(t) || !used(t)) continue;
+            const std::string why = matrix_kernel_gap(t);
+            if (!why.empty()) throw std::runtime_error("qwen35: " + t.name + " (" + ggml_type_name(t.type) + ", " + g.path() + "): " + why +
+                                                       " in this version (G9_LOAD_CHECK=0 loads it anyway)");
+        }
+    };
+    kernel_check(f, [&](const TensorInfo & t) {
+        if (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight") return false;
+        const int b = t.name.rfind("blk.", 0) == 0 ? slice_index(blk_index(t.name)) : -1;
+        return !(t.name.rfind("blk.", 0) == 0 && (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)));
+    });
     if (o.share) w_.share(o.share->w_);
     else w_.load(f, is_mat,
         [&](const TensorInfo & t) {
@@ -2515,11 +2536,26 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 if ((pemb_t_ = pf_->find("per_layer_token_embd.weight"))) break;
                 pf_.reset();
             }
-            if (!pemb_t_) throw std::runtime_error("qwen4: no per_layer_token_embd (QwenOptions::ple_path, G9_PLE)");
+            if (!pemb_t_) {
+                std::string tried;
+                for (auto & q : cand) tried += (tried.empty() ? "" : ", ") + q;
+                throw std::runtime_error("qwen4: no per_layer_token_embd (QwenOptions::ple_path, G9_PLE): the model's n-gram table "
+                                         "was not found (looked in: " + (tried.empty() ? std::string("nothing") : tried) +
+                                         "). Put it next to the model as its <stem>-0000k-of-0000N.gguf file, or pass "
+                                         "G9_PLE=/path/to/table.gguf");
+            }
         }
         if (pemb_t_ && (pemb_t_->ne[0] != c.ple_dim || !ggml_get_type_traits(pemb_t_->type)->to_float))
             throw std::runtime_error("qwen4: per_layer_token_embd row width / type");
+        if (pemb_t_) check_ple_table(c, *pemb_t_, pf_ ? pf_->path() : f.path());   // every row the heads read is in it
         if (pemb_t_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
+        if (pemb_t_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {   // keep it in RAM: no prompt waits for the disk again
+            const auto t0 = std::chrono::steady_clock::now();
+            const uintptr_t a = (uintptr_t) (pf_ ? *pf_ : f).data(*pemb_t_), a0 = a & ~(uintptr_t) 4095;
+            const bool ok = mlock((const void *) a0, a + pemb_t_->nbytes - a0) == 0;
+            fprintf(stderr, ok ? "qwen4: n-gram table locked in RAM (%.1f s)\n" : "qwen4: the n-gram table could not be locked in RAM (G9_PLE_LOCK): start the container with --ulimit memlock=-1, and leave it %.0f GB of RAM\n",
+                    ok ? std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() : pemb_t_->nbytes / 1e9);
+        }
     }
     const int hd = c.head_dim;
     kvq8_ = o.kv_q8 || (getenv("G9_KV") && !strcmp(getenv("G9_KV"), "q8_0"));
@@ -2534,6 +2570,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         mf_->open(o.mtp_path);
         const std::string pre = L(c.n_layer, "");
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
+        kernel_check(*mf_, [&](const TensorInfo & t) { return t.name.rfind(pre, 0) == 0; });
         if (o.share) mw_.share(o.share->mw_);
         else mw_.load(*mf_, is_mat,   // the trunk rule (qwen4: the router and the hc norm gammas are arrays)
                  [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; }, true,
@@ -2578,6 +2615,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     qkv_.alloc(NB * c.conv_dim() * 4); co_.alloc(c.conv_dim() * 4);
     z_.alloc(NB * c.ssm_inner * 4); go_.alloc(c.ssm_inner * 4); gn_.alloc(NB * std::max(c.ssm_inner, c.n_head * hd) * 4);
     if (rs_) rsj_.alloc(NB * 2 * std::max(c.ssm_inner, c.n_head * hd) * 4);
+    rsg_alloc();   // qwen4_rsgdn.inc (G9_RS_GDN_P4)
     beta_.alloc(16 * c.ssm_v_heads * 4); alpha_.alloc(16 * c.ssm_v_heads * 4);   // up to 16 split-K partials
     g_.alloc(c.ssm_v_heads * 4); b_.alloc(c.ssm_v_heads * 4);
     qg_.alloc(NB * 2 * c.n_head * hd * 4); kk_.alloc(NB * c.n_head_kv * hd * 4); vv_.alloc(NB * c.n_head_kv * hd * 4);
@@ -2761,6 +2799,10 @@ void Qwen35::hop_x(const float * pend, int nt) {
 
 void Qwen35::zero_state(std::vector<DevBuf> & v) {
     if (!split_) { for (auto & b : v) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_)); return; }
+    // G9_SPLIT_ZSYNC (audit2-split finding 5, default 1): hipMemset runs on the null stream, which does not wait for the
+    // non-blocking streams: drain both cards first (reset() already did; bench_depth did not)
+    static const bool zsync = !getenv("G9_SPLIT_ZSYNC") || atoi(getenv("G9_SPLIT_ZSYNC")) != 0;
+    if (zsync) sync_both();
     for (size_t il = 0; il < v.size(); ++il)
         if (v[il].p) { DevScope ds(owner((int) il)); G9_CK(hipMemset(v[il].p, 0, v[il].n)); }
 }
@@ -3173,6 +3215,8 @@ void Qwen35::out_attn(int il, int nt) {
     q8_src_ = nullptr;
 }
 
+#include "../qwen4-35b-a3b/qwen4_rsgdn.inc"
+
 void Qwen35::layer_gdn(int il) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
@@ -3192,6 +3236,7 @@ void Qwen35::layer_gdn(int il) {
         static const bool gpf = !getenv("G9_GDN_PF") || atoi(getenv("G9_GDN_PF")) != 0;   // 0: state loaded in step 4 (A/B)
         auto * kern = gpf ? ((ff32 ? k_gdn_head<128, 2, true> : fbf ? k_gdn_head<128, 1, true> : k_gdn_head<128, 0, true>))
                           : ((ff32 ? k_gdn_head<128, 2, false> : fbf ? k_gdn_head<128, 1, false> : k_gdn_head<128, 0, false>));
+        if (!rsg_head(il, zp))   // qwen4_rsgdn.inc (G9_RS_GDN_P4): the same head over 64 blocks, the same bits
         kern<<<H, 512, 0, st_>>>((const block_q8_1 *) q8_.p, xn_.as<float>(), Wa.mat(0), Wb.mat(0), E / 32, (int64_t) Wa.L.row_bytes,
             Vv(L(il, "ssm_dt.bias")), Vv(L(il, "ssm_a")), qkv_.as<float>(), q4g_on() ? cs : cs + p * half, q4g_on() ? cs : cs + (p ^ 1) * half,
             Vv(L(il, "ssm_conv1d.weight")), c.ssm_conv, c.key_dim(), ssm_[il].as<float>(), zp,
@@ -3806,6 +3851,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             mtp(hcat_.as<float>(), toks + s, P, n_past_, false);
         }
         n_past_ += P;
+        if (chunk_done) chunk_done();
     }
     mv(lm, hbuf_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);
     last_n_ = 0;
@@ -3848,6 +3894,10 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
     const std::string lm = tied ? "token_embd.weight" : "output.weight";
     int P = 0;
     const int nch = (n + pm_ - 1) / pm_;
+    // G9_IMG_POS_CLEAR (default 1): a throw inside an image chunk clears img_pos_ (as Qwen4's q4_prefill_image), else every
+    // later attention call took the dead chunk's M-RoPE positions until the next image. 0: 2.1.2.
+    static const bool ipc = !getenv("G9_IMG_POS_CLEAR") || atoi(getenv("G9_IMG_POS_CLEAR")) != 0;
+    try {
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         P = (n - s + nch - ci - 1) / (nch - ci);
         go_far();   // layer split: the first layers' card (no-op on one card)
@@ -3878,7 +3928,12 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
         }
         img_pos_ = nullptr;
         n_past_ += P;
+        if (chunk_done) chunk_done();
         G9_CK(hipStreamSynchronize(st_));   // pos[] is a local the async copy reads
+    }
+    } catch (...) {
+        if (ipc) { img_pos_ = nullptr; (void) hipStreamSynchronize(st_); }
+        throw;
     }
     mv(lm, hbuf_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);
     last_n_ = 0;
@@ -4125,7 +4180,10 @@ void Qwen35::commit(int a) {
 }
 
 const float * Qwen35::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
-    if (ts_fan()) return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    if (ts_fan()) {
+        rs_mtp_tag(h); const rsmh::Scope rs_mtp_h_clear;   // qwen4_rsmtph.inc (G9_RS_MTP_H)
+        return ts_run([=, v = mtp_vocab](Qwen35 & r) { r.mtp_vocab = v; return r.mtp(h, toks, n, pos0, want_logits, embd); });
+    }
     const QwenConfig & c = c_;
     const int E = c.n_embd, il = c.n_layer;
     if (c.qwen4) return q4_mtp(h, toks, n, pos0, want_logits, embd);
@@ -4271,14 +4329,24 @@ void Qwen35::topk_enqueue(const float * src, int64_t stride, int nrows, int K, f
 
 void Qwen35::mtp_upload(const float * rows, int n) {
     const size_t bytes = (size_t) n * c_.n_embd * 4;
-    // one card or a decode step: one copy as before (pinned pairs: a split prefill chunk, so the host does not wait on it)
-    if (n <= NMAX || !split_) { G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_)); return; }
-    if (!mpin_[0])
-        for (int i = 0; i < 2; ++i) {
-            G9_CK(hipHostMalloc((void **) &mpin_[i], (size_t) std::max(NMAX, pm_) * c_.n_embd * 4, hipHostMallocDefault));
-            G9_CK(hipEventCreateWithFlags(&mpev_[i], hipEventDisableTiming));
-            G9_CK(hipEventRecord(mpev_[i], st_));
+    // Large Qwen4 prefill uploads from a pageable vector can leave USERPTR ranges
+    // that stall unrelated decode work during compaction. Reuse the split prefill ring.
+    if (n <= NMAX || (!split_ && !c_.qwen4)) {
+        G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_));
+        return;
+    }
+    if (!mpin_[0] && mpi_ >= 0) {
+        if (pin_upload_pair(mpin_, (size_t) std::max(NMAX, pm_) * c_.n_embd * 4)) {
+            for (auto & ev : mpev_) {
+                G9_CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+                G9_CK(hipEventRecord(ev, st_));
+            }
+        } else {
+            fprintf(stderr, "MTP upload: pinned staging unavailable, using small pageable copies\n");
+            mpi_ = -1;  // avoid retrying on every chunk
         }
+    }
+    if (mpi_ < 0) return upload_pageable(mtpe_.p, rows, bytes, st_);
     mpi_ ^= 1;
     G9_CK(hipEventSynchronize(mpev_[mpi_]));   // its upload two prefill chunks ago
     memcpy(mpin_[mpi_], rows, bytes);

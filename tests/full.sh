@@ -123,6 +123,7 @@ while read -r name dir file env; do
     read -r st c detail < <(cmpjson E.$name.same-as-prev "$OUT/E-$name-cur.json" "$OUT/E-$name-prev.json"); res "$c" "$st" "$detail"
   fi
 
+  if skips $name numerics; then :; else
   layer G "numerics: $name"
   P="The history of the Roman Empire, from the founding of the city to the fall of Constantinople, is long"
   rt=$(recorded "G-$name-text-cur.txt"); ws="cur prev"; [ -n "$rt" ] && { ws=cur; cp "$rt" "$OUT/G-$name-text-prev.txt"; }
@@ -157,7 +158,7 @@ while read -r name dir file env; do
     elif cmp -s "$OUT/G-$name-mtp3.txt" "$OUT/G-$name-text-cur.txt"; then res G.$name.mtp3-greedy PASS "128 tokens at --mtp 3 equal to --mtp 0"
     else res G.$name.mtp3-greedy FAIL "--mtp 3 text differs from --mtp 0 (G-$name-mtp3.txt, G-$name-text-cur.txt)"; fi
   fi
-  if [ "$kb" != - ] && [ -n "$kb" ]; then
+  if [ "$kb" != - ] && [ -n "$kb" ] && ! skips $name kld; then
     case "$kb" in /*) ;; *) kb=$KLDD/$kb ;; esac
     if [ ! -f "$kb" ] || [ ! -x build/bin/g9-kld ]; then res G.$name.kld FAIL "no KLD base $kb or no build/bin/g9-kld"
     else
@@ -169,6 +170,7 @@ while read -r name dir file env; do
       elif python3 -c "import sys; sys.exit(0 if $k <= $kmax else 1)"; then res G.$name.kld PASS "mean KLD $k (bound $kmax)"
       else res G.$name.kld FAIL "mean KLD $k over the bound $kmax"; fi
     fi
+  fi
   fi
 
   if [ $name = inkling ]; then   # --edit-checkpoint with slots: edits reuse the prompt, the first prompt again gives the same reply
@@ -191,6 +193,7 @@ while read -r name dir file env; do
     srv_stop $name-I-soak; gpu_clean "after $name soak" || break
   fi
 
+  if skips $name speed; then :; else
   layer H "speed (cool GPU): $name"
   for run in pp:"--pp 512" d0:"-p \"$P\" --temp 0 -n 256 --mtp 0" d1:"-p \"$P\" --temp 0 -n 256 --mtp 1" d3:"-p \"$P\" --temp 0 -n 256 --mtp 3"; do
     t=${run%%:*}; a=${run#*:}
@@ -213,6 +216,7 @@ PY
     [ -n "$st" ] || { st=FAIL; d="no verdict (the comparison printed nothing; H-$name-$t-*.txt)"; }
     res H.$name.$t "$st" "$d"
   done
+  fi
   gpu_clean "after $name G/H" || break
 done < <(models_conf)
 IMG=$SRV_IMG_SAVE

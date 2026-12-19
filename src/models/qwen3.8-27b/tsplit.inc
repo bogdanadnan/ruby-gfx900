@@ -223,6 +223,7 @@ struct TsComm {
     int * err = nullptr;
     float * dbuf[2][2] = {};  // device pointers: [card of rank r][buffer of rank q]
     int * dflags[2] = {};
+    int * dfl[2][2] = {};     // [card of rank r][flags of rank q], slot 0 (rs_p2p.inc may move rank q's into the other card's VRAM)
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[2] = {0, 0};
@@ -254,9 +255,16 @@ struct TsComm {
 #endif
     static int f16() { static const int v = getenv("G9_TS_F16") ? atoi(getenv("G9_TS_F16")) : F16; return v; }
     static int lblk() { static const int v = getenv("G9_TS_LONG") ? atoi(getenv("G9_TS_LONG")) : 16; return v; }
+    int * fl(int r, int q, int slot = 0) const { return dfl[r][q] + (size_t) slot * TS_NB * TS_FS; }
+    // G9_RS_P2P (rs_p2p.inc): p2p[q] set: rank q's halves and flags are in card q^1's VRAM (p2p_mem[q]), written over P2P, read locally
+    bool p2p[2] = {}, p2p_long = false;
+    void * p2p_mem[2] = {};
+    void p2p_init();
+    void p2p_free();
 
-    TsComm(int a, int b) {
-        dev[0] = a; dev[1] = b;
+    bool rs_split = false;   // the row split (G9_RSPLIT): G9_RS_P2P defaults to 2 there (rs_p2p.inc), 0 on the tensor split
+    TsComm(int a, int b, bool rs = false) {
+        dev[0] = a; dev[1] = b; rs_split = rs;
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
         for (int r = 0; r < 2; ++r) {
             G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
@@ -284,15 +292,18 @@ struct TsComm {
                 G9_CK(hipHostGetDevicePointer((void **) &lf[r][q], lflg[q], 0));
             }
             G9_CK(hipHostGetDevicePointer((void **) &dflags[r], flags, 0));
+            for (int q = 0; q < 2; ++q) dfl[r][q] = dflags[r] + (size_t) q * 2 * TS_NB * TS_FS;
             G9_CK(hipHostGetDevicePointer((void **) &derr[r], err, 0));
             G9_CK(hipMalloc((void **) &stg[r], 2 * TS_FLOATS * 4));
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
             limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
         }
+        p2p_init();
         G9_CK(hipSetDevice(dev[0]));
     }
     ~TsComm() {
+        p2p_free();
         for (int r = 0; r < 2; ++r) if (buf[r]) (void) hipHostFree(buf[r]);
         for (int r = 0; r < 2; ++r) { if (rbuf[r]) (void) hipHostFree(rbuf[r]); if (rflg[r]) (void) hipHostFree(rflg[r]); }
         for (int r = 0; r < 2; ++r) { if (lbuf[r]) (void) hipHostFree(lbuf[r]); if (lflg[r]) (void) hipHostFree(lflg[r]); }
@@ -334,8 +345,7 @@ struct TsComm {
             const uint32_t q = ++seq[r];
             static const int g = getenv("G9_TS_G") && atoi(getenv("G9_TS_G")) >= 64 ? atoi(getenv("G9_TS_G")) : 256;   // floats a block (PCIe latency: more blocks for short sums)
             const int nb = std::max(1, std::min(TS_NB, (m + g - 1) / g));
-            int * fm = dflags[r] + (size_t) (r * 2) * TS_NB * TS_FS;
-            int * fo = dflags[r] + (size_t) ((r ^ 1) * 2) * TS_NB * TS_FS;
+            int * fm = fl(r, r), * fo = fl(r, r ^ 1);
             k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, fm, fo, sq<&Q4Step::seq>(r, q),
                                         derr[r], limit[r]);
         }
@@ -346,7 +356,7 @@ struct TsComm {
         const int n0 = (nt + 1) / 2, c0 = r ? n0 : 0, nr = r ? nt - n0 : n0, p0 = r ? 0 : n0, np = nt - nr;
         const uint32_t q = ++seq[r];
         const int nb = std::max(1, std::min(TS_NB, (n0 * E + 255) / 256));
-        int * fm = dflags[r] + (size_t) (r * 2) * TS_NB * TS_FS, * fo = dflags[r] + (size_t) ((r ^ 1) * 2) * TS_NB * TS_FS;
+        int * fm = fl(r, r), * fo = fl(r, r ^ 1);
         k_ts_sum_own<<<nb, 256, 0, s>>>(x + (size_t) p0 * E, np * E, x + (size_t) c0 * E, nr * E, dbuf[r][r],
                                         dbuf[r][r ^ 1], fm, fo, sq<&Q4Step::seq>(r, q), derr[r], limit[r]);
     }
@@ -358,6 +368,7 @@ struct TsComm {
         }
     }
 };
+#include "rs_p2p.inc"   // G9_RS_P2P
 
 // rank 1's host thread: one job at a time
 class TsWorker {
@@ -456,7 +467,7 @@ struct TsGroup {
     std::unique_ptr<Qwen35> peer;
     std::unique_ptr<TsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
-    TsGroup(int a, int b) : comm(a, b) {}
+    TsGroup(int a, int b, bool rs) : comm(a, b, rs) {}
 };
 
 // the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole

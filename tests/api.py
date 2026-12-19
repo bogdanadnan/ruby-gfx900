@@ -337,7 +337,7 @@ def an_tools():
 def an_errors():
     for check, body in [("anthropic.error-bad-json", b"{not json"),
                         ("anthropic.error-no-max-tokens", {"model": "m", "messages": [{"role": "user", "content": "x"}]}),
-                        ("anthropic.error-bad-role", {"model": "m", "max_tokens": 5, "messages": [{"role": "system", "content": "x"}]})]:
+                        ("anthropic.error-bad-role", {"model": "m", "max_tokens": 5, "messages": [{"role": "robot", "content": "x"}]})]:
         st, _, d = req("POST", "/v1/messages", body)
         j = json.loads(d) if d.startswith(b"{") else {}
         say(st == 400 and j.get("type") == "error" and j.get("error", {}).get("type") == "invalid_request_error" and j["error"].get("message"),

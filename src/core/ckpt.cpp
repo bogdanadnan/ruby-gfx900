@@ -18,17 +18,47 @@ CheckpointStore::CheckpointStore(std::vector<StateRegion> regions, int n_vram, s
 CheckpointStore::~CheckpointStore() {
     clear();
     for (void * p : free_vram_) (void) hipFree(p);
+    for (void * p : free_host_) { (void) hipHostFree(p); host_used_ -= per_; }
 }
 
 void CheckpointStore::clear() {
     discard_from(0);
 }
 
+// G9_CKPT_KEEP_PINNED (default 1): a dropped host checkpoint's pinned buffer is kept for the next one (it stays within the
+// host budget). hipHostFree waits for every stream of the card, so with --edit-checkpoint / --sys-checkpoint each edit that
+// dropped host checkpoints stalled the other slots and the reader. 0: freed at once (2.1.2).
+static bool ckpt_keep_pinned() { static const bool on = !getenv("G9_CKPT_KEEP_PINNED") || atoi(getenv("G9_CKPT_KEEP_PINNED")) != 0; return on; }
+// G9_CKPT_POOL (default 1): a new pinned checkpoint buffer only while the card's pool of pinned memory (GTT: half of the RAM,
+// all cards and programs) keeps G9_PINNED_SPARE free, as the host KV does. Past that the store evicts its oldest host
+// checkpoint instead: the runtime's own later pins (staging buffers, a reader's or a split's first use) abort when the pool
+// is full. 0: pin up to the store's budget (2.1.2). G9_CKPT_POOL_TEST_MB: the room to assume (tests only).
+static long long ckpt_pool_room() {
+    if (const char * e = getenv("G9_CKPT_POOL_TEST_MB")) return atoll(e) << 20;
+    return g9_pinned_room();
+}
+static bool ckpt_pool_on() { static const bool on = !getenv("G9_CKPT_POOL") || atoi(getenv("G9_CKPT_POOL")) != 0; return on; }
+// G9_CKPT_REFRESH (default 1): a save whose prefix and ident match a kept checkpoint copies the state again. The prompt may have
+// been read again since (another chat rewrote the rows in between, then this one came back): the kept bytes belong to the
+// first read and the KV rows to the second, so a later restore mixed them (same token ids, different last bits; PR 17's
+// class). 0: only moved to the front (2.1.2).
+static bool ckpt_refresh() { static const bool on = !getenv("G9_CKPT_REFRESH") || atoi(getenv("G9_CKPT_REFRESH")) != 0; return on; }
+
+void CheckpointStore::say(int what, const char * text) {
+    if (said_ & (1u << what)) return;
+    said_ |= 1u << what;
+    fprintf(stderr, "g9 checkpoints: %s (%.0f MB a checkpoint, %.0f of %.0f MB host budget used; shown once)\n", text,
+            per_ / 1048576.0, host_used_ / 1048576.0, host_budget_ / 1048576.0);
+}
+
 void CheckpointStore::discard_from(size_t first_length) {
     items_.remove_if([&](const Item & it) {
         if (it.prefix.size() < first_length) return false;
         if (it.vram) free_vram_.push_back(it.vram);
-        if (it.host) { (void) hipHostFree(it.host); host_used_ -= per_; }
+        if (it.host) {
+            if (ckpt_keep_pinned()) free_host_.push_back(it.host);
+            else { (void) hipHostFree(it.host); host_used_ -= per_; }
+        }
         return true;
     });
 }
@@ -49,11 +79,20 @@ void CheckpointStore::sync_all(hipStream_t s) {
 }
 
 void * CheckpointStore::alloc_host() {
-    if (per_ > host_budget_ - host_used_) return nullptr;
+    if (!free_host_.empty()) { void * p = free_host_.back(); free_host_.pop_back(); return p; }
+    if (per_ > host_budget_ - host_used_) { say(0, "host budget full: the oldest host checkpoint makes room (G9_CKPT_HOST_MB sets the budget)"); return nullptr; }
+    if (ckpt_pool_on()) {
+        const long long room = ckpt_pool_room();
+        if (room >= 0 && room < (long long) per_ + G9_PINNED_SPARE) {
+            say(1, "the pool of pinned memory is nearly full: the oldest host checkpoint makes room instead of a new pin");
+            return nullptr;
+        }
+    }
     void * p = nullptr;
     const hipError_t err = hipHostMalloc(&p, per_);
     if (err == hipErrorOutOfMemory) {
         (void) hipGetLastError();
+        say(2, "pinned host memory refused (cgroup or driver limit): the oldest host checkpoint makes room");
         return nullptr;   // the cgroup or driver may allow less than our cache budget
     }
     G9_CK(err);
@@ -78,6 +117,10 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
         if (it->prefix == prefix && it->ident == ident) {
             if (!before_tail) it->before_tail = false;
             items_.splice(items_.begin(), items_, it);
+            if (ckpt_refresh()) {
+                if (it->vram) copy_out(it->vram, hipMemcpyDeviceToDevice, s);
+                else if (it->host) { copy_out(it->host, hipMemcpyDeviceToHost, s); sync_all(s); }
+            }
             return;
         }
     Item item;
@@ -118,6 +161,7 @@ void CheckpointStore::save(const std::vector<int32_t> & prefix, hipStream_t s, c
         copy_out(item.host, hipMemcpyDeviceToHost, s);
         sync_all(s);
     } else {
+        say(3, "no room for a checkpoint anywhere: it is not kept, so this prefix will be read again");
         return;   // no room anywhere
     }
     items_.push_front(std::move(item));
@@ -205,6 +249,14 @@ bool ConvArchive::take(size_t bytes, Chunks & out) {
         uint8_t * p = nullptr;
         if (!free_.empty()) { p = free_.back(); free_.pop_back(); }
         else {
+            if (ckpt_pool_on()) {   // G9_CKPT_POOL: as CheckpointStore::alloc_host
+                const long long room = ckpt_pool_room();
+                if (room >= 0 && room < (long long) chunk_ + G9_PINNED_SPARE) {
+                    static bool said = false;
+                    if (!said) { said = true; fprintf(stderr, "g9 chat resume: the pool of pinned memory is nearly full: a conversation is not kept (shown once)\n"); }
+                    return false;
+                }
+            }
             const hipError_t err = hipHostMalloc((void **) &p, chunk_);
             if (err == hipErrorOutOfMemory) { (void) hipGetLastError(); return false; }   // the caller gives back what it took
             G9_CK(err);

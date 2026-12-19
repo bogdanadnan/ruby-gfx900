@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,15 @@ DOCKER_RUN = ("docker run --rm -it --device=/dev/kfd --device=/dev/dri --group-a
 def die(msg, code=1):
     print("ruby: " + msg, file=sys.stderr)
     sys.exit(code)
+
+
+def switch(name, default=True):
+    """an on/off setting (env): 0 / off / no / false is off. The audit2-install fixes are on by default; each one's
+    switch at 0 gives 2.1.2's behaviour."""
+    v = os.environ.get(name)
+    if v is None or v.strip() == "":
+        return default
+    return v.strip().lower() not in ("0", "off", "no", "false")
 
 
 # ---------------------------------------------------------------------------------------------------------------- manifest
@@ -98,6 +108,29 @@ def sysfs_cards(root="/sys/class/drm"):
     return out
 
 
+def kfd_gpu_order(root="/sys/class/kfd/kfd/topology/nodes"):
+    """PCI addresses of the GPUs in KFD node order, which is the order HIP and ROCR_VISIBLE_DEVICES number them in
+    (every GPU ROCm sees, gfx906 or not), or None when the topology can't be read. Visible in a container too."""
+    try:
+        nodes = sorted(int(n) for n in os.listdir(root) if n.isdigit())
+    except OSError:
+        return None
+    out = []
+    for n in nodes:
+        props = {}
+        for line in (_read(os.path.join(root, str(n), "properties")) or "").splitlines():
+            k, _, v = line.partition(" ")
+            props[k] = v.strip()
+        if props.get("simd_count", "0") == "0":
+            continue                                    # a CPU node
+        try:
+            loc, dom = int(props.get("location_id", "0")), int(props.get("domain", "0"))
+        except ValueError:
+            return None
+        out.append("%04x:%02x:%02x.%x" % (dom, loc >> 8, (loc >> 3) & 0x1f, loc & 7))
+    return out or None
+
+
 def rocm_smi_cards():
     """fallback when sysfs has nothing: rocm-smi's VRAM totals (no PCI order guarantee, no device ids)."""
     try:
@@ -129,7 +162,13 @@ def detect_cards(vram_override=None):
     spec = vram_override or os.environ.get("RUBY_VRAM")
     if spec:
         cards = [{"vram": int(g * 2**30), "label": "%g GB (given)" % g, "uuid": None} for g in parse_vram(spec)]
-    else:
+        for i, c in enumerate(cards):
+            c["kfd"] = c["hip_env"] = c["hip"] = i
+    elif switch("RUBY_HIP_MAP"):
+        cards = visible_gfx906(sysfs_cards() or rocm_smi_cards())
+        for c in cards:
+            c["label"] = "%.0f GB (%s)" % (c["vram"] / 2**30, c["pci"])
+    else:                                               # RUBY_HIP_MAP=0: 2.1.2 (indices count gfx906 cards only)
         found = sysfs_cards() or rocm_smi_cards()
         other = [c for c in found if not c["gfx906"]]
         cards = [c for c in found if c["gfx906"]]
@@ -159,6 +198,53 @@ def detect_cards(vram_override=None):
     for i, c in enumerate(cards):
         c["index"] = i
     return cards
+
+
+def visible_gfx906(found, order=None):
+    """the gfx906 cards of found, with ROCR_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES applied as ROCm applies them: their
+    numbers count every GPU ROCm sees (a display Radeon or an APU too), in KFD order. Each card gets kfd (its device
+    number when nothing is hidden, as in a fresh container), hip_env (the HIP_VISIBLE_DEVICES value that picks it under
+    this process's ROCR_VISIBLE_DEVICES) and hip (its device number in this process)."""
+    order = kfd_gpu_order() if order is None else order
+    by_pci = {c["pci"]: c for c in found}
+    if order and all(c["pci"] in order for c in found):
+        base = [by_pci.get(p) or {"pci": p, "vram": 0, "device": "?", "uuid": None, "gfx906": False, "sysfs": None}
+                for p in order]
+    else:
+        base = list(found)                              # no KFD topology: PCI order, every AMD GPU
+    for i, c in enumerate(base):
+        c["kfd"] = i
+        if not c["gfx906"] and c.get("sysfs"):
+            print("ruby: ignoring AMD GPU %s (device %s, not gfx906)" % (c["pci"], c["device"]), file=sys.stderr)
+    vis = base
+    rocr = os.environ.get("ROCR_VISIBLE_DEVICES")
+    if rocr:
+        vis = []
+        for w in [x.strip() for x in rocr.split(",") if x.strip()]:
+            if w.startswith("GPU-"):
+                vis += [c for c in base if c["uuid"] == w]
+            elif w.isdigit() and int(w) < len(base):
+                vis.append(base[int(w)])
+    for i, c in enumerate(vis):
+        c["hip_env"] = i
+    hip = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get("CUDA_VISIBLE_DEVICES")
+    if hip:
+        idx = [int(x) for x in hip.split(",") if x.strip().isdigit()]
+        vis = [vis[i] for i in idx if i < len(vis)]
+    for i, c in enumerate(vis):
+        c["hip"] = i
+    return [c for c in vis if c["gfx906"] and c["vram"]]
+
+
+def devices_env(cards, idx, key="kfd"):
+    """the HIP_VISIBLE_DEVICES value that shows a server the cards idx (gfx906 indices) as its devices 0, 1, ..., or
+    None when they already are (the common case: no other AMD GPU, the first card(s) picked)."""
+    if not switch("RUBY_HIP_MAP"):
+        return None
+    devs = [cards[i].get(key) for i in sorted(idx)]
+    if any(d is None for d in devs) or devs == list(range(len(devs))):
+        return None
+    return ",".join(str(d) for d in devs)
 
 
 def card_class(vram):
@@ -321,7 +407,9 @@ def plan_pull(man, key, cards, quant=None, ctx=None, vision=True, kv=None, mtp_h
             files.append(head)
             head_note = h.get("why", "the newer MTP head, loaded from the model's folder")
             mtp = "auto"                            # g9-server picks the head's depth / gap (mtp-file branch)
-    est = need_gb(qd["vram"], c or min(AUTO_CTX, mx), kv, split)
+    if mtp == 1 and switch("RUBY_MTP_AUTO"):         # as the image does: a head file's depth, else 1 (Qwen4: 2 + the controller)
+        mtp = "auto"
+    est =need_gb(qd["vram"], c or min(AUTO_CTX, mx), kv, split)
     return {"key": key, "title": m["title"], "type": typ, "tier": tier, "machine_tier": tiers[0], "quant": q, "qd": qd,
             "why": t["why"] if q == t["quant"] else "your --quant %s" % q,
             "ctx": c, "max_ctx": mx, "kv": kv, "split": split, "cards": [x["index"] for x in biggest],
@@ -347,6 +435,17 @@ def registry_entry(plan):
     return e
 
 
+def entry_mtp(e):
+    """the --mtp value for a chat entry. A `ruby pull` entry's mtp 1 is the old default (2.0 to 2.1.2 recorded 1 for every
+    model without the separate head file): served as auto, as the Docker image does, so a head file in the folder gets
+    its own depth and Qwen4 gets depth 2 with the speculation controller instead of a fixed 1. RUBY_MTP_AUTO=0: as
+    recorded. A number given with `ruby add --mtp N` is kept."""
+    m = e.get("mtp", 1)
+    if m == 1 and e.get("source") != "added" and switch("RUBY_MTP_AUTO"):
+        return "auto"
+    return m
+
+
 EMBED_FLAG = {"embed": "--embed", "rerank": "--rerank"}
 KIND = {"embed": "embedding", "rerank": "rerank"}     # g9-server's /v1/models meta.kind
 
@@ -360,7 +459,7 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
         if e.get("embed_ctx"):
             a += ["--embed-ctx", str(e["embed_ctx"])]
         return a + [str(x) for x in e.get("args", [])], dict(e.get("env", {}))
-    a = [model_path(mdir, e["file"]), "--host", host, "--port", str(port), "--mtp", str(e.get("mtp", 1))]
+    a = [model_path(mdir, e["file"]), "--host", host, "--port", str(port), "--mtp", str(entry_mtp(e))]
     if e.get("ctx"):
         a += ["--ctx", str(e["ctx"])]
     if e.get("kv") == "q8_0":
@@ -376,7 +475,54 @@ def server_args(e, mdir, host="0.0.0.0", port=8080):
     return a, env
 
 
-def docker_command(e, name):
+def docker_command(e, name, mdir="/models", devs=None):
+    """the `docker run` line for an entry: the models folder mounted at /models, files named relative to it, the card
+    picked with HIP_VISIBLE_DEVICES when it isn't device 0, the entry's env, and --ulimit memlock=-1 for the settings
+    that pin host memory. RUBY_DOCKER_CMD=0: 2.1.2's line (always ~/models, no env, no card)."""
+    if not switch("RUBY_DOCKER_CMD"):
+        return docker_command_212(e, name)
+    q = shlex.quote
+    host_dir = "~/models" if mdir in ("/models", os.path.expanduser("~/models")) else q(mdir)
+
+    def rel(p):                                     # a path as the container sees it
+        if not os.path.isabs(p):
+            return p
+        if os.path.dirname(p) == mdir:
+            return os.path.basename(p)
+        return p                                    # elsewhere on the host: mount it yourself (printed as is)
+
+    env = dict(e.get("env", {}))
+    if e.get("split"):
+        env.setdefault("G9_SPLIT", "1,0")
+    if devs:
+        env.setdefault("HIP_VISIBLE_DEVICES", devs)
+    pin = any(str(env.get(k, "0")) not in ("0", "") for k in ("G9_KV_HOST", "G9_PLE_LOCK"))
+    s = DOCKER_RUN + ("  --ulimit memlock=-1 \\\n" if pin else "")
+    s += "  -p 127.0.0.1:8080:8080 -v %s:/models" % host_dir
+    if e.get("type", "chat") != "chat":
+        s += "".join(" -e %s=%s" % (k, q(str(v))) for k, v in env.items())
+        return (s + " %s \\\n  g9-server %s %s --host 0.0.0.0 --port 8080%s"
+                % (IMAGE, EMBED_FLAG[e["type"]], q("/models/" + rel(e["file"]) if not os.path.isabs(rel(e["file"])) else e["file"]),
+                   " --embed-ctx %d" % e["embed_ctx"] if e.get("embed_ctx") else ""))
+    s += " -e MODEL=%s" % q(rel(e["file"]))
+    if e.get("ctx"):
+        s += " -e CTX=%d" % e["ctx"]
+    if e.get("kv") == "q8_0":
+        s += " -e KV=q8_0"
+    s += " -e MTP=%s" % entry_mtp(e)               # printed even when auto (the image default), as in 2.1.2
+    if e.get("slots", 1) > 1:
+        s += " -e SLOTS=%d" % e["slots"]
+    if e.get("mmproj"):
+        s += " \\\n  -e MMPROJ=%s" % q(rel(e["mmproj"]))
+    if env:
+        s += " \\\n " + "".join(" -e %s=%s" % (k, q(str(v))) for k, v in env.items())
+    if e.get("args"):
+        s += " -e ARGS=%s" % q(" ".join(str(x) for x in e["args"]))
+    s += " -e ALIAS=%s %s" % (q(name), IMAGE)
+    return s
+
+
+def docker_command_212(e, name):
     if e.get("type", "chat") != "chat":
         f = e["file"] if os.path.isabs(e["file"]) else "/models/" + e["file"]
         return (DOCKER_RUN + "  -p 127.0.0.1:8080:8080 -v ~/models:/models %s \\\n  g9-server %s %s --host 0.0.0.0 --port 8080%s"
@@ -552,9 +698,10 @@ def print_plan(p, mdir, reg):
         print("  context: up to %d tokens, lowered by the fit check to what fits (%s KV cache; estimate: about %dK)" % (
             AUTO_CTX, p["kv"], min(AUTO_CTX, p["max_ctx"]) // 1024))
     if p["type"] == "chat":
-        print("  slots: 1 (%s)" % ("Qwen3.8 decodes up to 4 requests together: SLOTS=2..4 splits the context between them"
+        print("  slots: 1 (%s)" % ("SLOTS=2..%d decodes that many requests together; they split the context" % p["slots_max"]
                                    if p["slots_max"] > 1 else "this model decodes one request at a time"))
-        print("  MTP: %s" % ("auto (lossless speculative decoding; g9-server sets depth and gap for the head file)"
+        print("  MTP: %s" % (("auto (lossless speculative decoding; g9-server sets depth and gap for the head file)" if p.get("mtp_head")
+                              else "auto (lossless speculative decoding at g9-server's depth for this model)")
                              if p["mtp"] == "auto" else "depth 1 (lossless speculative decoding)" if p["mtp"] else "off (no MTP head)"))
         if p.get("mtp_head_note"):
             print("  MTP head file: %s%s" % (p["mtp_head"] + ": " if p.get("mtp_head") else "", p["mtp_head_note"]))
@@ -589,16 +736,33 @@ def mem_total_gb():
     return None
 
 
-def print_command(e, name, mdir):
-    a, env = server_args(e, mdir)
+def print_command(e, name, mdir, cards=None, idx=None):
+    """the Docker and native commands. cards / idx: the cards found and the plan's picks, to name the card when it isn't
+    device 0. RUBY_DOCKER_CMD=0: 2.1.2's (native on 0.0.0.0 with no key, no card picked)."""
+    fixed = switch("RUBY_DOCKER_CMD")
+    a, env = server_args(e, mdir, host="127.0.0.1" if fixed else "0.0.0.0")
+    if fixed and cards and idx:
+        d = devices_env(cards, idx, "hip")
+        if d:
+            env.setdefault("HIP_VISIBLE_DEVICES", d)
     print("Server (Docker):")
-    print("  " + docker_command(e, name).replace("\n", "\n  "))
-    print("Server (native build):")
+    print("  " + (docker_command(e, name, mdir, devices_env(cards, idx) if cards and idx else None) if fixed
+                  else docker_command_212(e, name)).replace("\n", "\n  "))
+    print("Server (native build%s):" % (", this machine only: add --host 0.0.0.0 --api-key KEY for others" if fixed else ""))
     print("  " + " ".join(["%s=%s" % kv for kv in env.items()] + ["g9-server"] + a +
                           (["--alias", name] if e.get("type", "chat") == "chat" else [])))
     if e.get("type", "chat") != "chat":
         print("  (or beside a chat model: g9-server CHAT.gguf ... %s %s)" % (EMBED_FLAG[e["type"]], model_path(mdir, e["file"])))
     print("Several models on one endpoint: ruby serve (serves every model in %s)" % "ruby-models.json")
+
+
+def skip_head(e, f, why):
+    """the separate MTP head could not be fetched: record the model without it (its built-in head is used; ruby pull
+    again fetches the head later)."""
+    print("ruby: warning: the MTP head %s was not downloaded (%s); the model's built-in head is used. Run the same "
+          "ruby pull again later to add it (--no-mtp-head silences this)." % (f["name"], why), file=sys.stderr)
+    e.pop("mtp_head", None)
+    e["files"] = [x for x in e["files"] if os.path.basename(x) != f["name"]]
 
 
 def cmd_pull(args):
@@ -642,7 +806,7 @@ def cmd_pull(args):
                 e[k] = os.path.join(mdir, e[k])
         e["files"] = [os.path.join(mdir, f) for f in e["files"]]
     if args.dry_run:
-        print_command(e, name, mdir)
+        print_command(e, name, mdir, cards, p["cards"])
         print("(dry run: nothing downloaded or written)")
         return 0
     if todo and free is not None and free < todo + 1e9:
@@ -663,7 +827,11 @@ def cmd_pull(args):
                 if not args.force:
                     die("%s: sha256 %s, want %s; move it away, or --force to download it again" % (dest, h, f["sha256"]))
         else:
+            soft = f.get("mtp_head") and switch("RUBY_HEAD_OPTIONAL")    # RUBY_HEAD_OPTIONAL=0: a head failure stops the pull
             if args.offline:
+                if soft:
+                    skip_head(e, f, "missing and --offline is set")
+                    continue
                 die("%s is missing and --offline is set" % dest)
             if st == "different":
                 os.replace(dest, dest + ".old")
@@ -672,6 +840,9 @@ def cmd_pull(args):
             try:
                 h = download(f, dest)
             except RuntimeError as ex:
+                if soft:
+                    skip_head(e, f, str(ex))
+                    continue
                 die(str(ex))
         stt = os.stat(dest)
         reg["verified"][f["name"]] = {"size": stt.st_size, "mtime": int(stt.st_mtime), "sha256": f["sha256"]}
@@ -679,7 +850,7 @@ def cmd_pull(args):
     reg["models"][name] = e
     save_registry(rpath, reg)
     print("Ready: %s, recorded as %r in %s" % (p["title"], name, rpath))
-    print_command(e, name, mdir)
+    print_command(e, name, mdir, cards, p["cards"])
     return 0
 
 
@@ -767,7 +938,8 @@ def cmd_add(args):
     if vram is None:
         vram = generic_vram(os.path.getsize(p), arch)
     e = {"title": title, "quant": quant, "arch": arch, "file": args.file, "mmproj": args.mmproj, "ctx": args.ctx,
-         "kv": args.kv or "f16", "slots": args.slots, "mtp": args.mtp if args.mtp is not None else (0 if arch == "inkling" else 1),
+         "kv": args.kv or "f16", "slots": args.slots,
+         "mtp": args.mtp if args.mtp is not None else (0 if arch == "inkling" else "auto" if switch("RUBY_MTP_AUTO") else 1),
          "split": args.split, "vram": vram, "files": [args.file] + ([args.mmproj] if args.mmproj else []), "source": "added"}
     if args.env:
         e["env"] = dict(x.split("=", 1) for x in args.env)

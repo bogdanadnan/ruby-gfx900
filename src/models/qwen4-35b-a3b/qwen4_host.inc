@@ -730,6 +730,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), P, toks + s, n_past_);
         if (n - s - P < 2048) dfl_feed(0, P, n_past_);   // a chunk whose rows all leave the drafter's window: skipped
         n_past_ += P;
+        if (chunk_done) chunk_done();
         kvh_flush();
     }
     last_n_ = 0;
@@ -749,7 +750,7 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     if (!embd) { for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E); embd = hrow_.data(); }
     mtp_upload(embd, n);
     const std::string nx = "blk." + std::to_string(il) + ".nextn.";
-    h = ts_h(h, (size_t) n * HW);
+    h = rs_mtp_hin(h, (size_t) n * HW);   // qwen4_rsmtph.inc: ts_h, or this rank's own copy (G9_RS_MTP_H)
     k_mtp_cat<256><<<dim3(c.hc, n), 256, 0, st_>>>(mtpe_.as<float>(), Vv(nx + "enorm.weight"), h, Vv(nx + "hnorm.weight"), cat_.as<float>(), E, c.eps);
     // the output rows (t, s) are the residual's layout. A decode's pairs (n <= NMAX: up to 4 NMAX columns) go through matvecs
     // of mv_cols_ columns: past mv_cols_ a call, mv() takes the prefill's path (the whole matrix to fp16, then a rocBLAS GEMM),

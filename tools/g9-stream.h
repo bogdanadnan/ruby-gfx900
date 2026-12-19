@@ -9,9 +9,12 @@
 // tool call was sent. Which steps saw those bytes does not matter.
 #pragma once
 #include "chat.h"
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -30,23 +33,38 @@ struct KeepAlive {
     bool done = false, ok = true;
     std::thread th;
     std::string ping;
+    std::shared_ptr<std::atomic<bool>> dead;   // set when a write fails: the engine checks it at chunk/step boundaries
+    std::function<bool()> probe;   // is the client still connected? asked once a second, also with pings off (`every` 0)
 
-    KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every, std::string ping_text = ":\n\n")
-        : out(std::move(w)), ping(std::move(ping_text)) {
-        if (every.count() <= 0) return;
+    KeepAlive(std::function<bool(const char *, size_t)> w, std::chrono::milliseconds every, std::string ping_text = ":\n\n",
+              std::shared_ptr<std::atomic<bool>> dead_flag = nullptr, std::function<bool()> probe_fn = nullptr)
+        : out(std::move(w)), ping(std::move(ping_text)), dead(std::move(dead_flag)), probe(std::move(probe_fn)) {
+        if (every.count() <= 0 && !probe) return;
         th = std::thread([this, every] {
+            using clk = std::chrono::steady_clock;
             std::unique_lock<std::mutex> lk(mu);
+            auto next = clk::now() + std::chrono::seconds(1);   // the next look at the client
             while (!done && ok) {
-                if (cv.wait_until(lk, last + every, [this] { return done; })) break;
-                if (std::chrono::steady_clock::now() < last + every) continue;   // something was written meanwhile
+                auto due = every.count() > 0 ? last + every : clk::time_point::max();
+                if (probe) due = std::min(due, next);
+                if (cv.wait_until(lk, due, [this] { return done; })) break;
+                if (probe && clk::now() >= next) {
+                    if (!probe()) { ok = false; if (dead) dead->store(true); break; }
+                    next = clk::now() + std::chrono::seconds(1);
+                }
+                if (every.count() <= 0 || clk::now() < last + every) continue;   // no pings, or something was written meanwhile
                 ok = out(ping.data(), ping.size());
-                last = std::chrono::steady_clock::now();
+                if (!ok && dead) dead->store(true);
+                last = clk::now();
             }
         });
     }
     bool write(const std::string & s) {
         std::lock_guard<std::mutex> lk(mu);
-        if (ok) ok = out(s.data(), s.size());
+        if (ok) {
+            ok = out(s.data(), s.size());
+            if (!ok && dead) dead->store(true);
+        }
         last = std::chrono::steady_clock::now();
         return ok;
     }
@@ -170,3 +188,15 @@ struct StreamGuard {
         return false;
     }
 };
+
+// G9_CUT_CALL (default 1): a reply that reached max_tokens inside a tool call ends as "length" (OpenAI finish_reason,
+// Anthropic stop_reason max_tokens, Ollama done_reason), and the half-written call is not given as a call: whole replies
+// carry its text, streams end without the tool_calls / tool_use reason. 2.1.2 checked half-written calls only on a
+// "stop" end, so a call cut by max_tokens went out as finish_reason "tool_calls" (stop_reason "tool_use") with its
+// arguments cut mid-value, and a client could run it. 0: as 2.1.2.
+inline bool cut_call_on() { static const bool on = !getenv("G9_CUT_CALL") || atoi(getenv("G9_CUT_CALL")) != 0; return on; }
+inline bool cut_in_call(const StreamGuard & g, const std::string & finish) {
+    if (finish != "length" || !cut_call_on() || !g.unfinished_call()) return false;
+    fprintf(stderr, "g9-server: max_tokens reached inside a tool call: the reply ends as length, the cut call is not given as a call\n");
+    return true;
+}

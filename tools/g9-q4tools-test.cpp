@@ -56,7 +56,32 @@ static std::string show(const char * name, const std::string & text, const commo
     return sum;
 }
 
+// G9_PEN_ONCE: the penalties count a reply token once (2.1.2 counted it twice: frequency_penalty doubled, the
+// repeat_last_n window halved). G9_PEN_ONCE=0 fails both cases.
+static void penalties_once() {
+    const int V = 16;
+    {   // frequency_penalty 1: a token the reply holds once loses 1 (2.1.2: 2)
+        g9::SamplerParams sp; sp.temp = 0; sp.freq_pen = 1.0f;
+        g9::Sampler s(sp, V);
+        s.accept(5);
+        std::vector<float> lg(V, -5.f); lg[5] = 2.0f; lg[7] = 0.5f;
+        const bool ok = s.sample(lg.data()) == 5;
+        printf("%s penalties: frequency_penalty counts a token once\n", ok ? "PASS" : "FAIL");
+        if (!ok) ++fails;
+    }
+    {   // repeat_last_n 2: the last two tokens are penalised (2.1.2: the last one)
+        g9::SamplerParams sp; sp.temp = 0; sp.pres_pen = 1.0f; sp.pen_last_n = 2;
+        g9::Sampler s(sp, V);
+        s.accept(3); s.accept(4);
+        std::vector<float> lg(V, -5.f); lg[3] = 1.5f; lg[9] = 1.0f;
+        const bool ok = s.sample(lg.data()) == 9;
+        printf("%s penalties: repeat_last_n 2 covers the last two tokens\n", ok ? "PASS" : "FAIL");
+        if (!ok) ++fails;
+    }
+}
+
 int main(int argc, char ** argv) {
+    penalties_once();
     if (argc < 2) { fprintf(stderr, "usage: g9-q4tools-test chat_template.jinja [model.gguf]\n"); return 2; }
     std::unique_ptr<g9::Text> tx;
     if (argc > 2) tx = std::make_unique<g9::Text>(argv[2]);

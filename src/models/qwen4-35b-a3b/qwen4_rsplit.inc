@@ -1129,7 +1129,7 @@ void TsComm::join(int r, const void * src, int64_t ss, void * dst, int64_t ds, i
         const int m = std::min(step, n - o);
         const uint32_t q = ++seq[r];
         const int slot = q & 1, nb = std::max(1, std::min(TS_NB, (m * w + 2047) / 2048));
-        int * fm = dflags[r] + (size_t) (r * 2 + slot) * TS_NB * TS_FS, * fo = dflags[r] + (size_t) ((r ^ 1) * 2 + slot) * TS_NB * TS_FS;
+        int * fm = fl(r, r, slot), * fo = fl(r, r ^ 1, slot);
         static const size_t dma = (size_t) (getenv("G9_RS_DMA") ? atoll(getenv("G9_RS_DMA")) : 128) << 10;
         const size_t by = (size_t) m * w * 4;
         if (dma && by >= dma) {

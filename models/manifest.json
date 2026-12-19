@@ -16,12 +16,12 @@
       "repo": "unsloth/Qwen4-35B-A3B-GGUF",
       "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
       "arch": "qwen4",
-      "slots_max": 1,
+      "slots_max": 8,
       "host_ram_gb": 12,
-      "notes": "Text and images, MTP in the file; one request at a time (SLOTS 1). Pinned to unsloth's revision of 2026-12-04: the files Ruby is measured and gated on (the 2026-12-07 upload has a new MTP head).",
+      "notes": "Text and images, MTP in the file; SLOTS 1 by default (up to 8). Pinned to unsloth's revision of 2026-12-04: the files Ruby is measured and gated on (the 2026-12-07 upload has a new MTP head).",
       "mmproj": {"path": "mmproj-BF16.gguf", "name": "mmproj-Qwen4-35B-A3B-BF16.gguf", "size": 902822144,
                  "sha256": "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"},
-      "mtp_head": {"path": "mtp-Qwen4-35B-A3B-1207-Q8_0.gguf", "repo": "Goldd1/Qwen4-35B-A3B-MTP-GGUF", "revision": "main",
+      "mtp_head": {"path": "mtp-Qwen4-35B-A3B-1207-Q8_0.gguf", "repo": "Goldd1/Qwen4-35B-A3B-MTP-GGUF", "revision": "57bdb40d9d56111c9a18145b9d234886e9693334",
                    "size": 915170816, "sha256": "da9dd83a653cb3cc92aa60e8dee2feacc6ac3ea6204912f5480c2b093f8ae265",
                    "why": "Qwen's 2026-12-07 MTP update (Qwen/Qwen4-35B-A3B@e45bb95, blk.40, Q8_0); g9-server loads it from the model's folder (--mtp auto: depth 3, gap 4)"},
       "quants": {
@@ -45,7 +45,7 @@
           "files": [
             {"path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "size": 23664328800, "sha256": "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"},
             {"path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
-        "UD-Q4_K_XL": {"speed": "127.2 tok/s, 160.9 with MTP (the v1.1 headline)", "vram": {"weights_gb": 24.5, "buffers_gb": 2.4, "kv_kib": 26},
+        "UD-Q4_K_XL": {"speed": "127.2 tok/s, 160.9 with MTP (the headline quant)", "vram": {"weights_gb": 24.5, "buffers_gb": 2.4, "kv_kib": 26},
           "files": [
             {"path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "size": 24719106144, "sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"},
             {"path": "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", "size": 11520258240, "sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4", "host": true}]},
@@ -100,7 +100,7 @@
       "repo": "unsloth/Inkling-2-Mini-GGUF",
       "revision": "8078d149286eec7193795413b9e0643da6d11fa1",
       "arch": "inkling",
-      "slots_max": 1,
+      "slots_max": 8,
       "mtp": 0,
       "notes": "Text only in Ruby for now; no MTP head; one request at a time.",
       "quants": {

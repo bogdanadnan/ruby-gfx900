@@ -161,6 +161,7 @@ public:
     // no prefill. It must leave this prefill's slot current. Not called with a tensor split.
     std::function<void(bool)> yield_fn;
     std::function<bool()> yield_want;
+    std::function<void()> chunk_done;      // prefill(): after each chunk, n_past() moved on
     const float * h_dec(int b) const { return (c_.qwen4 ? hbuf_ : xn_).as<float>() + (size_t) b * h_width(); }   // after decode / decode_batch, before any other call: column b's MTP h row
     const float * h_pipe(int g, int b) const { return gh_[g].as<float>() + (size_t) b * h_width(); }   // the same for group g's last step, until its next begin
     int rows_to_flush() const;             // host KV: tokens until commit / decode copies ring rows to the host (INT_MAX without)
@@ -196,6 +197,9 @@ private:
     std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too
     void part(int kind, bool end = false);
     DevBuf rsj_;                           // row split: both cards' head outputs, joined
+    DevBuf rsg_;                           // qwen4_rsgdn.inc (G9_RS_GDN_P4): k_rsg_head's counters and step outputs
+    void rsg_alloc();                      // at load: rsg_ (none unless G9_RS_GDN_P4 and the row split with 16 heads a card)
+    bool rsg_head(int il, float * zp);     // layer_gdn's head as k_rsg_head (64 blocks); false: k_gdn_head
     void out_gdn(int il, int nt);          // ssm_out on the GDN heads' q8_1 output (q8b_) -> t_
     void out_gdn_f(int il, int nt);        // the same from fp32 (gn_)
     bool rs_out_i8(const std::string & name, const float * x, int kd, int nt, float * out = nullptr);   // out null: t_
@@ -237,6 +241,8 @@ private:
     template <class F> auto ts_run(F f);   // f(rank 1) on the worker thread, f(*this) here
     void ts_sum(float * x, size_t n);      // the two ranks' partial block outputs, added (no-op without tensor split)
     const float * ts_h(const float * h, size_t n);   // the MTP head's input: rank 0's rows, on both ranks
+    void rs_mtp_tag(const float * h);                // qwen4_rsmtph.inc (G9_RS_MTP_H): rank 0 tags h's engine buffer before a fanned mtp()
+    const float * rs_mtp_hin(const float * h, size_t n);   // q4_mtp's h: this rank's own copy when tagged, else ts_h
     DevBuf ts_hin_;
 
     std::unique_ptr<DFlash2> dfl_;

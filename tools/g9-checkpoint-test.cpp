@@ -69,6 +69,27 @@ static void test_recomputed_prefix(int device_slots, size_t host_budget) {
     check(s.prompt(longer) == 384, "restored an old checkpoint over recomputed KV rows");
 }
 
+// the host budget is spent: the least recently used checkpoint goes, never the one being saved (issue 35: a store with no
+// VRAM slots, as on a layer split, kept its first ones and silently dropped every later one)
+static void test_full_host(int device_slots, int host_slots) {
+    Session s(device_slots, host_slots * sizeof(uint32_t));
+    const int keep = device_slots + host_slots;
+    auto chat = [](int c) { return std::vector<int32_t>(300, 100 + c); };
+    auto restored = [&](int c) {   // the state word of chat c, or 0 when it is not kept
+        uint32_t v = 0;
+        if (s.store.restore_longest(chat(c), nullptr)) G9_CK(hipMemcpy(&v, s.device, sizeof(v), hipMemcpyDeviceToHost));
+        return v;
+    };
+    for (int c = 0; c < keep + 5; ++c) {
+        const uint32_t v = 1000 + c;
+        G9_CK(hipMemcpy(s.device, &v, sizeof(v), hipMemcpyHostToDevice));
+        s.store.save(chat(c), nullptr);
+        check(restored(c) == v, "the newest checkpoint was dropped");
+        check((int) s.store.count() == std::min(c + 1, keep), "checkpoints kept");
+    }
+    for (int c = 0; c < keep + 5; ++c) check(restored(c) == (c < 5 ? 0u : 1000u + c), "not the oldest ones went");
+}
+
 // --sys-checkpoint: a checkpoint where the shared system part ends, so a new conversation restores there
 static void test_sys_cut() {
     for (bool tail : {false, true}) {
@@ -156,9 +177,124 @@ static void test_archive() {
     G9_CK(hipFree(st));
 }
 
+// The server's default read (no --edit-checkpoint): restore within the shared prefix, then (G9_CKPT_DROP_PAST, `drop`) drop
+// the checkpoints past it, read the rest in one range, checkpoint at N - 1. The KV rows remember which read wrote them; the
+// state word is a digest of the rows it was computed over, so a checkpoint restored over rows of a later read is caught even
+// for the same token ids (audit 12-16 findings 7 and 8; G9_CKPT_REFRESH copies again on a repeated save).
+static void test_server_path(bool drop, int device_slots, size_t host_budget) {
+    Session s(device_slots, host_budget);
+    std::vector<uint32_t> rows(4096, 0);
+    uint32_t reads = 0;
+    auto over = [&](size_t n) { uint32_t h = 0; for (size_t i = 0; i < n; ++i) h = h * 16777619u ^ rows[i]; return h; };
+    std::vector<int32_t> cur;
+    auto read = [&](const std::vector<int32_t> & T) {
+        const size_t N = T.size();
+        size_t L = std::mismatch(cur.begin(), cur.end(), T.begin(), T.end()).first - cur.begin();
+        uint32_t state = 0;
+        G9_CK(hipMemcpy(&state, s.device, sizeof(state), hipMemcpyDeviceToHost));
+        if (L < cur.size() || L >= N) {
+            L = s.store.restore_longest({T.begin(), T.begin() + std::min(L, N - 1)}, nullptr);
+            state = 0;
+            if (L) G9_CK(hipMemcpy(&state, s.device, sizeof(state), hipMemcpyDeviceToHost));
+            check(state == over(L), "server path: a checkpoint restored over KV rows another read wrote");
+        }
+        if (drop) s.store.drop_after(L);
+        ++reads;
+        auto feed = [&](size_t a, size_t e) {
+            for (size_t i = a; i < e; ++i) rows[i] = reads * 100000u + (uint32_t) T[i];
+            state = over(e);
+            G9_CK(hipMemcpy(s.device, &state, sizeof(state), hipMemcpyHostToDevice));
+        };
+        if (L < N - 1) { feed(L, N - 1); s.store.save({T.begin(), T.end() - 1}, nullptr); }
+        feed(std::max(L, N - 1), N);
+        cur = T;
+        cur.push_back(424242);   // the reply
+        rows[N] = reads * 100000u + 424242u;
+        return L;
+    };
+    std::vector<int32_t> a(1000), b;
+    std::iota(a.begin(), a.end(), 1);
+    b = a;
+    for (size_t i = 500; i < 900; ++i) b[i] = 50000 + (int32_t) i;
+    b.resize(900);
+    read(a);
+    read(b);                                   // another chat rewrites rows 500 on
+    read(a);                                   // a again: read whole (nothing kept within 500), checkpoint at 999 again
+    check(read(a) == 999, "server path: the regenerate restores at 999");   // checked against the rows of the second read
+    if (drop) {   // the orphans went: b's checkpoint is not kept past the read that rewrote its rows
+        check(s.store.longest(b) == 0, "server path: a checkpoint past the shared prefix was kept");
+    }
+}
+
+#ifdef G9_SHIM_COUNTS   // the CPU shim (tests/ckpt-image/hip_shim) counts pins: audit 12-16 cases
+// G9_CKPT_POOL: with the pool of pinned memory nearly full the store pins nothing more and evicts its oldest host checkpoint;
+// the newest is always kept
+static void test_pool() {
+    setenv("G9_CKPT_POOL_TEST_MB", "0", 1);
+    {
+        Session s(2, 8 * sizeof(uint32_t));
+        const int a0 = g_shim_host_allocs;
+        for (int c = 0; c < 6; ++c) {
+            const uint32_t v = 500 + c;
+            G9_CK(hipMemcpy(s.device, &v, sizeof(v), hipMemcpyHostToDevice));
+            s.store.save(std::vector<int32_t>(50, 10 + c), nullptr);
+            uint32_t r = 0;
+            check(s.store.restore_longest(std::vector<int32_t>(50, 10 + c), nullptr) == 50, "pool: the newest checkpoint was dropped");
+            G9_CK(hipMemcpy(&r, s.device, sizeof(r), hipMemcpyDeviceToHost));
+            check(r == v, "pool: wrong state");
+        }
+        check(g_shim_host_allocs == a0, "pool: pinned past the pool's spare");
+        check(s.store.count() == 2, "pool: only the VRAM checkpoints fit");
+    }
+    unsetenv("G9_CKPT_POOL_TEST_MB");
+    {   // a refused pin (PR 16's cgroup case): the store keeps working with what it has
+        Session s(1, 8 * sizeof(uint32_t));
+        for (int c = 0; c < 3; ++c) s.store.save(std::vector<int32_t>(40, 20 + c), nullptr);
+        g_shim_host_fail = 100;
+        for (int c = 3; c < 9; ++c) {
+            s.store.save(std::vector<int32_t>(40, 20 + c), nullptr);
+            check(s.store.restore_longest(std::vector<int32_t>(40, 20 + c), nullptr) == 40, "refused pin: newest dropped");
+        }
+        g_shim_host_fail = 0;
+    }
+}
+// G9_CKPT_KEEP_PINNED: edits drop host checkpoints; their buffers are reused, never freed while the store lives
+static void test_keep_pinned() {
+    const int f0 = g_shim_host_frees;
+    int a0 = 0;
+    {
+        Session s(1, 4 * sizeof(uint32_t));
+        std::vector<int32_t> t(2000);
+        std::iota(t.begin(), t.end(), 5);
+        for (int k = 0; k < 20; ++k) {
+            auto e = t;
+            e[1990 - k] = 99 + k;            // an edit of the tail
+            if (k % 3 == 0) e[600 + k] = 7;  // now and then further back: host checkpoints past it are dropped
+            s.prompt(e);
+            if (k == 0) a0 = g_shim_host_allocs;
+        }
+        check(g_shim_host_frees == f0, "keep pinned: a host buffer was freed during edits");
+        check(g_shim_host_allocs - a0 <= 4, "keep pinned: more pins than the host budget holds");
+    }
+    check(g_shim_host_frees > f0, "keep pinned: the store's destructor freed nothing");
+}
+#endif
+
 int main() {
+#ifdef G9_SHIM_COUNTS
+    test_pool();
+    test_keep_pinned();
+#endif
+    // the drop alone is enough; without it the repeated save must copy (G9_CKPT_REFRESH=0 fails the second pair)
+    test_server_path(true, 2, 64);
+    test_server_path(true, 0, 64);
+    test_server_path(false, 2, 64);
+    test_server_path(false, 0, 64);
     test_sys_cut();
     test_archive();
+    test_full_host(0, 6);
+    test_full_host(2, 4);
+    test_full_host(3, 0);
     test_recomputed_prefix(4, 0);
     test_recomputed_prefix(1, 64);
     for (size_t host_budget : {size_t(0), size_t(64)}) {

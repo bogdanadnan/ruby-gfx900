@@ -34,6 +34,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `POST /api/show` | Ollama | details, context length, capabilities |
 | `GET /api/version` | Ollama | reports `0.13.0`, so clients that check the version accept the server |
 | `POST /v1/messages` | Anthropic | streamed (SSE events) or not |
+| `GET /slots` | llama-server | what each slot is doing, for dashboards: prompt tokens read so far, tokens written |
 | `POST /v1/messages/count_tokens` | Anthropic | the prompt's token count, images included |
 
 ## OpenAI: `/v1/chat/completions`
@@ -44,7 +45,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | Yes. A named function: only that tool is offered and a call is required. `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0; the server's `--temp`, `--top-p`, `--top-k`, `--min-p` change them) |
 | `presence_penalty`, `frequency_penalty` (-2 .. 2), `repeat_penalty` / `repetition_penalty` (> 0), `repeat_last_n` | Yes, on the reply's own tokens (llama.cpp's penalties; `repeat_last_n` default 64, `-1` the whole reply). Off by default; `--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`, `--repeat-last-n` set server defaults. A request with a penalty decodes without MTP. |
-| `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes. On Inkling a stop string ends the reply only in its answer, not in thinking or a tool call; on Qwen models it is matched in the reasoning too, as llama-server does. |
+| `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes. Without one, a reply stops at 8192 tokens (thinking included): agents that write whole files should send a larger `max_tokens`. A reply cut inside a tool call ends with `finish_reason: "length"` and no call (`G9_CUT_CALL`). On Inkling a stop string ends the reply only in its answer, not in thinking or a tool call; on Qwen models it is matched in the reasoning too, as llama-server does. |
 | `response_format`: `text`, `json_object`, `json_schema` | Yes, enforced by the grammar. See [Structured output](#structured-output). |
 | Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` | Yes. Reasoning comes back in `reasoning_content`. `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) maps to the nearest level the model's template takes (Qwen4: `low` / `high` / `xhigh`, Qwen3.8: `low` / `medium` / `xhigh`); `none` turns thinking off, any other level turns it on, and `enable_thinking` saying the opposite is a 400. Inkling takes its own levels as before. |
 | Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |
@@ -52,6 +53,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `n` > 1, `logit_bias`, `user`, `metadata` | Ignored |
 
 Errors: `{"error": {"message", "type", "code"}}` with status 400 (bad request), 401, 404, or 500.
+A prompt longer than the context is a 400 with `code: "context_length_exceeded"`, before any stream starts (`G9_CTX_400`). `/v1/messages` answers `prompt is too long: N tokens > M maximum` already when the prompt leaves less room than min(`max_tokens`, 20000, a quarter of the context) for the reply: Claude Code compacts the chat on that message and writes its summary in the room M leaves.
 
 ### Structured output
 
@@ -116,7 +118,7 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 |---|---|
 | `system` (string or text blocks), `messages` with string or block content | Yes |
 | Blocks: `text`, `image` (base64 source), `tool_use`, `tool_result` (text content, `is_error`), `thinking` | Yes. `redacted_thinking` is dropped; `document` blocks, image URLs and images inside a `tool_result` get 400. |
-| `tools` (client tools with `input_schema`) | Yes. Server tools (web search and so on) get 400. |
+| `tools` (client tools with `input_schema`) | Yes. Server tools (web search and so on) are left out, and the log names each type once. A tool with `defer_loading: true` (Claude Code's ToolSearch) is not in the prompt's tool list: its definition is written once, where a `tool_reference` first loads it, so the start of the prompt, and the state the server keeps for it, stay the same when a tool is loaded. The parser and the grammar know every tool. With Anthropic's own `tool_search_tool_*` in the list (not run here), all tools are listed. |
 | `tool_choice`: `auto`, `any`, `none`, `{"type": "tool", "name"}`, `disable_parallel_tool_use` | Yes |
 | `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | Yes |
 | `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. `budget_tokens` is not enforced. Without the field, the server's default is used (thinking on unless `--no-think`). |
