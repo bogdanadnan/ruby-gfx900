@@ -1,0 +1,77 @@
+Wave 10 integration (wave10/integration): gates, A/B of G9_RS_MTP_H / G9_PF_ATT / G9_RS_GDN_P4, defaults, Wave 9 vs Wave 10
+toaster, 2 x MI25 (gfx900, 16 GiB BAR each, Skylake-W, PCIe 3), ROCm 6.3.4 build container (AMD clang 18.0.0git roc-6.3.4), Release, -DGPU_TARGETS=gfx900
+Qwen4-35B-A3B UD-Q4_K_XL (+ mtp-Qwen4-35B-A3B-1207-Q8_0 head), G9_RSPLIT=0,1 G9_KV_HOST=1 unless said. Every GPU run under /tmp/bench.lock with
+a thermal watchdog (edge 75 / junction 85 / HBM 80 C), cooled to < 45 C before each run, kernel log read after each.
+A/B runs alternate ABBA; phase 1 (A/B) on 09b1b61 with G9_RS_P2P=2 set, phase 2 (final) on c9b7d0f with nothing set (= the new defaults).
+
+=== 1. registers (llvm-readelf --notes of g9-gen's gfx900 code objects) ===
+kernel                     vgpr sgpr vspill sspill scratch  lds    wg
+k_rsg_head<128,0,4>          46   40      0      0       0  2188   512   (G9_RS_GDN_P4; k_gdn_head<128,0,true>: 73 vgpr, 58 sgpr, 0 spill)
+k_rsg_head<128,1|2,4>        46   48      0      0       0  2188   512
+k_qs_e2<1>                   96  100      0      0       0     0    64   (G9_PF_ATT; k_qs_e<11>: 84 vgpr, 39 VGPR SPILLS, 160 B scratch)
+k_qs_v2<2>                   69  100      0      0       0     0   128   (k_qs_v<4>: 66 vgpr, 18 sgpr spills)
+k_rs_mtp_h                    4   11      0      0       0     0   256   (G9_RS_MTP_H)
+No raw __builtin_amdgcn_sdot4 on gfx900 (only g9_dot.h's G9_HAS_DOT wrapper; k_rsg_head calls g9_sdot4).
+
+=== 2. unit / server gates (09b1b61; server again on c9b7d0f) ===
+g9-api-test 98 checks 0 failed; g9-stream-test, g9-inkstream-test, g9-inktools-test, g9-q4tools-test all passed; g9-loader-test 37/37,
+with the model + MTP file 40/40; g9-defer-test (3 Claude Code style /v1/messages bodies loading 2 deferred tools via ToolSearch) ALL PASS;
+upload_test (CPU and --gpu) PASS; g9-checkpoint-test (GPU) PASS.
+g9-server 196K host KV + MTP auto, row split: tests/api.py 56 PASS 1 FAIL (anthropic.error-bad-role: a system-role message gets 200, not
+  400; the converter has accepted role system since before 7e4433b and api.py is unchanged: not from this wave); metrics_slots.py PASS
+  (one slot: format only).
+g9-server fit line, row split + host KV + MTP, 196608 ctx: G9_FIT_QSA=1 (default) most that fits --ctx 498688; G9_FIT_QSA=0 --ctx 580608.
+  g9-info --fit models one card only (most that fits --ctx 0 for this model with any switch).
+Cancel while a prompt is read, row split (22134-token prompt, client gone after 3 s / 8 s): /slots n_prompt_tokens_processed moves each
+  chunk (~1006 tokens, 22-23 marks: chunk_done works on the split), but the read is NOT stopped: it runs to its end (14.8 s; 11.9 s / 6.8 s
+  after the client left), then the request ends as cancelled and the next chat is served. Cause: Qwen35::pf_yield returns at once when
+  ts_ || comm_ (since 7b6db39, Dec 12), so g9-server's yield_fn (gone_edge / gone_mid) never runs on the row or tensor split.
+  Pre-existing, not changed here.
+
+=== 3. target #3: G9_RS_MTP_H (draft h without the exchange), and G9_RS_MTP ===
+g9-gen code.txt -n 800 --mtp auto: MTP_H=0 202.3 205.3 205.1 207.2 (mean 205.0) | MTP_H=1 206.5 205.2 205.5 205.2 (205.6): +0.3 %, noise
+g9-gen edit_src.py (2023-token prompt) --mtp auto: MTP_H=0 200.9 212.3 | MTP_H=1 213.1 201.6: even
+  every run the same text and the same accept histogram (2.07 / 2.52 drafts a cycle): the drafts are the same bits
+check-n MTP_H=1, KV_HOST 1/0 x HC_CS 5/0 x code.txt / edit_src.py: 8/8 PASS, 0 columns differ
+G9_RS_MTP (default 1): 1 204.0 207.4 203.6 205.0 (205.0) | 0 200.2 200.6 200.7 201.5 (200.75): 1 is 2.1 % faster, stays
+-> G9_RS_MTP_H stays 0 (neutral)
+
+=== 4. target #4: G9_PF_ATT (k_qs_e2 / k_qs_v2) ===
+g9-gen --pp N (runs 1-2 of each, tok/s)   PF_ATT=0           PF_ATT=1
+pp2048                                    1967 1968 1968 1955 | 1970 1971 1968 1970   even
+pp4096                                    1737 1738 1736 1739 | 1762 1768 1768 1762   +1.6 %
+pp8192                                    1644 1647 1646 1646 | 1689 1683 1690 1687   +2.5 %
+pp16384                                   1589 1588 1581 1588 | 1640 1641 1642 1643   +3.5 %
+--check-pf, tests/longprompt.txt (5525 positions), KV_HOST 1 and 0, PF_ATT 0 and 1: mean KLD 0.012661, max 1.745464, same top 96.3 % in
+all four; greedy reply on it (200 tokens) md5 6bb8c04cd9 in all four
+-> G9_PF_ATT default 1
+
+=== 5. target #2: G9_RS_GDN_P4 (k_rsg_head) ===
+on: HIP launch log of g9-gen decode: 476 k_rsg_head and 0 k_gdn_head (off: 476 k_gdn_head)
+g9-vbench w1..24 (median ms): P4=0 8.71 9.95 13.79 17.53 21.55 27.43 31.83 37.41 | P4=1 8.72 9.95 13.75 17.55 21.52 27.38 31.93 37.43 (even:
+  vbench's one-column pass runs forward_n / layer_gdn_n, not layer_gdn)
+g9-gen code.txt -n 800 --mtp 0: P4=0 110.9 111.6 111.4 111.2 (111.3) | P4=1 113.0 113.3 112.8 113.3 (113.1): +1.6 %, every on run above every off
+vbench --check 8/8; check-n 8/8 (0 columns differ); graph check (dgraph_check.so): vbench w1-24 58 keys 187318 compared 0 differ, code MTP auto
+  14 keys 96468 0 differ, check-n edit_src.py 194 keys 1382256 0 differ; g9-kld 4x512 P4 0 and 1: mean KLD 0.026472, same top 94.902 %,
+  PPL 5.3646 (g9-kld's own gate, mean <= 0.01, fails for this quant with every switch: rc 2 as in Wave 9 / w10-p2p)
+-> G9_RS_GDN_P4 default 1
+
+=== 6. Wave 9 (G9_RS_P2P=0 G9_RS_MTP_H=0 G9_PF_ATT=0 G9_RS_GDN_P4=0) vs Wave 10 defaults (nothing set), c9b7d0f, ABBA ===
+g9-vbench w1..24 median ms (4 runs each)
+  W9   8.92 10.30 14.21 18.30 22.31 28.21 32.73 38.54
+  W10  8.71  9.98 13.77 17.50 21.56 27.42 31.87 37.44
+  diff -0.21 -0.33 -0.45 -0.80 -0.75 -0.79 -0.87 -1.10 ms (-2.3 to -4.4 %)
+g9-gen --mtp auto, code.txt -n 800: W9 193.2 198.5 197.3 198.2 (196.8) | W10 204.5 204.8 204.1 204.2 (204.4): +3.9 %, same text, 2.07 a cycle
+g9-gen --mtp 0: W9 109.6 110.1 (109.9) | W10 112.8 113.3 (113.1): +2.9 %, same text
+prefill pp4096: W9 1748 1746 1747 1748 | W10 1741 1761 1725 1767 (even within noise here; +1.6 % in the cleaner A/B of section 4)
+prefill pp8192: W9 1657 1656 1653 1643 | W10 1690 1679 1690 1689: +2.1 %
+W10 defaults: vbench --check 8/8; check-n 8/8 (0 columns differ); graph check vbench 58 keys 187318 0 differ / code 14 keys 96468 0 differ /
+  check-n 194 keys 1382256 0 differ; --check-pf 5525 positions KLD 0.012661 (KV_HOST 1 and 0, same as W9); g9-kld W9 and W10 both 0.026472,
+  94.902 %, PPL 5.3646: bit-identical
+derr / TsComm "waited 30 s": 0. Kernel log over both phases: 0 page faults, GPU resets, ring timeouts, AER or IOMMU errors. Present in
+  both arms (W9 and W10 runs alike): "ih2 ring buffer overflow" on 0000:19:00.0 (17) and 0000:67:00.0 (17), 1-2 lines in about 25 runs;
+  one "svm_range_deferred_list_work hogged CPU".
+Temperatures: short runs (vbench, g9-gen, check-n, KLD) peak edge 57 C, junction 70 C, HBM 66 C. Long sustained runs, both arms:
+  pp16384 junction 81-83 C, --check-pf (5525 positions) junction 83-84 C / HBM 77 C, g9-server 22K-token read junction 76 C. One
+  thermal abort: the phase-1 server cancel test (a 44235-token read, 31 s) reached junction 85 C on card 1 and was stopped by the
+  watchdog (its results had been taken). Card 1's junction has 1 - 2 C of headroom under the 85 C limit on loads over ~30 s.
