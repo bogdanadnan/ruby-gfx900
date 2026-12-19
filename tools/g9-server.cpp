@@ -1896,9 +1896,9 @@ private:
 
 class InkEngine : public GenEngine {
 public:
-    InkEngine(const std::string & path, int n_ctx, bool kv_q8) : n_ctx_(n_ctx) {
+    InkEngine(const std::string & path, int n_ctx, bool kv_q8, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
         tx = std::make_unique<Text>(path);
-        G9_CK(hipSetDevice(0));   // the llama backend init leaves another card current; requests run on HTTP threads (card 0)
+        G9_CK(hipSetDevice(dev));   // the llama backend init leaves another card current; requests run on HTTP threads (card 0 unless set)
         f_.open(path);
         mc_ = load_config(f_);
         InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8;
@@ -1941,6 +1941,7 @@ public:
             if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
         }
         std::lock_guard<std::mutex> lk(mu_);
+        if (dev_) G9_CK(hipSetDevice(dev_));   // an HTTP thread: its current card is 0 (lazy buffers are made on it)
         Inkling & m = *m_;
         GenOut out;
         const int N = (int) T.size();
@@ -2125,6 +2126,7 @@ private:
     std::vector<ImgKey> cur_imgs_;
     void ck_save(const std::vector<int32_t> & p, const std::vector<ImgKey> & req) { ck_->save(p, m_->stream(), img_ident(req, p.size())); }
     int n_ctx_;
+    int dev_ = 0;   // the card (G9_INK_CARDS, ink_card)
     std::mutex mu_;
 };
 
@@ -2136,9 +2138,9 @@ private:
 // the device top-1 of each row (no greedy chain: that is the single-slot InkEngine's).
 class InkSlots : public GenEngine {
 public:
-    InkSlots(const std::string & path, int n_ctx, bool kv_q8, int n_slots) : n_ctx_(n_ctx) {
+    InkSlots(const std::string & path, int n_ctx, bool kv_q8, int n_slots, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
         tx = std::make_unique<Text>(path);
-        G9_CK(hipSetDevice(0));
+        G9_CK(hipSetDevice(dev));
         f_.open(path);
         mc_ = load_config(f_);
         InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8; o.n_slots = std::max(2, std::min(8, n_slots));
@@ -2152,7 +2154,7 @@ public:
         }
         m_->use_slot(0);
         warmup();
-        th_ = std::thread([this] { G9_CK(hipSetDevice(0)); loop(); });
+        th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });
     }
     ~InkSlots() {
         { std::lock_guard<std::mutex> lk(qm_); stop_ = true; }
@@ -2488,6 +2490,7 @@ private:
     std::unique_ptr<Inkling> m_;
     std::vector<Slot> S_;
     int n_ctx_;
+    int dev_ = 0;   // the card (G9_INK_CARDS, ink_card)
     uint64_t tick_ = 0;
     std::mutex qm_;
     std::condition_variable qcv_;
@@ -2592,6 +2595,29 @@ static int64_t file_size(const std::string & p) {
     return n;
 }
 
+// Inkling's card. G9_INK_CARDS (default 1): --cards N (or G9_CARDS=N) puts Inkling on card N; with several cards it runs
+// on the first, with a note (one Inkling a server); a layer, tensor or row split is not Inkling's, also noted. 0: 2.1.2's
+// way (card 0, the options ignored without a word).
+static int ink_card(const std::string & cards_arg) {
+    const char * e = getenv("G9_INK_CARDS");
+    if (e && atoi(e) == 0) return 0;
+    for (const char * v : {"G9_SPLIT", "G9_TSPLIT", "G9_RSPLIT"})
+        if (const char * x = getenv(v); x && *x) fprintf(stderr, "g9-server: Inkling runs on one card: %s=%s is not used\n", v, x);
+    if (cards_arg.empty()) return 0;
+    std::vector<int> c;
+    for (size_t i = 0; i < cards_arg.size();) {
+        size_t k = cards_arg.find(',', i);
+        if (k == std::string::npos) k = cards_arg.size();
+        c.push_back(std::stoi(cards_arg.substr(i, k - i)));
+        i = k + 1;
+    }
+    int nd = 0;
+    G9_CK(hipGetDeviceCount(&nd));
+    for (int d : c) if (d < 0 || d >= nd) throw std::runtime_error("--cards " + cards_arg + ": no card " + std::to_string(d));
+    if (c.size() > 1) fprintf(stderr, "g9-server: Inkling runs on one card: --cards %s, card %d used (--slots for several chats)\n", cards_arg.c_str(), c[0]);
+    return c[0];
+}
+
 int main(int argc, char ** argv) {
     std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
@@ -2678,6 +2704,7 @@ int main(int argc, char ** argv) {
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
+    int ink_dev = 0;   // Inkling's card (ink_card)
     try {   // check the model fits before loading it; the default context shrinks to what fits
         vram_limit_from_env();
         GGUFFile ff;
@@ -2686,6 +2713,8 @@ int main(int argc, char ** argv) {
         arch = mc.arch;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::INKLING) {
+            ink_dev = ink_card(cards_arg);
+            if (ink_dev) G9_CK(hipSetDevice(ink_dev));   // the fit reads this card's free VRAM
             if (n_slots > 8) { fprintf(stderr, "g9-server: Inkling: --slots 8 at most\n"); n_slots = 8; }
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
@@ -2745,8 +2774,8 @@ int main(int argc, char ** argv) {
     try {
         if (arch == Arch::QWEN35 && cards.size() > 1) engp = std::make_unique<Cards>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards);
         else
-        if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots);
-        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8);
+        if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
+        else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
