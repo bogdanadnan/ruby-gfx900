@@ -222,6 +222,12 @@ int main() {
         CHECK(g9api::anth_stop_reason(true, "stop", "") == "tool_use" && g9api::anth_stop_reason(false, "length", "") == "max_tokens" &&
               g9api::anth_stop_reason(false, "stop", "###") == "stop_sequence" && g9api::anth_stop_reason(false, "stop", "") == "end_turn", "anth.stop_reason");
     }
+    {   // a prompt over the context: the words Claude Code compacts on, and always N > M
+        CHECK(g9api::anth_prompt_too_long(1000, 250880, 32000).empty() && g9api::anth_prompt_too_long(230872, 250880, 32000).empty(), "anth.prompt_too_long fits");
+        CHECK(g9api::anth_prompt_too_long(230873, 250880, 32000) == "prompt is too long: 230873 tokens > 230872 maximum", "anth.prompt_too_long leaves room for a summary");
+        CHECK(g9api::anth_prompt_too_long(250572, 250880, 300).empty() && !g9api::anth_prompt_too_long(250573, 250880, 300).empty(), "anth.prompt_too_long short reply");
+        CHECK(g9api::anth_prompt_too_long(6136, 8192, 32000).empty() && !g9api::anth_prompt_too_long(6137, 8192, 32000).empty(), "anth.prompt_too_long small context");
+    }
     {   // streamed events: thinking, text, two tool calls -> blocks 0..3, each started, its deltas, stopped
         std::vector<std::pair<std::string, json>> ev;
         g9api::AnthBlocks bl;

@@ -52,7 +52,7 @@ The server runs one model. The `model` field of a request is not checked: any na
 | `n` > 1, `logit_bias`, `user`, `metadata` | Ignored |
 
 Errors: `{"error": {"message", "type", "code"}}` with status 400 (bad request), 401, 404, or 500.
-A prompt longer than the context is a 400 with `code: "context_length_exceeded"` (Anthropic: `prompt is too long: N tokens > M maximum`), before any stream starts (`G9_CTX_400`).
+A prompt longer than the context is a 400 with `code: "context_length_exceeded"`, before any stream starts (`G9_CTX_400`). `/v1/messages` answers `prompt is too long: N tokens > M maximum` already when the prompt leaves less room than min(`max_tokens`, 20000, a quarter of the context) for the reply: Claude Code compacts the chat on that message and writes its summary in the room M leaves.
 
 ### Structured output
 

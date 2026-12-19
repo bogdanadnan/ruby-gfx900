@@ -3463,9 +3463,12 @@ int main(int argc, char ** argv) {
             if (o.contains("stop")) for (auto & s : o["stop"]) user_stops.push_back(s.get<std::string>());
             p = prepare(o);
         } catch (const std::exception & e) { anth_err(res, 400, e.what()); return; }
-        if (too_long(p)) {
-            too_long_msg(p);   // the log line
-            anth_err(res, 400, "prompt is too long: " + std::to_string(p.toks.size()) + " tokens > " + std::to_string(n_ctx - 8) + " maximum");
+        // G9_CTX_400 here keeps room for the reply too (g9api::anth_prompt_too_long): Claude Code compacts on this 400 and asks
+        // for its summary in what the maximum leaves; with only the engines' 8 tokens left the summary itself overflowed
+        // ("exceeded the 32000 output token maximum") and the chat could not go on. The OpenAI and Ollama routes keep too_long.
+        if (ctx_400) if (const std::string m = g9api::anth_prompt_too_long((int) p.toks.size(), n_ctx, p.g.max_tokens); !m.empty()) {
+            fprintf(stderr, "g9-server: /v1/messages prompt of %zu tokens refused: %s (context %d, max_tokens %d) (400)\n", p.toks.size(), m.c_str(), n_ctx, p.g.max_tokens);
+            anth_err(res, 400, m);
             return;
         }
         const std::string id = rand_id("msg_");

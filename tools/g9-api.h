@@ -411,6 +411,15 @@ inline json anth_error(const std::string & type, const std::string & msg) {
     return json{{"type", "error"}, {"error", {{"type", type}, {"message", msg}}}};
 }
 
+// /v1/messages: a prompt that leaves no room for its reply (the engines keep 8 tokens): Anthropic's own wording, else empty. Claude Code
+// compacts the chat and goes on when it reads this in a 400; any other error it only retries, then gives up. It cuts the chat
+// to just under the maximum told here and asks for the summary (5-10K tokens with its thinking) in what is left, so the
+// maximum keeps room for max_tokens, up to 20000 (what Claude Code itself sets aside) and a quarter of the context.
+inline std::string anth_prompt_too_long(int n_prompt, int n_ctx, int max_tokens) {
+    const int mx = n_ctx - 8 - std::min({max_tokens, 20000, n_ctx / 4});
+    return n_prompt > mx ? "prompt is too long: " + std::to_string(n_prompt) + " tokens > " + std::to_string(mx) + " maximum" : "";
+}
+
 // stop_reason from the reply: a tool call, the token limit, a stop sequence of the request, else the end of the turn
 inline std::string anth_stop_reason(bool tool, const std::string & finish, const std::string & stop_word) {
     if (tool) return "tool_use";
