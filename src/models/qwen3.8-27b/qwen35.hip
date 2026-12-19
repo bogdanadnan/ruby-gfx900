@@ -3806,6 +3806,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
             mtp(hcat_.as<float>(), toks + s, P, n_past_, false);
         }
         n_past_ += P;
+        if (chunk_done) chunk_done();
     }
     mv(lm, hbuf_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);
     last_n_ = 0;
@@ -3878,6 +3879,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
         }
         img_pos_ = nullptr;
         n_past_ += P;
+        if (chunk_done) chunk_done();
         G9_CK(hipStreamSynchronize(st_));   // pos[] is a local the async copy reads
     }
     mv(lm, hbuf_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);

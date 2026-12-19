@@ -452,6 +452,7 @@ public:
         const bool share = sched_ && n_slots > 1;
         m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
+        m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
@@ -1560,6 +1561,7 @@ private:
         rd_->set_cus(rd_cus_);
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
         rd_->yield_fn = [](bool) {};
+        rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); };
         rd_->yield_want = [this] {   // between two layers
             gone_check(rd_slot_);
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
@@ -1702,6 +1704,9 @@ private:
     // the client of slot s's request has left: stop reading (read_prompt / the reader catch it, fail() keeps what is valid)
     void gone_check(int s) const {
         if (s >= 0 && S_[s].job && S_[s].job->gone()) throw std::runtime_error("client gone");
+    }
+    void mark_read(int s, int pos) {   // GET /slots: after each chunk of the prompt
+        if (s >= 0) live_[s].n_prompt_processed.store(std::max(0, pos - live_[s].n_prompt_cache.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     }
     const float * rd_row_ = nullptr;
     std::string rd_err_;

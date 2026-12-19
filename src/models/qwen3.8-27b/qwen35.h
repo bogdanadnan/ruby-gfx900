@@ -161,6 +161,7 @@ public:
     // no prefill. It must leave this prefill's slot current. Not called with a tensor split.
     std::function<void(bool)> yield_fn;
     std::function<bool()> yield_want;
+    std::function<void()> chunk_done;      // prefill(): after each chunk, n_past() moved on
     const float * h_dec(int b) const { return (c_.qwen4 ? hbuf_ : xn_).as<float>() + (size_t) b * h_width(); }   // after decode / decode_batch, before any other call: column b's MTP h row
     const float * h_pipe(int g, int b) const { return gh_[g].as<float>() + (size_t) b * h_width(); }   // the same for group g's last step, until its next begin
     int rows_to_flush() const;             // host KV: tokens until commit / decode copies ring rows to the host (INT_MAX without)
