@@ -2352,7 +2352,17 @@ template <class F> auto Qwen35::ts_run(F f) {
     } join{g};
     g.inside = true;
     Qwen35 * p = g.peer.get();
-    g.worker->post([f, p] { f(*p); });
+    // G9_SPLIT_CANCEL: a rank that leaves its call by a throw closes the prefill handshake, so the other never waits for it
+    // there (rank 0's Close runs before Join waits for rank 1)
+    struct Close {
+        std::atomic<int> & a;
+        int uncaught = std::uncaught_exceptions();
+        ~Close() { if (std::uncaught_exceptions() > uncaught) a.store(TsComm::PF_CLOSED, std::memory_order_release); }
+    };
+    g.comm.pf_reset();   // rank 1 is idle: the last call's Join waited for it
+    TsComm * k = &g.comm;
+    g.worker->post([f, p, k] { Close c{k->pf_arr}; f(*p); });
+    Close c{g.comm.pf_dec};
     return f(*this);
 }
 
@@ -3765,7 +3775,8 @@ void Qwen35::layer_gdn_pf(int il, int nt) {
 // and the n-gram window still to be gathered; every other scratch buffer is written before it is read in each layer. The
 // live buffers are exchanged for small ones (rows of a decode step), so nothing is copied.
 void Qwen35::pf_yield(bool in_chunk) {
-    if (!yield_fn || ts_ || comm_) return;
+    if (comm_) { if (!in_chunk) pf_split_edge(); return; }   // a split: no yield_fn (both ranks' chunks run in step)
+    if (!yield_fn) return;
     if (!in_chunk) { yield_fn(false); return; }
     if (split_ || img_pos_ || !yield_want || !yield_want()) return;
     const size_t R = std::max<int>(NMAX, BMAX), E = c_.n_embd, HW = h_width();
@@ -3781,6 +3792,43 @@ void Qwen35::pf_yield(bool in_chunk) {
         ~Aside() { swap(); m.cur_ = cur; m.hinj_p_ = inj; m.ple_n_ = pn; m.ple_B_ = pb; m.pla_need_ = pw; m.ple_all_ = ple; m.q8_src_ = nullptr; }
     } aside(*this, live, ple);
     yield_fn(true);
+}
+
+// G9_SPLIT_CANCEL (default 1): on the row / tensor split, a prefill whose client left stops at the start of its next chunk,
+// on both ranks. Both ranks' host threads reach every chunk start (pf_yield(false)) after queueing the previous chunk and
+// before the next chunk's first cross-card exchange. Rank 0 asks split_stop() there and posts one word, go or stop; rank 1
+// waits for it before it queues anything of the chunk. Go costs rank 0 an atomic store and rank 1 a wait for rank 0's host
+// thread to queue the same chunk (the cards meet at the chunk's first exchange anyway): no GPU sync, no kernel. Stop: rank 0
+// first waits for rank 1 to reach the chunk start (all of its earlier chunks queued, its thread idle), so split_edge() may
+// save a checkpoint of both cards' state (G9_READ_KEEP); then both throw, n_past() the same on both. Before, a split never
+// stopped (pf_yield returned at once since 7b6db39): had card 0 stopped alone, card 1 would have gone on into the next
+// chunk's exchange and waited 30 s for card 0. 0: no handshake, a read whose client left runs to its end.
+static bool split_cancel() {
+    static const bool v = !getenv("G9_SPLIT_CANCEL") || atoi(getenv("G9_SPLIT_CANCEL")) != 0;
+    return v;
+}
+
+void Qwen35::pf_split_edge() {
+    if (!split_cancel()) return;
+    TsComm & k = *comm_;
+    const int t = ++k.pf_t[ts_rank_];
+    if (ts_rank_) {
+        k.pf_arr.store(t, std::memory_order_release);
+        int d;
+        while (((d = k.pf_dec.load(std::memory_order_acquire)) >> 1) < t) std::this_thread::yield();
+        if (d & 1) throw std::runtime_error("split: the prefill stopped at a chunk's start");
+        return;
+    }
+    if (!split_stop || !split_stop()) { k.pf_dec.store(t << 1, std::memory_order_release); return; }
+    while (k.pf_arr.load(std::memory_order_acquire) < t) std::this_thread::yield();   // rank 1: every earlier chunk queued, idle
+    struct Met { bool & m; explicit Met(bool & m_) : m(m_) { m = true; } ~Met() { m = false; } } met(ts_->met);
+    try {
+        if (split_edge) split_edge();
+    } catch (...) {
+        k.pf_dec.store(t << 1 | 1, std::memory_order_release);
+        throw;
+    }
+    k.pf_dec.store(t << 1, std::memory_order_release);   // split_edge let it go on
 }
 
 const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {

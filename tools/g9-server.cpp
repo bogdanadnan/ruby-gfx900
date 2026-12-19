@@ -474,6 +474,9 @@ public:
         m_->yield_fn = [this, share](bool in_chunk) { if (in_chunk) gone_mid(m_->slot()); else gone_edge(m_->slot(), *m_); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_mid(m_->slot()); return share && !decoding().empty(); };
         m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); g_pf.mark(pf_off_ + m_->slot(), m_->n_past()); };
+        // a row / tensor split (no yield_fn there; G9_SPLIT_CANCEL): the same check at a chunk's start, both cards stop there
+        m_->split_stop = [this] { const int s = m_->slot(); return s >= 0 && S_[s].job && S_[s].job->gone(); };
+        m_->split_edge = [this] { gone_edge(m_->slot(), *m_); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread

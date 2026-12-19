@@ -162,6 +162,12 @@ public:
     std::function<void(bool)> yield_fn;
     std::function<bool()> yield_want;
     std::function<void()> chunk_done;      // prefill(): after each chunk, n_past() moved on
+    // a row / tensor split (G9_SPLIT_CANCEL, default 1), where yield_fn is not called: at a chunk's start (not the first) rank
+    // 0 asks split_stop() (cheap, no side effects). true: once rank 1 waits at the same start (every earlier chunk queued on
+    // both cards), split_edge() runs on this thread; it may save a checkpoint (both cards' state is still) and what it
+    // throws stops the prefill on both ranks, n_past() the chunks done. Not called for the first chunk or image rows.
+    std::function<bool()> split_stop;
+    std::function<void()> split_edge;
     const float * h_dec(int b) const { return (c_.qwen4 ? hbuf_ : xn_).as<float>() + (size_t) b * h_width(); }   // after decode / decode_batch, before any other call: column b's MTP h row
     const float * h_pipe(int g, int b) const { return gh_[g].as<float>() + (size_t) b * h_width(); }   // the same for group g's last step, until its next begin
     int rows_to_flush() const;             // host KV: tokens until commit / decode copies ring rows to the host (INT_MAX without)
@@ -255,6 +261,7 @@ private:
     void dfl_feed(int row, int n, int pos);   // tap rows row .. of the last pass: the current slot's tokens at pos ..
 
     void pf_yield(bool in_chunk);          // prefill(): yield_fn, with the chunk's live rows set aside
+    void pf_split_edge();                  // pf_yield(false) on a split: G9_SPLIT_CANCEL's chunk-start handshake
     DevBuf yb_[5];                         // the rows the other slots' steps use meanwhile
     void layer_gdn(int il);
     void layer_gdn_n(int il, int nt, const int * slots = nullptr, int C = 0);   // slots: nt / C of them, C columns each              // forward_n: no state write, saves k / v / gates for commit

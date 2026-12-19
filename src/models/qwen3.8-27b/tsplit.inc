@@ -361,6 +361,13 @@ struct TsComm {
                                         dbuf[r][r ^ 1], fm, fo, sq<&Q4Step::seq>(r, q), derr[r], limit[r]);
     }
     void join(int r, const void * src, int64_t ss, void * dst, int64_t ds, int w, int n, hipStream_t s);   // qwen4_rsplit.inc
+    // G9_SPLIT_CANCEL: a fanned prefill's chunk-start handshake (Qwen35::pf_split_edge), host memory only. Each rank counts the
+    // chunk starts it reaches (pf_t[r]); rank 1 posts its count in pf_arr and waits for rank 0's word pf_dec = count << 1 | stop.
+    // Reset by ts_run before it posts a job (rank 1 idle); PF_CLOSED: the other rank left its call by a throw (no wait hangs).
+    static constexpr int PF_CLOSED = INT_MAX;
+    int pf_t[2] = {0, 0};
+    std::atomic<int> pf_arr{0}, pf_dec{0};
+    void pf_reset() { pf_t[0] = pf_t[1] = 0; pf_arr.store(0, std::memory_order_relaxed); pf_dec.store(0, std::memory_order_relaxed); }
     void check() const {
         if (*(volatile int *) err) {
             fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
@@ -467,6 +474,7 @@ struct TsGroup {
     std::unique_ptr<Qwen35> peer;
     std::unique_ptr<TsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
+    bool met = false;      // G9_SPLIT_CANCEL: rank 1 waits at a prefill chunk's start (its thread queues nothing; rank 0 may use its stream)
     TsGroup(int a, int b, bool rs) : comm(a, b, rs) {}
 };
 
