@@ -866,9 +866,13 @@ void Qwen35::qsa_attn_q(int il, int qt0, int a, int n) {
         const int hcb = kvh_ ? hc_ / c.idx_pool : 0;
         float * e = qpart_.as<float>(), * ml = e + (size_t) rows * QS_KEYS, * wd = ml + (size_t) rows * QS_LDC * 2;
         const uint8_t * K = (const uint8_t *) kv_k_[il].p, * V = (const uint8_t *) kv_v_[il].p;
-        k_qs_e<11><<<dim3(3, c.n_head_kv, n), 704, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+        // G9_PF_ATT (default 0; 1: k_qs_e2 / k_qs_v2, qwen4_qsread.inc): the same 33 waves of 64 keys and 4 x 64 dims, same bits
+        static const bool pfa = getenv("G9_PF_ATT") && atoi(getenv("G9_PF_ATT")) != 0;
+        if (pfa) k_qs_e2<1><<<dim3(QS_KEYS / 64, c.n_head_kv, n), 64, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
+        else k_qs_e<11><<<dim3(3, c.n_head_kv, n), 704, 0, st_>>>(q_.as<float>() + qo, K, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, ml, c.n_head_kv, nh, c.attn_scale);
         k_qs_w<<<rows, 64, 0, st_>>>(ml, wd);
-        k_qs_v<4><<<dim3(1, c.n_head_kv, n), 256, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
+        if (pfa) k_qs_v2<2><<<dim3(1, c.n_head_kv, n), 128, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
+        else k_qs_v<4><<<dim3(1, c.n_head_kv, n), 256, 0, st_>>>(V, sel, qsa_ldsel_, qsa_kb_, map, hcb, Wb, e, wd, gate_.as<float>() + qo, ao_.as<float>() + qo, c.n_head_kv, nh);
         return;
     }
     const dim3 gr(c.n_head_kv, QSA_NCH, n);
