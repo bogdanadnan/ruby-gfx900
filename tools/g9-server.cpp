@@ -172,7 +172,7 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
     if (!on || T.size() < 16) return alt;
     std::string s;
     s.reserve(T.size() * 4);
-    for (int32_t t : T) s += tx.piece(t);
+    for (int32_t t : T) if (t >= 0) s += tx.piece(t); else if (s.empty() || s.back() != '\n') s += '\n';   // an image's rows (negative ids) end a numbered run
     static const char * arrow = "\xe2\x86\x92";   // U+2192
     if (on < 2 && s.find(arrow) == std::string::npos && s.find('\t') == std::string::npos) return alt;
     auto put = [&](const std::string & seg) {
