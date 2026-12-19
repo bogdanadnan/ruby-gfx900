@@ -428,7 +428,7 @@ public:
             g_live_[s].processing.store(false, std::memory_order_relaxed);
             g_live_[s].n_prompt_cache.store(0, std::memory_order_relaxed);
         }
-        const int nv = std::max(1, 4 / n_slots);   // checkpoints a slot kept in VRAM (~160 MB each); the rest go to host RAM
+        const int nv = ckpt_vram_per_slot(n_slots);   // checkpoints a slot keeps in VRAM (~160 MB each); the rest go to host RAM
         for (int s = 0; s < n_slots; ++s) {        // each slot's state buffers keep their addresses, so a store per slot
             m_->use_slot(s);
             S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ((size_t) 4 << 30) / n_slots);
@@ -2007,7 +2007,7 @@ public:
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
         S_.resize(m_->n_slots());
-        const int nv = std::max(1, 4 / (int) S_.size());
+        const int nv = ckpt_vram_per_slot((int) S_.size());
         for (int s = 0; s < (int) S_.size(); ++s) {   // a store a slot (each slot's state keeps its addresses)
             m_->use_slot(s);
             S_[s].ck = std::make_unique<CheckpointStore>(m_->state_regions(), nv, ((size_t) 4 << 30) / S_.size());
@@ -2525,7 +2525,7 @@ int main(int argc, char ** argv) {
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
             n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
-                                    n_slots > 1 ? std::max(1, 4 / n_slots) : 4, kv_q8),
+                                    n_slots > 1 ? ckpt_vram_per_slot(n_slots) : 2 * ckpt_vram_per_slot(2), kv_q8),   // one slot: InkSlots keeps two
                             n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)
@@ -2562,7 +2562,7 @@ int main(int argc, char ** argv) {
                 if (cards.size() > 1 || cards[0]) G9_CK(hipSetDevice(cards[i]));
                 struct stat sd;
                 if (!dflash_path.empty() && stat(dflash_path.c_str(), &sd) == 0) fit_extra = DFlash2::vram_bytes((size_t) sd.st_size, per);
-                n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, std::max(1, 4 / per), mtp_file, n_ctx, ctx_given, per, argv[1]);
+                n_ctx = fit_qwen_ctx(ff, mc.qwen, mtp_d > 0, kv_q8, ckpt_vram_per_slot(per), mtp_file, n_ctx, ctx_given, per, argv[1]);
             }
         }
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }

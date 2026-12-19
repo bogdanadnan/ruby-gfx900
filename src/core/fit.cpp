@@ -85,7 +85,8 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     const int n_recr_all = c.n_layer - c.n_attn_layers();
     const size_t state = (n_recr_all > 0 ? c.gdn_state_bytes() / n_recr_all * n_recr : 0) +
                          (size_t) n_recr * c.conv_dim() * (c.ssm_conv - 1) * 4;  // conv ping-pong
-    p.per_slot = state * (1 + std::max(0, ckpt_per_slot)) + host_slot;
+    p.ckpt_vram = state * std::max(0, ckpt_per_slot);
+    p.per_slot = state + p.ckpt_vram + host_slot;
     // prefill chunk buffers, as sized in the Qwen35 constructor
     const size_t E = c.n_embd, F = c.n_ff, hd = c.head_dim;
     const size_t row = 4 * (6 * E + c.conv_dim() + 2 * c.ssm_inner + 5 * c.n_head * hd + 2 * c.n_head_kv * hd + 3 * F +
@@ -103,13 +104,21 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     return p;
 }
 
+int ckpt_vram_per_slot(int n_slots) {
+    const char * e = getenv("G9_CKPT_VRAM");
+    if (e && *e) return std::max(0, atoi(e));
+    return std::max(1, 4 / std::max(1, n_slots));
+}
+
 size_t fit_extra = 0;
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     const char * sp = getenv("G9_SPLIT");
     if (!sp || !*sp || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT")))
     {
-        auto p = fit_qwen(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path);
+        // row or tensor split: half the state is on the peer card, so CheckpointStore keeps every checkpoint in host RAM
+        const bool peer = (getenv("G9_RSPLIT") && *getenv("G9_RSPLIT")) || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT"));
+        auto p = fit_qwen(f, c, load_mtp, kv_q8, peer ? 0 : ckpt_per_slot, mtp_path);
         p.weights += fit_extra;
         if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) {   // row split: each card holds half the rows of the trunk's routed experts and of the head
             const char * ke = getenv("G9_RS_KO");   // and, G9_RS_KO (MoE default, tsplit.inc rs_ko), half the columns of the trunk's attn_output / ssm_out
@@ -204,7 +213,8 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     const size_t row = kv_q8 ? (size_t) 2 * HK * (D + D / 32 * 2) : (size_t) 2 * HK * D * 2;   // K and V: f16, or q8_0 (int8 + f16 scale a 32)
     p.per_token = (size_t) n_full * row;
     const size_t ring = (size_t) n_swa * (c.n_swa + T) * row, conv = (size_t) (n_full + n_swa) * 3 * (2 * HK * D + 2 * E) * 4;
-    p.per_slot = ring + conv + (size_t) std::max(0, ckpt) * (ring + conv);
+    p.ckpt_vram = (size_t) std::max(0, ckpt) * (ring + conv);
+    p.per_slot = ring + conv + p.ckpt_vram;
     // chunk buffers, as sized in the constructor (the largest ones; the rest is in MISC)
     const size_t F = c.expert_ff, KU = c.n_expert_used, rows = (size_t) T * KU + 7 * c.n_expert;
     const size_t mx = std::max({(size_t) c.n_head[0] * D, (size_t) 2 * E, 2 * F});
@@ -218,6 +228,14 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
     const int mx = p.max_ctx(n_slots);
+    // what G9_CKPT_VRAM=0 would give back (the server's VRAM checkpoints), as a hint when the fit is short
+    FitPlan p0 = p;
+    p0.per_slot -= p.ckpt_vram; p0.ckpt_vram = 0;
+    const int mx0 = p.ckpt_vram ? p0.max_ctx(n_slots) : mx;
+    char ck[256] = "";
+    if (mx0 > mx)
+        snprintf(ck, sizeof ck, "\n  G9_CKPT_VRAM=0 keeps the server's prompt checkpoints in host RAM instead (%.1f GB of VRAM; restores take\n"
+                                "  ~11 ms instead of 0.4 ms): then --ctx %d fits.", gb((size_t) n_slots * p.ckpt_vram), mx0);
     const std::string name = model_path.substr(model_path.find_last_of('/') + 1);
     if (mx < 4096) {
         char b[1024];
@@ -227,7 +245,7 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
                  p.ink ? "  Try a smaller quant (an IQ3_S file of Inkling 2 Mini needs about 13 GB), or close other programs using the GPU."
                        : "  Try a smaller quant (on a 16 GB card: an IQ3_XXS or IQ2_S file of Qwen3.8-27B), --mtp 0 to leave the\n"
                          "  MTP head off, or close other programs using the GPU.");
-        throw std::runtime_error(b);
+        throw std::runtime_error(std::string(b) + (mx0 >= 4096 ? ck : ""));
     }
     auto summary = [&](int ctx) {
         fprintf(stderr, "fit: weights %.1f GB + buffers %.1f GB + KV %.0f KiB a token x %d tokens%s: %.1f of %.1f GB free (most that fits: --ctx %d)\n",
@@ -239,6 +257,7 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
         summary(mx);
         fprintf(stderr, "fit: --ctx %d does not fit in %.1f GB free; using --ctx %d (the most that fits%s)\n", n_ctx, gb(p.free), mx,
                 n_slots > 1 ? ", per slot" : "");
+        if (*ck) fprintf(stderr, "fit:%s\n", ck + 1);
         return mx;
     }
     char b[1024];
@@ -246,7 +265,7 @@ int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std
              "--ctx %d does not fit: it needs %.1f GB and %.1f GB is free (of %.1f GB). The most that fits is --ctx %d%s.%s",
              n_ctx, gb(p.need(n_ctx, n_slots)), gb(p.free), gb(p.total), mx, n_slots > 1 ? " per slot" : "",
              p.ink ? "" : "\n  --kv q8_0 halves the KV cache, and fewer --slots need less.");
-    throw std::runtime_error(b);
+    throw std::runtime_error(std::string(b) + ck);
 }
 
 void vram_limit_from_env() {   // every visible card (a layer split uses two)

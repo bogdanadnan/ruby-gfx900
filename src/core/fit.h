@@ -15,10 +15,15 @@ struct FitPlan {
     size_t per_slot = 0;       // recurrent state per slot (+ VRAM checkpoints in the server)
     size_t fixed = 0;          // prefill and decode buffers at the full prefill chunk, plus the engine spare
     size_t free = 0, total = 0;
+    size_t ckpt_vram = 0;      // of per_slot: the server's VRAM checkpoints (G9_CKPT_VRAM=0 moves them to host RAM)
     bool ink = false;          // Inkling: no MTP head, no q8_0 KV, one sequence (the hints change)
     size_t need(int n_ctx, int n_slots) const;
     int max_ctx(int n_slots) const;   // largest context (a multiple of 1024) that fits; 0: not even the weights fit
 };
+
+// Recurrent-state checkpoints g9-server keeps in VRAM for each of `n_slots` slots: G9_CKPT_VRAM when set (0 = all in
+// pinned host RAM, ~11 ms a restore instead of 0.4 ms), else max(1, 4 / n_slots). The rest spill to host RAM.
+int ckpt_vram_per_slot(int n_slots);
 
 // ckpt_per_slot: recurrent-state checkpoints a slot keeps in VRAM (g9-server); mtp_path: a separate MTP GGUF (--mtp-file)
 FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path = "");
