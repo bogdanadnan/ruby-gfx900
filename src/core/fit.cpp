@@ -122,6 +122,14 @@ int ckpt_vram_per_slot(int n_slots) {
     return std::max(1, 4 / std::max(1, n_slots));
 }
 
+bool ckpt_split_host() {
+    for (const char * v : {"G9_RSPLIT", "G9_TSPLIT", "G9_SPLIT"})
+        if (const char * e = getenv(v); e && *e) return true;
+    return false;
+}
+
+int fit_ckpt_vram(int n_slots) { return ckpt_split_host() ? 0 : ckpt_vram_per_slot(n_slots); }
+
 size_t fit_extra = 0;
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
@@ -129,8 +137,8 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     if (!sp || !*sp || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT")))
     {
         // row or tensor split: half the state is on the peer card, so CheckpointStore keeps every checkpoint in host RAM
-        const bool peer = (getenv("G9_RSPLIT") && *getenv("G9_RSPLIT")) || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT"));
-        auto p = fit_qwen(f, c, load_mtp, kv_q8, peer ? 0 : ckpt_per_slot, mtp_path);
+        // (G9_SPLIT here comes with G9_TSPLIT: one card's branch, no checkpoints in VRAM either)
+        auto p = fit_qwen(f, c, load_mtp, kv_q8, ckpt_split_host() ? 0 : ckpt_per_slot, mtp_path);
         p.weights += fit_extra;
         if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) {   // row split: each card holds half the rows of the trunk's routed experts and of the head
             const char * ke = getenv("G9_RS_KO");   // and, G9_RS_KO (MoE default, tsplit.inc rs_ko), half the columns of the trunk's attn_output / ssm_out

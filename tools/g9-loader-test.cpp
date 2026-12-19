@@ -9,6 +9,7 @@
 #include "config.h"
 #include "model.h"
 #include "mtp_head.h"
+#include "fit.h"
 #include "qwen35.h"
 #include <functional>
 #include <algorithm>
@@ -243,6 +244,32 @@ int main(int argc, char ** argv) {
         check(!matrix_kernel_gap(mk("blk.0.attn_q.weight", GGML_TYPE_Q8_K, 4096, 1)).empty(), "Q8_K: no kernel");
         check(matrix_kernel_gap(mk("output.weight", GGML_TYPE_Q2_0, 248320, 1)).empty(), "Q2_0 output.weight: decode only, fine");
         check(matrix_kernel_gap(mk("blk.0.ssm_beta_alpha.weight", GGML_TYPE_Q4_K, 64, 1)).empty(), "GDN alpha / beta: raw rows");
+    }
+
+    // ---- VRAM checkpoints the fit check counts and the server keeps (G9_CKPT_VRAM, PR #5): InkEngine (one slot) and
+    // InkSlots allocate ckpt_vram_per_slot(n_slots), fit_ink is given the same; g9-info --fit and fit_qwen_ctx count
+    // fit_ckpt_vram, 0 under a split
+    {
+        const char * keep[] = {"G9_CKPT_VRAM", "G9_RSPLIT", "G9_TSPLIT", "G9_SPLIT"};
+        std::vector<std::pair<std::string, std::string>> was;
+        for (const char * v : keep) if (getenv(v)) was.push_back({v, getenv(v)});
+        for (const char * v : keep) unsetenv(v);
+        check(ckpt_vram_per_slot(1) == 4 && ckpt_vram_per_slot(2) == 2 && ckpt_vram_per_slot(4) == 1 && ckpt_vram_per_slot(8) == 1,
+              "ckpt: unset, max(1, 4 / slots) (one slot: the 4 InkEngine kept before)");
+        check(fit_ckpt_vram(1) == 4 && !ckpt_split_host(), "ckpt: g9-info --fit, one card: 4");
+        setenv("G9_CKPT_VRAM", "0", 1);
+        check(ckpt_vram_per_slot(1) == 0 && ckpt_vram_per_slot(3) == 0 && fit_ckpt_vram(1) == 0, "ckpt: G9_CKPT_VRAM=0, none in VRAM, one slot too");
+        setenv("G9_CKPT_VRAM", "6", 1);
+        check(ckpt_vram_per_slot(1) == 6 && ckpt_vram_per_slot(2) == 6, "ckpt: G9_CKPT_VRAM=6 a slot");
+        for (const char * sv : {"G9_RSPLIT", "G9_TSPLIT", "G9_SPLIT"}) {
+            setenv(sv, "0,1", 1);
+            check(ckpt_split_host() && fit_ckpt_vram(1) == 0 && ckpt_vram_per_slot(1) == 6, std::string("ckpt: ") + sv + ": none in VRAM for Qwen, Inkling's own count unchanged");
+            unsetenv(sv);
+        }
+        setenv("G9_RSPLIT", "", 1);
+        check(!ckpt_split_host() && fit_ckpt_vram(1) == 6, "ckpt: an empty split variable is no split");
+        for (const char * v : keep) unsetenv(v);
+        for (auto & [k, v] : was) setenv(k.c_str(), v.c_str(), 1);
     }
 
     // ---- a real Qwen4 file 1 (CPU: header, config, kernels, MTP head match)

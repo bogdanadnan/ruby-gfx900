@@ -1904,7 +1904,9 @@ public:
         InkOptions o; o.n_ctx = n_ctx; o.kv_q8 = kv_q8;
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         m_ = std::make_unique<Inkling>(f_, mc_.ink, o);
-        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), 4, ckpt_host_bytes());
+        // VRAM checkpoints: ckpt_vram_per_slot(1), 4 unless G9_CKPT_VRAM, the count the fit check reserved (2.1.2 and PR #5
+        // kept 4 here whatever G9_CKPT_VRAM said, so G9_CKPT_VRAM=0 fitted a context that the 4 then did not leave room for)
+        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), ckpt_vram_per_slot(1), ckpt_host_bytes());
         warmup();
     }
     // G9_WARMUP (default 1; --no-warmup): at load, a dummy prompt of one ubatch + 160 tokens through forward, its last
@@ -2719,7 +2721,7 @@ int main(int argc, char ** argv) {
             if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
             mtp_d = 0;
             n_ctx = fit_ctx(fit_ink(ff, mc.ink, getenv("G9_INK_UB") ? atoi(getenv("G9_INK_UB")) : InkOptions().n_ubatch,
-                                    n_slots > 1 ? ckpt_vram_per_slot(n_slots) : 2 * ckpt_vram_per_slot(2), kv_q8),   // one slot: InkSlots keeps two
+                                    ckpt_vram_per_slot(n_slots), kv_q8),   // as InkEngine (one slot) and InkSlots allocate them
                             n_ctx, ctx_given, n_slots, argv[1]);
         }
         if (mc.arch == Arch::QWEN35 && mc.qwen.qwen4 && !bmax_given) bmax = n_slots;   // Qwen4 batches all its slots (up to 8)

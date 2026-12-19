@@ -81,11 +81,13 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
     const MtpHead hd = resolve_mtp_head(path, f, c, "");
     const bool mtp = c.has_mtp || !hd.path.empty();
     const size_t fr = (size_t) (gb_free * 1e9);
-    printf("  fit (estimate: the engine's own formula, g9-server with one slot, %.2f GB free): MTP head %s\n", gb_free,
-           !hd.path.empty() ? hd.path.c_str() : c.has_mtp ? "built-in" : "none");
+    // g9-server with one slot: ckpt_vram_per_slot(1) checkpoints in VRAM (4; G9_CKPT_VRAM), none under a split (fit_ckpt_vram)
+    const int ck = fit_ckpt_vram(1);
+    printf("  fit (estimate: the engine's own formula, g9-server with one slot, %.2f GB free, %d VRAM checkpoint%s): MTP head %s\n", gb_free,
+           ck, ck == 1 ? "" : "s", !hd.path.empty() ? hd.path.c_str() : c.has_mtp ? "built-in" : "none");
     for (int q8 = 0; q8 < 2; ++q8)
         for (int m = mtp ? 1 : 0; m >= 0; --m) {
-            FitPlan p = fit_qwen_est(f, c, m != 0, q8 != 0, 4, m ? hd.path : std::string(), 0, c.n_layer, true);   // g9-server, one slot: 4 checkpoints
+            FitPlan p = fit_qwen_est(f, c, m != 0, q8 != 0, ck, m ? hd.path : std::string(), 0, c.n_layer, true);
             p.free = fr;
             printf("    %s KV, MTP %s: weights %.2f GB + buffers %.2f GB + KV %.1f KiB a token: most that fits --ctx %d\n",
                    q8 ? "q8_0" : "f16 ", m ? "on " : "off", p.weights / 1e9, (p.fixed + p.per_slot) / 1e9, (p.per_token + p.per_token_all) / 1024.0,
