@@ -69,6 +69,27 @@ static void test_recomputed_prefix(int device_slots, size_t host_budget) {
     check(s.prompt(longer) == 384, "restored an old checkpoint over recomputed KV rows");
 }
 
+// the host budget is spent: the least recently used checkpoint goes, never the one being saved (issue 35: a store with no
+// VRAM slots, as on a layer split, kept its first ones and silently dropped every later one)
+static void test_full_host(int device_slots, int host_slots) {
+    Session s(device_slots, host_slots * sizeof(uint32_t));
+    const int keep = device_slots + host_slots;
+    auto chat = [](int c) { return std::vector<int32_t>(300, 100 + c); };
+    auto restored = [&](int c) {   // the state word of chat c, or 0 when it is not kept
+        uint32_t v = 0;
+        if (s.store.restore_longest(chat(c), nullptr)) G9_CK(hipMemcpy(&v, s.device, sizeof(v), hipMemcpyDeviceToHost));
+        return v;
+    };
+    for (int c = 0; c < keep + 5; ++c) {
+        const uint32_t v = 1000 + c;
+        G9_CK(hipMemcpy(s.device, &v, sizeof(v), hipMemcpyHostToDevice));
+        s.store.save(chat(c), nullptr);
+        check(restored(c) == v, "the newest checkpoint was dropped");
+        check((int) s.store.count() == std::min(c + 1, keep), "checkpoints kept");
+    }
+    for (int c = 0; c < keep + 5; ++c) check(restored(c) == (c < 5 ? 0u : 1000u + c), "not the oldest ones went");
+}
+
 // --sys-checkpoint: a checkpoint where the shared system part ends, so a new conversation restores there
 static void test_sys_cut() {
     for (bool tail : {false, true}) {
@@ -159,6 +180,9 @@ static void test_archive() {
 int main() {
     test_sys_cut();
     test_archive();
+    test_full_host(0, 6);
+    test_full_host(2, 4);
+    test_full_host(3, 0);
     test_recomputed_prefix(4, 0);
     test_recomputed_prefix(1, 64);
     for (size_t host_budget : {size_t(0), size_t(64)}) {
