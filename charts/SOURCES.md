@@ -13,4 +13,4 @@ Each speed is the fastest single-stream code-decode figure the linked project pu
 
 Other 3090 references: [feveromo/qwen4-3090](https://github.com/feveromo/qwen4-3090) (313.5 code), [sayomiyori/qwen4-35b-a3b-lab](https://github.com/sayomiyori/qwen4-35b-a3b-lab) (691.2 short code, seppia). Stock llama.cpp with MTP on a 3090 is 177.7 ([sudoingX](https://github.com/sudoingX/qwen4-35b-mtp)).
 
-Removed from the earlier chart because we found no published single-card source: RTX 5090, RTX 7900 XTX, RTX A6000 and M3 Ultra.
+Removed from the earlier chart because we found no published single-card source: RTX 5090, RX 7900 XTX, RTX A6000 and M3 Ultra.

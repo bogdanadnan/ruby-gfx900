@@ -28,7 +28,7 @@
 </div>
 
 > [!NOTE]
-> Built on and forked from [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) (MIT License). All credit for the Ruby engine architecture, native-quant matvecs, fused Gated DeltaNet layers, split-K attention, and MTP framework goes to **G0ldd1**. Shared improvements (Anthropic `/v1/messages` fixes, `G9_LOOKUP_STRIP`, MTP `eh_proj` matvecs, and `rsplit` column-cuts) are being contributed back upstream.
+> Built on and forked from [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) (MIT License). All credit for the Ruby engine architecture, native-quant matvecs, fused Gated DeltaNet layers, split-K attention, and MTP framework goes to **G0ldd1**. Shared improvements (Anthropic `/v1/messages` fixes, `G9_LOOKUP_STRIP`, and MTP `eh_proj` matvecs — PRs [#32](https://github.com/G0ldd1/ruby-gfx906/pull/32)–[#34](https://github.com/G0ldd1/ruby-gfx906/pull/34)) were merged upstream into [`ruby-gfx906 v2.1.2`](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.1.2).
 
 ---
 
