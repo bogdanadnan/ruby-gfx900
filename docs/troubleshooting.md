@@ -127,7 +127,9 @@ Ruby has no CPU or system RAM offload: the weights, the KV cache and the work bu
 
 - Cause: the file stores a weight matrix in a quant type Ruby has no kernel for.
 - Fix: run `g9-info MODEL.gguf`. It lists every matrix without a supported layout and ends with
-  `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. Use another quant of the same
+  `matrices without a v4 layout: N GB`; anything above 0 means the file won't load. The next line,
+  `matrices without a decode or prefill kernel: N GB`, counts matrices that would load but have no kernel for prompts
+  (a dense Q2_0 or MXFP4 matrix, say); Ruby stops the load on them with the tensor's name. Use another quant of the same
   model. The files listed in [bench/README.md](../bench/README.md) are the tested ones.
 
 **`config: ...`, `gguf: missing key ...`, `gguf: missing tensor ...` or `weights: missing matrix ...`**

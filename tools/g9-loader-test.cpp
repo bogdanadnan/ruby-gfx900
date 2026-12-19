@@ -11,6 +11,7 @@
 #include "mtp_head.h"
 #include "qwen35.h"
 #include <functional>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -119,8 +120,10 @@ int main(int argc, char ** argv) {
         GGUFFile f; f.open(tmp("ok.gguf"));
         check(f.tensors().size() == 3 && f.find("b.weight") && f.at("a.weight").nbytes == 4 * 144, "valid file: tensor table");
     }
+    size_t need = 0;   // the end of the last tensor's data: past it only the alignment padding, so a cut there still opens
+    { GGUFFile f; f.open(tmp("ok.gguf")); for (auto & t : f.tensors()) need = std::max(need, t.offset + t.nbytes); }
     int bad = 0, crash = 0;
-    for (size_t L = 0; L < ok.size(); L += (L < 4096 ? 1 : 97)) {
+    for (size_t L = 0; L < need; L += (L < 4096 ? 1 : 97)) {
         spit(tmp("cut.gguf"), ok.data(), L);
         const int r = in_child([] { return try_open(tmp("cut.gguf")); });
         if (r >= 1000) { ++crash; if (crash == 1) spit(tmp("crash-cut.gguf"), ok.data(), L); }
