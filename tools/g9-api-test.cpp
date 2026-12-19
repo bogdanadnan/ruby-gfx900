@@ -1,7 +1,12 @@
-// g9-api-test: the Ollama / Anthropic request conversions and the Anthropic stream events of tools/g9-api.h, on the
-// CPU (no model). Every check prints PASS / FAIL; exit 1 on any FAIL.
+// g9-api-test: the Ollama / Anthropic request conversions and the Anthropic stream events of tools/g9-api.h, and the
+// /metrics prompt-read gauges of tools/g9-server-gauge.h, on the CPU (no model). Every check prints PASS / FAIL; exit 1 on any FAIL.
 #include "g9-api.h"
 #include "json-schema-to-grammar.h"
+#include "g9-server-gauge.h"
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <set>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -11,6 +16,81 @@ static int fails = 0, n = 0;
 #define CHECK(c, what) do { ++n; if (c) printf("PASS %s\n", what); else { ++fails; printf("FAIL %s (line %d)\n", what, __LINE__); } } while (0)
 
 template <class F> static bool throws(F && f) { try { f(); } catch (const std::invalid_argument &) { return true; } catch (const std::exception &) { return true; } return false; }
+
+// Prometheus text format, strictly: "# HELP name text" / "# TYPE name type" with a bare metric name, at most one of each
+// a family, TYPE before the family's first sample, a family's samples together; samples "name[{l="v",...}] value", no
+// series twice. Returns "" or the first problem.
+static std::string prom_problem(const std::string & t) {
+    auto name_ok = [](const std::string & n) {
+        if (n.empty() || !(isalpha((unsigned char) n[0]) || n[0] == '_' || n[0] == ':')) return false;
+        for (char c : n) if (!(isalnum((unsigned char) c) || c == '_' || c == ':')) return false;
+        return true;
+    };
+    std::set<std::string> typed, helped, closed, series;
+    std::string cur;
+    size_t i = 0;
+    int ln = 0;
+    while (i < t.size()) {
+        size_t e = t.find('\n', i);
+        if (e == std::string::npos) return "no newline at the end";
+        const std::string l = t.substr(i, e - i);
+        i = e + 1; ++ln;
+        const std::string at = "line " + std::to_string(ln) + ": ";
+        if (l.empty()) continue;
+        if (l[0] == '#') {
+            if (l.rfind("# HELP ", 0) != 0 && l.rfind("# TYPE ", 0) != 0) continue;   // a comment
+            const bool type = l[2] == 'T';
+            const size_t sp = l.find(' ', 7);
+            const std::string n = l.substr(7, sp == std::string::npos ? std::string::npos : sp - 7);
+            if (!name_ok(n)) return at + "HELP/TYPE takes a bare metric name, not '" + n + "'";
+            if (type) {
+                const std::string ty = sp == std::string::npos ? "" : l.substr(sp + 1);
+                if (ty != "gauge" && ty != "counter" && ty != "untyped" && ty != "summary" && ty != "histogram") return at + "bad type '" + ty + "'";
+                if (!typed.insert(n).second) return at + "a second TYPE for " + n;
+                if (series.count(n) || closed.count(n)) return at + "TYPE for " + n + " after its samples";
+            } else if (!helped.insert(n).second) return at + "a second HELP for " + n;
+            if (n != cur) { if (!cur.empty()) closed.insert(cur); if (closed.count(n)) return at + n + " again after another family"; cur = n; }
+            continue;
+        }
+        size_t k = 0;
+        while (k < l.size() && l[k] != '{' && l[k] != ' ') ++k;
+        const std::string n = l.substr(0, k);
+        if (!name_ok(n)) return at + "bad metric name '" + n + "'";
+        std::string key = n;
+        if (k < l.size() && l[k] == '{') {
+            const size_t c = l.find('}', k);
+            if (c == std::string::npos) return at + "no closing }";
+            const std::string lab = l.substr(k + 1, c - k - 1);
+            size_t j = 0;
+            while (j < lab.size()) {   // name="value" pairs
+                size_t q = lab.find('=', j);
+                if (q == std::string::npos || q + 1 >= lab.size() || lab[q + 1] != '"') return at + "bad label in {" + lab + "}";
+                const std::string ln2 = lab.substr(j, q - j);
+                if (!name_ok(ln2) || ln2.find(':') != std::string::npos) return at + "bad label name '" + ln2 + "'";
+                size_t z = q + 2;
+                while (z < lab.size() && lab[z] != '"') z += lab[z] == '\\' ? 2 : 1;
+                if (z >= lab.size()) return at + "unterminated label value";
+                j = z + 1;
+                if (j < lab.size()) { if (lab[j] != ',') return at + "labels not comma-separated"; ++j; }
+            }
+            key += "{" + lab + "}";
+            k = c + 1;
+        }
+        if (k >= l.size() || l[k] != ' ') return at + "no value";
+        char * end = nullptr;
+        const std::string v = l.substr(k + 1);
+        strtod(v.c_str(), &end);
+        if (v.empty() || (*end && *end != ' ')) return at + "bad value '" + v + "'";
+        if (n != cur) { if (!cur.empty()) closed.insert(cur); if (closed.count(n)) return at + n + " samples split by another family"; cur = n; }
+        if (!series.insert(key).second) return at + "series twice: " + key;
+    }
+    return "";
+}
+static double prom_value(const std::string & t, const std::string & series) {   // -1e30: not there
+    const std::string k = "\n" + series + " ";
+    const size_t p = ("\n" + t).find(k);
+    return p == std::string::npos ? -1e30 : atof(t.c_str() + p - 1 + k.size());
+}
 
 int main() {
     // ---- Ollama /api/chat
@@ -163,6 +243,66 @@ int main() {
         CHECK(g9api::grammar_calls_required("tool-call-root ::= tool-call*") == "tool-call-root ::= tool-call+", "required: tool-call* -> tool-call+ (first line, no newline)");
         CHECK(g9api::grammar_calls_required("root ::= x\n").empty(), "required: no tool-call-root rule -> empty");
         CHECK(g9api::grammar_calls_required("tool-call-root ::= tool-call+\n").empty(), "required: an already mandatory rule -> empty");
+    }
+    {   // /metrics prompt-read gauges (g9-server-gauge.h): a state a slot, valid Prometheus text
+        using g9gauge::Prefill;
+        auto txt = [](Prefill & g, int n) { std::string o; g.text(o, n); return o; };
+        Prefill g;
+        std::string o = txt(g, 2);
+        CHECK(prom_problem(o).empty(), ("gauge.idle text is valid Prometheus: " + prom_problem(o)).c_str());
+        CHECK(prom_value(o, "ruby_prefill_slot") == -1 && prom_value(o, "ruby_prefill_tokens_total") == 0 && prom_value(o, "ruby_prefill_progress{slot=\"1\"}") == 0, "gauge.idle: slot -1, all 0");
+        CHECK(o.find("# TYPE ruby_prefill_progress{") == std::string::npos && o.find("# HELP ruby_prefill_progress{") == std::string::npos, "gauge.no labels on HELP / TYPE lines");
+        // the overlap reader reads a long prompt on slot 1, a short one is read on slot 0 meanwhile and ends first
+        g.begin(1, 10000, 0, 0.0);
+        o = txt(g, 2);
+        CHECK(prom_value(o, "ruby_prefill_tok_s{slot=\"1\"}") == 0 && prom_value(o, "ruby_prefill_tokens_total{slot=\"1\"}") == 10000, "gauge.rate 0 before the first chunk (no guess)");
+        g.mark(1, 2048, 1.0);
+        g.begin(0, 500, 100, 1.5);
+        g.mark(0, 600, 1.7);
+        o = txt(g, 2);
+        CHECK(prom_problem(o).empty(), ("gauge.two slots reading: valid text: " + prom_problem(o)).c_str());
+        CHECK(prom_value(o, "ruby_prefill_tokens_done{slot=\"1\"}") == 2048 && prom_value(o, "ruby_prefill_tokens_done{slot=\"0\"}") == 500, "gauge.two slots reading: each its own count");
+        CHECK(std::fabs(prom_value(o, "ruby_prefill_tok_s{slot=\"0\"}") - 2500) < 1e-6 && prom_value(o, "ruby_prefill_tok_s{slot=\"1\"}") == 2048, "gauge.two slots reading: each its own rate");
+        CHECK(prom_value(o, "ruby_prefill_slot") == 0 && prom_value(o, "ruby_prefill_progress") == 1, "gauge.no label: the slot that started reading last");
+        g.end(0);
+        o = txt(g, 2);
+        CHECK(prom_value(o, "ruby_prefill_tokens_total{slot=\"1\"}") == 10000 && prom_value(o, "ruby_prefill_tokens_done{slot=\"1\"}") == 2048, "gauge.the short read's end leaves the long one's gauges (PR 36 reset them)");
+        CHECK(prom_value(o, "ruby_prefill_slot") == 1 && prom_value(o, "ruby_prefill_tokens_done") == 2048, "gauge.no label: back to the long read");
+        g.mark(1, 4096, 2.0);
+        o = txt(g, 2);
+        CHECK(prom_value(o, "ruby_prefill_tok_s{slot=\"1\"}") == 2048 && std::fabs(prom_value(o, "ruby_prefill_progress{slot=\"1\"}") - 0.4096) < 1e-9, "gauge.the long read goes on: rate over its last chunk, progress");
+        g.mark(1, 10000, 3.0);
+        CHECK(prom_value(txt(g, 2), "ruby_prefill_progress{slot=\"1\"}") == 1, "gauge.the first chunk counts: progress reaches 1");
+        g.mark(1, 12000, 3.5);
+        CHECK(prom_value(txt(g, 2), "ruby_prefill_progress{slot=\"1\"}") == 1, "gauge.never past 1");
+        g.end(1);
+        CHECK(prom_value(txt(g, 2), "ruby_prefill_slot") == -1, "gauge.both ended: idle");
+        // a read nested in another's (G9_OVERLAP=0, breathe): the inner one's end leaves the outer one reading
+        g.begin(0, 8000, 0, 10.0); g.begin(1, 300, 0, 10.5); g.end(1);
+        CHECK(g.reading() == 1 && prom_value(txt(g, 2), "ruby_prefill_tokens_total{slot=\"0\"}") == 8000, "gauge.nested read: the outer one still shown");
+        // InkSlots: several slots start in one round, each begins just before its read and ends after it (no chunk marks)
+        g.clear();
+        for (int s = 0; s < 3; ++s) {
+            g.begin(s, 100 + s, 0, 20.0 + s);
+            o = txt(g, 4);
+            CHECK(g.reading() == 1 && prom_value(o, "ruby_prefill_tokens_total{slot=\"" + std::to_string(s) + "\"}") == 100 + s && prom_value(o, "ruby_prefill_slot") == s,
+                  ("gauge.InkSlots round: slot " + std::to_string(s) + " reads alone, its own size").c_str());
+            g.end(s);
+        }
+        CHECK(g.reading() == 0, "gauge.InkSlots round: all ended");
+        g.begin(2, 50, 0); g.mark(7, 10); g.end(9); g.begin(-1, 5, 0);   // slots it never saw, a negative one: ignored
+        CHECK(g.reading() == 1, "gauge.unknown slots ignored");
+        g.clear();
+        CHECK(g.reading() == 0 && prom_value(txt(g, 3), "ruby_prefill_tokens_total{slot=\"2\"}") == 0, "gauge.clear: nothing reads");
+        // --cards: the second card's engine counts its slots from per; labels up to n_slots
+        g.begin(5, 64, 0);
+        o = txt(g, 8);
+        CHECK(prom_problem(o).empty() && prom_value(o, "ruby_prefill_tokens_total{slot=\"5\"}") == 64 && prom_value(o, "ruby_prefill_tokens_total{slot=\"8\"}") == -1e30, "gauge.--cards slot ids, labels 0..n-1");
+        // the checker itself: what PR 36's first version wrote is refused
+        CHECK(!prom_problem("# HELP a{slot=\"0\"} x\n# TYPE a{slot=\"0\"} gauge\na{slot=\"0\"} 1\n").empty(), "prom check: labels on a TYPE line refused");
+        CHECK(!prom_problem("# TYPE a gauge\na 1\n# TYPE a gauge\na{slot=\"0\"} 1\n").empty(), "prom check: a second TYPE refused");
+        CHECK(!prom_problem("# TYPE a gauge\na 1\n# TYPE b gauge\nb 1\na{s=\"1\"} 2\n").empty(), "prom check: a family split refused");
+        CHECK(prom_problem("# HELP a x\n# TYPE a gauge\na 1\na{s=\"1\"} 2\n").empty(), "prom check: one family, plain and labelled samples accepted");
     }
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "PASS", n, fails);
     return fails ? 1 : 0;

@@ -28,6 +28,7 @@
 #include "httplib.h"
 #include <nlohmann/json.hpp>
 #include "chat.h"
+#include "g9-server-gauge.h"
 #include "common.h"
 #include "gguf_file.h"
 #include "config.h"
@@ -406,9 +407,13 @@ static FILE * spec_trace() {
     return f;
 }
 
+// live prompt-read gauges for /metrics (ruby_prefill_*), a state a slot: g9-server-gauge.h
+static g9gauge::Prefill g_pf;
+
 class Engine : public GenEngine {
 public:
     bool kv_host() const override { return m_->kv_host(); }
+    void set_slot_base(int b) { pf_off_ = b; }   // --cards: the slot ids of this card's gauges start at b
     Engine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, bool kv_q8, int n_slots, int bmax, int dev = 0)
         : mtp_d_(mtp_d), n_ctx_(n_ctx), bmax_(std::max(1, std::min(bmax, (int) Qwen35::BMAX))) {
         tx = std::make_unique<Text>(path);
@@ -452,7 +457,7 @@ public:
         const bool share = sched_ && n_slots > 1;
         m_->yield_fn = [this, share](bool in_chunk) { gone_check(m_->slot()); if (share) breathe(in_chunk); };
         m_->yield_want = [this, share] { gone_check(m_->slot()); return share && !decoding().empty(); };
-        m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); };
+        m_->chunk_done = [this] { mark_read(m_->slot(), m_->n_past()); g_pf.mark(pf_off_ + m_->slot(), m_->n_past()); };
         open_reader(o);
         G9_CK(hipGetDevice(&dev_));   // the model's card (a layer split: the home card)
         th_ = std::thread([this] { G9_CK(hipSetDevice(dev_)); loop(); });   // HIP's current card is per thread
@@ -1498,8 +1503,10 @@ private:
     void read_prompt(int s) {
         Slot & S = S_[s];
         S.reading = true;
+        g_pf.begin(pf_off_ + s, (int) S.need, (int) (S.job->T.size() - S.need));
         try { start(s); }
         catch (const std::exception & e) { m_->drop_n(); fail(s, e.what()); }
+        g_pf.end(pf_off_ + s);
         S.reading = false; S.ready = true;
         if (S.done) finish(s);
     }
@@ -1561,7 +1568,7 @@ private:
         rd_->set_cus(rd_cus_);
         rd_->card_shared = true;   // never a kernel that needs more blocks resident than its CUs hold
         rd_->yield_fn = [](bool) {};
-        rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); };
+        rd_->chunk_done = [this] { mark_read(rd_slot_, rd_->n_past()); g_pf.mark(pf_off_ + rd_slot_, rd_->n_past()); };
         rd_->yield_want = [this] {   // between two layers
             gone_check(rd_slot_);
             rd_->set_cus(rd_share_ ? rd_cus_ : 0);
@@ -1585,6 +1592,7 @@ private:
                 catch (const std::exception & e) { rd_->drop_n(); rd_err_ = e.what()[0] ? e.what() : "prefill failed"; }
                 rd_->set_cus(rd_cus_);
                 G9_CK(hipStreamSynchronize(rd_->stream()));
+                g_pf.end(pf_off_ + s);   // the reader finished this prompt (ok or failed)
                 if (rd_fr_) { fprintf(stderr, "g9-server: the reader holds %.2f GB of VRAM after its first prompt, %.2f GB free\n", (rd_fr_ - std::min(rd_fr_, device_free_bytes())) / 1e9, device_free_bytes() / 1e9); rd_fr_ = 0; }
                 { std::lock_guard<std::mutex> lk(qm_); rd_done_ = true; }
                 qcv_.notify_one();
@@ -1602,6 +1610,7 @@ private:
         S.reading = true;
         rd_total_ = S.job->T.size(); rd_left_ = S.need;
         rd_slot_ = s;
+        g_pf.begin(pf_off_ + s, (int) S.need, (int) (S.job->T.size() - S.need));   // the gauges while the reader works
         { std::lock_guard<std::mutex> lk(rmu_); rd_go_ = true; }
         rcv_.notify_one();
         sw_.end([] { return "handing a prompt to the reader"; });
@@ -1725,6 +1734,7 @@ private:
     clk::time_point verified() { if (prof_) G9_CK(hipStreamSynchronize(m_->stream())); return clk::now(); }
     int pf_steps_ = 0, pf_cols_ = 0;
     double pf_dec_ = 0, pf_pick_ = 0, pf_emit_ = 0;
+    int pf_off_ = 0;                       // this engine's first slot in /metrics (--cards: an Engine a card)
     std::mutex qm_;
     std::condition_variable qcv_;
     std::deque<std::shared_ptr<Job>> q_;
@@ -1778,6 +1788,7 @@ public:
             C_.emplace_back();
             C_.back().dev = d;
             C_.back().e = std::make_unique<Engine>(path, n_ctx, mtp_d, mtp_file, kv_q8, per, std::min(bmax, per), d);
+            C_.back().e->set_slot_base(per * ((int) C_.size() - 1));
         }
         per_ = per;
         G9_CK(hipSetDevice(devs[0]));
@@ -2357,6 +2368,7 @@ private:
     void loop() {
         for (;;) {
             std::vector<int> started;
+            std::vector<size_t> reuse;   // a started slot's prefix shared with its prompt (for the gauges)
             {
                 std::unique_lock<std::mutex> lk(qm_);
                 auto busy = [&] { for (auto & S : S_) if (S.job) return true; return false; };
@@ -2373,15 +2385,18 @@ private:
                     }
                     if (best < 0) break;
                     S_[best].job = q_.front(); q_.pop_front();
-                    started.push_back(best);
+                    started.push_back(best); reuse.push_back(bl);
                 }
             }
-            for (int s : started) {
+            for (size_t i = 0; i < started.size(); ++i) {
+                const int s = started[i];
+                g_pf.begin(s, (int) (S_[s].job->T.size() - reuse[i]), (int) reuse[i]);
                 try { start(s); }
                 catch (const std::exception & e) {
                     S_[s].job->err = e.what(); S_[s].done = true; S_[s].cur.clear();
                     m_->use_slot(s); m_->reset();
                 }
+                g_pf.end(s);
             }
             std::vector<int> act;
             for (int s = 0; s < (int) S_.size(); ++s) {
@@ -2758,6 +2773,8 @@ int main(int argc, char ** argv) {
         const int inf = g_met.inflight.load();
         put("llamacpp:requests_processing", "gauge", "Requests running.", std::min(inf, eng.n_slots()));
         put("llamacpp:requests_deferred", "gauge", "Requests waiting for a slot.", std::max(0, inf - eng.n_slots()));
+        if (inf <= 0) g_pf.clear();   // nothing in flight: no read is running, whatever an engine missed
+        g_pf.text(s, eng.n_slots());   // ruby_prefill_*: one HELP / TYPE a metric, unlabelled + {slot="N"} samples
         put("ruby_ctx_tokens", "gauge", "Context length of a slot.", n_ctx);
         put("ruby_slots", "gauge", "Slots.", eng.n_slots());
         put("ruby_kv_host", "gauge", "1 if the KV cache is in host RAM (--kv-host / G9_KV_HOST).", eng.kv_host() ? 1 : 0);

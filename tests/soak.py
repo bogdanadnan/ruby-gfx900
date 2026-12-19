@@ -1,5 +1,7 @@
-import json, random, sys, threading, time, urllib.request
+import importlib.util, json, os, random, sys, threading, time, urllib.request
 # soak.py PORT OUT.json JOBS WORKERS [LONGFILE]
+# Phase 0: /metrics while two slots read (metrics_slots.py); /metrics is also parsed strictly every 0.2 s during phase 2.
+# Its problems count as failures.
 # Phase 1: each prompt alone (greedy) = reference. Phase 2: JOBS requests from WORKERS threads at once, prompts drawn
 # at random (seed 7), half streamed; each reply must be HTTP 200, non-empty, finish stop/length, and its text equal
 # to the prompt's reference. Prints failures (errors) and mismatches (text differs) separately.
@@ -30,6 +32,11 @@ def ask(i, stream):
             fin = ch.get("finish_reason") or fin
     return rc + "|" + txt, fin
 
+_sp = importlib.util.spec_from_file_location("metrics_slots", os.path.join(os.path.dirname(os.path.abspath(__file__)), "metrics_slots.py"))
+ms = importlib.util.module_from_spec(_sp); _sp.loader.exec_module(ms)
+try: mprob, msum = ms.run(port, longtxt)
+except Exception as e: mprob, msum = ["metrics check stopped: %r" % e], ""
+print("metrics: %s%s" % (msum, "".join("\n  FAIL " + x for x in mprob)), flush=True)
 ref = {}
 for i in range(len(P)):
     ref[i] = ask(i, False)[0]
@@ -50,10 +57,13 @@ def worker():
             r = {"k": k, "p": i, "stream": st, "err": repr(e), "same": False, "text": ""}
         with lock: res.append(r)
 t0 = time.time()
+mscr = ms.Strict(port); mscr.start()
 th = [threading.Thread(target=worker) for _ in range(W)]
 for t in th: t.start()
 for t in th: t.join()
-fails = [r for r in res if r["err"]]; mism = [r for r in res if not r["err"] and not r["same"]]
+mscr.stop(); mprob += mscr.probs
+print("metrics under load: %d scrapes valid%s" % (mscr.n, "".join("\n  FAIL " + x for x in mscr.probs)), flush=True)
+fails = [r for r in res if r["err"]] + [{"k": -1, "p": -1, "err": x} for x in mprob]; mism = [r for r in res if not r["err"] and not r["same"]]
 print("soak: %d requests, %d workers, %.0f s: %d failures, %d text mismatches vs solo reference" %
       (len(res), W, time.time() - t0, len(fails), len(mism)), flush=True)
 for r in fails[:10]: print("  FAIL job %d prompt %d: %s" % (r["k"], r["p"], r["err"]))
