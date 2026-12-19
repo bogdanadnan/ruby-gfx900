@@ -96,4 +96,7 @@ struct ModelConfig {
 
 ModelConfig load_config(const GGUFFile & f);   // throws on anything inconsistent
 
+// the Qwen4 n-gram table t against the model: row width, and (G9_LOAD_CHECK) every row the heads can read is in the table
+void check_ple_table(const QwenConfig & c, const TensorInfo & t, const std::string & where);
+
 } // namespace g9

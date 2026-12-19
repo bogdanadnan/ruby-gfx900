@@ -2467,6 +2467,21 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     auto far_layer = [&](const TensorInfo & t) { return split_ && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < split_; };
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return rs_ ? rs_slice(c0, t) : ts_slice(c0, t); };
+    // G9_LOAD_CHECK: a matrix of a type with no decode or prefill kernel is an error now, not at the first prompt
+    auto kernel_check = [&](const GGUFFile & g, const std::function<bool(const TensorInfo &)> & used) {
+        if (!load_checks() || o.share) return;
+        for (auto & t : g.tensors()) {
+            if (!is_mat(t) || !used(t)) continue;
+            const std::string why = matrix_kernel_gap(t);
+            if (!why.empty()) throw std::runtime_error("qwen35: " + t.name + " (" + ggml_type_name(t.type) + ", " + g.path() + "): " + why +
+                                                       " in this version (G9_LOAD_CHECK=0 loads it anyway)");
+        }
+    };
+    kernel_check(f, [&](const TensorInfo & t) {
+        if (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight") return false;
+        const int b = t.name.rfind("blk.", 0) == 0 ? slice_index(blk_index(t.name)) : -1;
+        return !(t.name.rfind("blk.", 0) == 0 && (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)));
+    });
     if (o.share) w_.share(o.share->w_);
     else w_.load(f, is_mat,
         [&](const TensorInfo & t) {
@@ -2519,10 +2534,18 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 if ((pemb_t_ = pf_->find("per_layer_token_embd.weight"))) break;
                 pf_.reset();
             }
-            if (!pemb_t_) throw std::runtime_error("qwen4: no per_layer_token_embd (QwenOptions::ple_path, G9_PLE)");
+            if (!pemb_t_) {
+                std::string tried;
+                for (auto & q : cand) tried += (tried.empty() ? "" : ", ") + q;
+                throw std::runtime_error("qwen4: no per_layer_token_embd (QwenOptions::ple_path, G9_PLE): the model's n-gram table "
+                                         "was not found (looked in: " + (tried.empty() ? std::string("nothing") : tried) +
+                                         "). Put it next to the model as its <stem>-0000k-of-0000N.gguf file, or pass "
+                                         "G9_PLE=/path/to/table.gguf");
+            }
         }
         if (pemb_t_ && (pemb_t_->ne[0] != c.ple_dim || !ggml_get_type_traits(pemb_t_->type)->to_float))
             throw std::runtime_error("qwen4: per_layer_token_embd row width / type");
+        if (pemb_t_) check_ple_table(c, *pemb_t_, pf_ ? pf_->path() : f.path());   // every row the heads read is in it
         if (pemb_t_) fprintf(stderr, "qwen4: n-gram table %s, %.2f GB (host mmap)\n", pf_ ? pf_->path().c_str() : f.path().c_str(), pemb_t_->nbytes / 1e9);
         if (pemb_t_ && getenv("G9_PLE_LOCK") && atoi(getenv("G9_PLE_LOCK")) != 0) {   // keep it in RAM: no prompt waits for the disk again
             const auto t0 = std::chrono::steady_clock::now();
@@ -2545,6 +2568,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         mf_->open(o.mtp_path);
         const std::string pre = L(c.n_layer, "");
         if (!mf_->find(pre + "nextn.eh_proj.weight")) throw std::runtime_error("qwen35: " + o.mtp_path + " has no " + pre + "nextn block");
+        kernel_check(*mf_, [&](const TensorInfo & t) { return t.name.rfind(pre, 0) == 0; });
         if (o.share) mw_.share(o.share->mw_);
         else mw_.load(*mf_, is_mat,   // the trunk rule (qwen4: the router and the hc norm gammas are arrays)
                  [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; }, true,

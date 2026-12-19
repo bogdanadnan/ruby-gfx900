@@ -41,6 +41,12 @@ private:
 // the layout Weights::load uploads matrix t in: pick_layout, or raw bf16 / fp32 rows for the GDN alpha / beta (gdn_ab_raw)
 V4Layout weight_layout(const TensorInfo & t);
 
+// "" when the engine has a decode and a prefill kernel for matrix t as Weights::load uploads it, else why not. Experts
+// (n_mat > 1): a quantised v4 type (grouped decode, MoE prefill items); a dense matrix multiplied in prefill: a type the
+// prefill GEMM dequantises (gemm.h dq_supported). output.weight / token_embd.weight (decode-only matvecs) and the raw
+// GDN alpha / beta rows are not prefill matrices.
+std::string matrix_kernel_gap(const TensorInfo & t);
+
 // one embedding row on the host, from the mmapped GGUF (ggml's dequantiser)
 void embed_row(const GGUFFile & f, const TensorInfo & emb, int64_t token, float * out);
 

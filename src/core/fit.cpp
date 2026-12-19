@@ -42,6 +42,17 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
 
 FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                       int lo, int hi, bool head, int dev) {
+    FitPlan p = fit_qwen_est(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, lo, hi, head);
+    int prev = -1;
+    if (dev >= 0) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
+    p.free = device_free_bytes();
+    p.total = device_total_bytes();
+    if (dev >= 0) G9_CK(hipSetDevice(prev));
+    return p;
+}
+
+FitPlan fit_qwen_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                     int lo, int hi, bool head) {
     FitPlan p;
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
@@ -95,12 +106,10 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     // the fp16 weight slots of the widest GEMM (dense: gate + up; MoE: the attention / GDN input projections), and the
     // MoE rows' padding (up to 7 an expert)
     const size_t FW = c.moe ? std::max<size_t>({F, (size_t) c.conv_dim(), (size_t) 2 * c.n_head * hd}) : F;
-    p.fixed = (size_t) CHUNK * row + 2 * (2 * FW * E * 2) + (size_t) 7 * c.n_expert * c.moe_row_bytes() + 512 * MB + SPARE + MISC;
-    int prev = -1;
-    if (dev >= 0) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
-    p.free = device_free_bytes();
-    p.total = device_total_bytes();
-    if (dev >= 0) G9_CK(hipSetDevice(prev));
+    // G9_FIT_QSA (default 1): keep the QSA buffers counted above; 0: overwritten as in 2.1.2 (they were never counted)
+    static const bool qsa = !getenv("G9_FIT_QSA") || atoi(getenv("G9_FIT_QSA")) != 0;
+    if (!qsa) p.fixed = 0;
+    p.fixed += (size_t) CHUNK * row + 2 * (2 * FW * E * 2) + (size_t) 7 * c.n_expert * c.moe_row_bytes() + 512 * MB + SPARE + MISC;
     return p;
 }
 

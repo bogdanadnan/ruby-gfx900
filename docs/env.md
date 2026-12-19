@@ -243,6 +243,14 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 | `G9_RS_SHX` | 1 | Row split, Qwen4 prompt reading: each card runs the shared expert of half of a chunk's tokens. `0`: both run all of them. | A/B only. | default |
 | `G9_TS_F16` | 2 on gfx900, else 0 | Row split, prompt reading: the long sums cross the bus as fp16. `1`: only outputs that are fp16 already (same numbers). `2`: the FFN's outputs too (rounded; both cards add the same values). `0`: fp32. | A/B only. | default |
 
+## Loading (2.1.3)
+
+| Variable | Default | What it does | When to change | Status |
+|---|---|---|---|---|
+| `G9_GGUF_PARTS` | `1` | A Qwen4 file 1 whose other part (only the n-gram table) is not next to it still opens; the table is then looked for with `G9_PLE`. Any other missing part is an error. `0`: every part must be there, as 2.1.2. | Comparing with 2.1.2. | default |
+| `G9_LOAD_CHECK` | `1` | Checks at load for crafted or mismatched files: the n-gram table holds every row the model reads, at most 64 table heads, no zero head counts, `output.weight` as wide as the vocabulary, every matrix type has a decode and a prefill kernel (Qwen), an MTP head file's shapes match the model. A failed check stops the load with the reason. `0`: off, as 2.1.2. | Loading a file the checks refuse, to see what happens. | default |
+| `G9_FIT_QSA` | `1` | Qwen4: the VRAM fit counts the QSA attention partials (about 75 MB), which 2.1.2 left out. `0`: as 2.1.2. | Comparing with 2.1.2's fit lines. | default |
+
 ## Script variables (scripts/run.sh)
 
 | Variable | Default | What it does |

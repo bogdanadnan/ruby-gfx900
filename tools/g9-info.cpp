@@ -1,4 +1,7 @@
-// g9-info MODEL.gguf [--keys] [--tensors] [--layouts]: config from metadata, type histogram, v4 coverage.
+// g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB]]: config from metadata, type histogram, kernel coverage.
+// --fit [GB]: the VRAM fit check's figures on the CPU (weights, buffers, KV a token, MTP head as the engine would load it)
+//   and the most context that fits in GB free, as g9-server with one slot (default 16 GiB less 0.2 GB, as ruby pull: an
+//   estimate of a 16 GB card's free memory).
 // --layouts: one tab-separated line per matrix the engine uploads, with the layout it picks (input for kernel tuning):
 //   M name type_id type K N n_mat used visits role layout ktype glu
 // type_id / type: the GGUF type; K: row length; N: rows a matrix; n_mat: matrices (experts) in the tensor;
@@ -16,6 +19,8 @@
 #include "mv.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "fit.h"
+#include "mtp_head.h"
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -71,30 +76,57 @@ static void layouts(const GGUFFile & f, const ModelConfig & mc) {
     }
 }
 
+// the fit check's figures without a card (fit.cpp): f16 and q8_0 KV, MTP as the engine would pick it
+static void fit_report(const char * path, const GGUFFile & f, const QwenConfig & c, double gb_free) {
+    const MtpHead hd = resolve_mtp_head(path, f, c, "");
+    const bool mtp = c.has_mtp || !hd.path.empty();
+    const size_t fr = (size_t) (gb_free * 1e9);
+    printf("  fit (estimate: the engine's own formula, g9-server with one slot, %.2f GB free): MTP head %s\n", gb_free,
+           !hd.path.empty() ? hd.path.c_str() : c.has_mtp ? "built-in" : "none");
+    for (int q8 = 0; q8 < 2; ++q8)
+        for (int m = mtp ? 1 : 0; m >= 0; --m) {
+            FitPlan p = fit_qwen_est(f, c, m != 0, q8 != 0, 4, m ? hd.path : std::string(), 0, c.n_layer, true);   // g9-server, one slot: 4 checkpoints
+            p.free = fr;
+            printf("    %s KV, MTP %s: weights %.2f GB + buffers %.2f GB + KV %.1f KiB a token: most that fits --ctx %d\n",
+                   q8 ? "q8_0" : "f16 ", m ? "on " : "off", p.weights / 1e9, (p.fixed + p.per_slot) / 1e9, (p.per_token + p.per_token_all) / 1024.0,
+                   p.max_ctx(1));
+        }
+}
+
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: g9-info MODEL.gguf [--keys] [--tensors] [--layouts]\n"); return 1; }
-    bool keys = false, tens = false, lays = false;
+    if (argc < 2) { fprintf(stderr, "usage: g9-info MODEL.gguf [--keys] [--tensors] [--layouts] [--fit [GB]]\n"); return 1; }
+    bool keys = false, tens = false, lays = false, fit = false;
+    double fit_gb = 16.0 * 1.073741824 - 0.2;   // as ruby pull: the card less 0.2 GB
     for (int i = 2; i < argc; ++i) {
         keys |= !strcmp(argv[i], "--keys"); tens |= !strcmp(argv[i], "--tensors"); lays |= !strcmp(argv[i], "--layouts");
+        if (!strcmp(argv[i], "--fit")) { fit = true; if (i + 1 < argc && atof(argv[i + 1]) > 0) fit_gb = atof(argv[++i]); }
     }
     try {
         GGUFFile f;
         f.open(argv[1]);
         if (lays) { layouts(f, load_config(f)); return 0; }
         printf("%s\n  arch %s, %zu tensors, %.2f GB\n", f.path().c_str(), f.arch().c_str(), f.tensors().size(), f.file_size() / 1e9);
+        for (auto & m : f.missing_files()) printf("  not found: %s (the Qwen4 n-gram table is looked for at load: G9_PLE)\n", m.c_str());
         if (keys) for (auto & k : f.keys()) if (k.rfind("tokenizer.", 0) != 0) printf("  %s = %s\n", k.c_str(), f.describe(k).c_str());
         ModelConfig mc = load_config(f);
         printf("%s\n", mc.summary().c_str());
         std::map<std::string, std::pair<size_t, int>> hist;
-        size_t total = 0, unsup = 0;
+        size_t total = 0, unsup = 0, gap = 0;
+        const bool qwen = mc.arch == Arch::QWEN35;
         for (auto & t : f.tensors()) {
             auto & h = hist[type_name(t.type)];
             h.first += t.nbytes; h.second++; total += t.nbytes;
             const bool mat = t.n_dims >= 2;
             std::string note;
             if (mat) {
-                try { v4_layout(t.type, t.ne[0], t.ne[1], t.ne[2]); }
+                try { v4_layout(t.type, t.ne[0], t.ne[1], t.ne[2] * t.ne[3]); }
                 catch (std::exception & e) { note = e.what(); unsup += t.nbytes; }
+            }
+            // a matrix the engine uploads (not the host-side embeddings): decode and prefill kernels (model.h)
+            if (note.empty() && (qwen ? qwen35_is_mat(t, mc.qwen.qwen4) : inkling_is_mat(t)) && t.name != "per_layer_token_embd.weight" &&
+                t.name != "token_embd.weight") {
+                note = matrix_kernel_gap(t);
+                if (!note.empty()) gap += t.nbytes;
             }
             if (tens || !note.empty())
                 printf("  %-40s %-8s [%lld, %lld, %lld] %zu %s\n", t.name.c_str(), type_name(t.type), (long long) t.ne[0], (long long) t.ne[1],
@@ -103,6 +135,8 @@ int main(int argc, char ** argv) {
         printf("  types:");
         for (auto & [k, v] : hist) printf(" %s %.1f%% (%d)", k.c_str(), 100.0 * v.first / total, v.second);
         printf("\n  matrices without a v4 layout: %.3f GB\n", unsup / 1e9);
+        printf("  matrices without a decode or prefill kernel: %.3f GB%s\n", gap / 1e9, gap ? " (Qwen: the load stops, G9_LOAD_CHECK; else the first prompt fails)" : "");
+        if (fit && qwen) fit_report(argv[1], f, mc.qwen, fit_gb);
     } catch (std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

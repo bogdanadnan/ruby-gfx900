@@ -32,12 +32,17 @@ public:
 
     // throws std::runtime_error. A split model (<stem>-00001-of-0000N.gguf, split.count N): the first file; the other
     // N - 1 are opened next to it and their tensors join the table (metadata comes from the first file).
+    // A Qwen4 file 1 whose n-gram table (its only tensor in the other files) is not next to it opens without it
+    // (G9_GGUF_PARTS, default 1; 0: an error, as 2.1.2): n_missing() is then 1 and the model looks for the table itself
+    // (G9_PLE). Any other missing file is an error.
     void open(const std::string & path);
 
     const std::string & path() const { return path_; }
     const std::string & arch() const { return arch_; }
     size_t file_size() const { return size_ + extra_size_; }   // all files of a split model
     int n_files() const { return 1 + (int) extra_.size(); }
+    int64_t n_missing() const { return n_missing_; }                    // tensors of split files not found (see open)
+    const std::vector<std::string> & missing_files() const { return missing_; }
 
     // metadata; keys starting with '.' get the arch prefix ("." + "block_count" -> "qwen35.block_count")
     bool        has(const std::string & key) const;
@@ -79,8 +84,17 @@ private:
     size_t extra_size_ = 0;
     void add_tensors(gguf_context * g, ggml_context * meta, size_t size, int file, const std::string & path);
     std::unordered_map<std::string, size_t> idx_;
+    std::vector<std::string> missing_;
+    int64_t n_missing_ = 0;
 };
 
 const char * type_name(ggml_type t);
+
+// G9_LOAD_CHECK (default 1): the load-time checks of crafted or mismatched files added in 2.1.3 (n-gram table rows,
+// PLE head count, zero head counts, matrix types without a prefill kernel, MTP head shapes). 0: off, as 2.1.2.
+bool load_checks();
+
+// "blk.<i>.<...>" -> i; -1 for any other name (no digits, a sign, or no '.' after the number)
+int blk_index(const std::string & name);
 
 } // namespace g9

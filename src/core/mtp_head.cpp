@@ -19,6 +19,25 @@ static std::string mismatch(const std::string & path, const GGUFFile & f, const 
     if (ne != c.n_embd) return "n_embd " + std::to_string(ne) + ", the model has " + std::to_string(c.n_embd);
     const std::string blk = "blk." + std::to_string(c.n_layer) + ".nextn.eh_proj.weight";
     if (!m.find(blk)) return "no " + blk + " (not an MTP head for this model)";
+    if (load_checks()) {   // G9_LOAD_CHECK: each head tensor's shape as the model's own (its built-in head, else its last attention layer)
+        const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
+        int la = -1;
+        for (int i = 0; i < c.n_layer; ++i) if (!c.is_recr[i]) la = i;
+        for (auto & t : m.tensors()) {
+            if (t.name.rfind(pre, 0) != 0) continue;
+            const std::string sfx = t.name.substr(pre.size());
+            const TensorInfo * r = f.find(t.name);
+            if (!r && la >= 0) r = f.find("blk." + std::to_string(la) + "." + sfx);
+            if (!r) continue;
+            for (int d = 0; d < 4; ++d)
+                if (r->ne[d] != t.ne[d]) {
+                    char b[256];
+                    snprintf(b, sizeof b, "%s is [%lld, %lld, %lld], the model's %s is [%lld, %lld, %lld]", t.name.c_str(), (long long) t.ne[0],
+                             (long long) t.ne[1], (long long) t.ne[2], r->name.c_str(), (long long) r->ne[0], (long long) r->ne[1], (long long) r->ne[2]);
+                    return b;
+                }
+        }
+    }
     if (h) {
         h->depth = (int) m.get_int("ruby.mtp.depth", 0);
         h->gap = (float) m.get_f("ruby.mtp.gap", 0.0);

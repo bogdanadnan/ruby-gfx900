@@ -1,5 +1,6 @@
 #include "model.h"
 #include "repack.h"
+#include "gemm.h"
 #include <chrono>
 #include <cstring>
 #include <stdexcept>
@@ -141,6 +142,17 @@ const float * Weights::vec(const std::string & n) const {
     const float * v = find_vec(n);
     if (!v) throw std::runtime_error("weights: missing array " + n);
     return v;
+}
+
+std::string matrix_kernel_gap(const TensorInfo & t) {
+    const int64_t n_mat = t.ne[2] * t.ne[3];
+    const std::string ty = ggml_type_name(t.type);
+    if (!v4_supported(t.type)) return "no kernel for " + ty + " matrices";
+    if (n_mat > 1) return ggml_blck_size(t.type) > 1 ? "" : "no grouped expert kernel for " + ty + " experts";
+    if (t.name == "output.weight" || t.name == "token_embd.weight") return "";
+    if (gdn_ab_raw(t.type, t.name, t.ne[1], n_mat) != GGML_TYPE_COUNT) return "";
+    if (t.type == GGML_TYPE_Q8_0 && t.ne[1] <= 64) return "";   // pick_layout: raw rows for the fused GDN kernel
+    return dq_supported(t.type) ? "" : "decode only: the prefill has no kernel for " + ty + " matrices";
 }
 
 void embed_row(const GGUFFile & f, const TensorInfo & emb, int64_t token, float * out) {
