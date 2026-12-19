@@ -509,9 +509,7 @@ def docker_command(e, name, mdir="/models", devs=None):
         s += " -e CTX=%d" % e["ctx"]
     if e.get("kv") == "q8_0":
         s += " -e KV=q8_0"
-    m = entry_mtp(e)
-    if m != "auto":                                 # the image's default is auto
-        s += " -e MTP=%s" % m
+    s += " -e MTP=%s" % entry_mtp(e)               # printed even when auto (the image default), as in 2.1.2
     if e.get("slots", 1) > 1:
         s += " -e SLOTS=%d" % e["slots"]
     if e.get("mmproj"):
