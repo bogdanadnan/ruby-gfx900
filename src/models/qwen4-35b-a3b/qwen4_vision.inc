@@ -4,13 +4,13 @@ void Qwen35::q4_record_pool_positions(int pbase, int nt) {
     const int first = (pbase + pool - 1) / pool;
     const int count = (pbase + nt + pool - 1) / pool - first;
     if (count > 0)
-        for (int side = 0; side < (split_ ? 2 : 1); ++side) {   // layer split: both cards' tables (img_pos_ follows the card)
-            if (side) swap_side();
+        for (int sd = 0; sd < nside(); ++sd) {   // layer split: every side's table (img_pos_ follows the card)
+            go_side(sd);
             k_q4_pool_positions<<<(count + 63) / 64, 64, 0, st_>>>(
                 q4_pool_pos_.as<int4>(), first, count, pool, pbase, pos_off_,
                 reinterpret_cast<const int4 *>(img_pos_));
-            if (side) swap_side();
         }
+        go_home();
 }
 
 const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs) {
@@ -25,11 +25,11 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
     std::vector<int4> positions(n);
     for (int i = 0; i < n; ++i) positions[i] = make_int4(p, p + i / nx, p + i % nx, 0);
     if (idx_on_ && !q4_pool_pos_.p) {
-        for (int side = 0; side < (split_ ? 2 : 1); ++side) {
-            if (side) swap_side();
+        for (int sd = 0; sd < nside(); ++sd) {
+            go_side(sd);
             q4_pool_pos_.alloc((size_t) ((o_.n_ctx + c_.idx_pool - 1) / c_.idx_pool) * sizeof(int4));
-            if (side) swap_side();
         }
+        go_home();
         q4_record_pool_positions(0, n_past_);   // Position of every pool that began in the text prefix.
     }
 

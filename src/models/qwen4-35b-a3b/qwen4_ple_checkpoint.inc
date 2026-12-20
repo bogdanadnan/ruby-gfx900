@@ -9,7 +9,8 @@ void Qwen35::prepare_checkpoint() {
     }
     if (!pconv_.p || pcp_ == 0) return;
     const size_t bytes = pconv_.n / 2;
-    hipStream_t s = split_ && c_.ple_layer < split_ ? far_st() : st_;   // layer split: pconv_ lives on the far card
+    const int ps = cuts_.empty() ? home_side() : side_of_layer(c_.ple_layer);
+    hipStream_t s = ps != home_side() ? side_st(ps) : st_;   // layer split: pconv_ lives on the PLE layer's card
     G9_CK(hipMemcpyAsync(pconv_.p, pconv_.as<uint8_t>() + bytes, bytes, hipMemcpyDeviceToDevice, s));
     pcp_ = 0;
 }

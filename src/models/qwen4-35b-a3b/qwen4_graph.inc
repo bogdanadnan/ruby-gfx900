@@ -100,7 +100,7 @@ bool Qwen35::q4g_begin(int mode, int n, int row) {
     // the default paths have a graph form, the A/B ones do not
     auto is = [](const char * e, int def) { return !getenv(e) || atoi(getenv(e)) == def; };
     static const bool env_ok = q4_cols() && is("G9_GDN_COLS", 2) && is("G9_GDN_NB", 0) && is("G9_ATTN_COLS", 1);
-    if (!env_ok || split_ || dfl_ || card_shared || img_pos_ || q4_pool_pos_.p || kvq8_ || attn_old_ || !fuse_ || prof_lm || pm_ <= 0 || !rs_ko(c) || !rs_fcol(c) ||
+    if (!env_ok || !cuts_.empty() || dfl_ || card_shared || img_pos_ || q4_pool_pos_.p || kvq8_ || attn_old_ || !fuse_ || prof_lm || pm_ <= 0 || !rs_ko(c) || !rs_fcol(c) ||
         !comm_->lbuf[0] || c.n_head != 8 * c.n_head_kv || c.head_dim != 256 || c.idx_pool <= 0) return false;
     const int P = c.idx_pool, lim = c.idx_topk + P - 1, end = row + n;
     if (end > o_.n_ctx) return false;   // the plain path reports it

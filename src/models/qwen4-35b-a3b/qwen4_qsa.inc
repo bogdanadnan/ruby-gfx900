@@ -601,7 +601,7 @@ void Qwen35::qsa_init(const QwenOptions & o, size_t NB) {
     kst_.alloc(16 * 4);
     kmiss_.alloc((size_t) 2 * QG * qsa_kb_ * 4);
     G9_CK(hipHostMalloc((void **) &kflag_, 16 * 4, hipHostMallocDefault));
-    if (!split_) kvh_reset();   // layer split: reset() does it once both cards' streams and scratch exist
+    if (cuts_.empty()) kvh_reset();   // layer split: reset() does it once every side's streams and scratch exist
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!o.reader) fprintf(stderr, "qwen4: host KV: %.1f GB host RAM a slot (%d ctx), VRAM ring %d rows + %d cached blocks a layer (%.2f s)\n",
             host / 1e9, o.n_ctx, qsa_W_, qsa_S_, s);
@@ -703,7 +703,7 @@ size_t Qwen35::kvh_alloc(int n_ctx) {
     for (int il = 0; il < nl; ++il) {
         if (!kv_k_[il].n) continue;
         auto hal = [&](size_t n) {
-            void * p = kvh_block(n, split_);   // split: both cards read it
+            void * p = kvh_block(n, !cuts_.empty());   // split: every card reads it
             if (!p) throw std::runtime_error("qwen4: host KV: no host memory left for the GPU after " + std::to_string(host >> 20) + " MB: a smaller --ctx");
             host += n;
             return (uint8_t *) p;
@@ -752,12 +752,12 @@ void Qwen35::kvh_reset() {
         G9_CK(hipMemsetAsync(krev_[il].p, 0xff, krev_[il].n, s));
         G9_CK(hipMemsetAsync(kstamp_[il].p, 0xff, kstamp_[il].n, s));
     }
-    for (int side = 0; side < (split_ ? 2 : 1); ++side) {   // the scratch: each card's copy
-        if (side) swap_side();
+    for (int sd = 0; sd < nside(); ++sd) {   // the scratch: each side's copy
+        go_side(sd);
         G9_CK(hipMemsetAsync(kneed_.p, 0xff, kneed_.n, st_));
         G9_CK(hipMemsetAsync(kst_.p, 0, kst_.n, st_));
-        if (side) swap_side();
     }
+    go_home();
 }
 
 // host KV: copy the ring rows [hc_, hc_ + H) of every attention layer to host RAM once no pass rewrites them
@@ -776,7 +776,7 @@ void Qwen35::kvh_flush() {
             G9_CK(hipMemcpyAsync(hv_[il] + (size_t) hc_ * rowb, (uint8_t *) kv_v_[il].p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToHost, s));
             G9_CK(hipMemcpyAsync(hik_[il] + (size_t) hc_ * ib, (uint8_t *) ik_[il].p + r * ib, (size_t) qsa_H_ * ib, hipMemcpyDeviceToHost, s));
             if (!id) continue;
-            DevScope ds(split_ ? owner((int) il) : -1);
+            DevScope ds(owner((int) il));
             for (auto * b : {&kv_k_[il], &kv_v_[il]})   // slot s: rows W + P s ..
                 G9_CK(hipMemcpyAsync((uint8_t *) b->p + (size_t) (qsa_W_ + hc_) * rowb, (uint8_t *) b->p + r * rowb, (size_t) qsa_H_ * rowb, hipMemcpyDeviceToDevice, s));
             k_kvh_ident<<<(qsa_H_ / P + 255) / 256, 256, 0, s>>>(kmap_[il].as<int>(), krev_[il].as<int>(), hc_ / P, (hc_ + qsa_H_) / P);
@@ -797,7 +797,7 @@ void Qwen35::kvh_rewind(int n) {
     for (size_t il = 0; il < kv_k_.size(); ++il) {
         if (!hk_[il]) continue;
         hipStream_t s = lst((int) il);
-        DevScope ds(split_ ? owner((int) il) : -1);   // the kernel launches on the layer's card
+        DevScope ds(owner((int) il));   // the kernel launches on the layer's card
         // H divides W: a segment never wraps. Two segments at most (n < hn + H + LAG): a third would land on the first one's rows
         for (int r0 = hn; r0 < std::min(hc_, hn + qsa_W_); r0 += qsa_H_) {
             const size_t r = (size_t) (r0 % qsa_W_);

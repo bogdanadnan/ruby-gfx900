@@ -153,7 +153,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         };
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
         // one card only (layer split and tensor split keep the two launches: not tested with k_q4_hcf)
-        if (hf && !card_shared && nt == 1 && m == 3 && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+        if (hf && !card_shared && nt == 1 && m == 3 && cuts_.empty() && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
             if (hcw >= 1 && inject && Wd.L.n_rg == 5) {
                 run_w(1, 0, HcCs{});
                 hinj_p_ ^= 1;
@@ -191,7 +191,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 }
                 fprintf(stderr, "hcf-ts dev %d, %llu calls (us: min/mean/max over blocks):%s\n", ts_dev_, h[7], l.c_str());
             }
-        } else if (const bool fnk = nt <= q4_hc_fn() && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5;
+        } else if (const bool fnk = nt <= q4_hc_fn() && inject && !card_shared && cuts_.empty() && (!comm_ || rs_) && Wd.L.n_rg == 5;
                    q4_cols() && nt > 1 && m == 3 && q4_hc_b() && (nt <= 8 || (nt <= 16 && fnk) || (nt <= NMAX && fnk && q4_hc_x() && q4_hc_cs() >= 4 && nt >= q4_hc_cs() && rs_ && comm_))) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             // (2 .. 8 columns; 9 .. NMAX: k_hcfn only, else the C-column launches below)
@@ -503,8 +503,8 @@ void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
     const QwenConfig & c = c_;
     const int HW = c.hcw(), HN = (c.ple_conv - 1) * c.ple_ngram;
     float * h = pconv_.as<float>();
-    const bool home = split_ && !far_;   // the PLE layer's buffers are on the far card
-    go_far();
+    const bool home = side_ == home_side();
+    go_side(cuts_.empty() ? home_side() : side_of_layer(c.ple_layer));   // the PLE layer's buffers are on its side
     k_ple_hist<<<(HW + 255) / 256, 256, 0, st_>>>(h + (size_t) pcp_ * HN * HW, pn_.as<float>() + (size_t) col * HW, a, HW, HN, h + (size_t) (pcp_ ^ 1) * HN * HW);
     if (home) go_home();
     pcp_ ^= 1;
@@ -549,7 +549,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
     // columns of R and of the blocks' outputs. So each exchange of a partial output carries the other card's columns one way and its own the
     // other (half of the bytes: TsComm::sum_own, k_ffm), and R's halves cross once before the final mixer. The same sums, bit for bit.
     static const bool own_on = !getenv("G9_HC_OWN") || atoi(getenv("G9_HC_OWN")) != 0;
-    const bool own = own_on && mode == 1 && rs_ && comm_ && comm_->lbuf[0] && !dfl_ && !split_ && !card_shared && q4_hc_cs() >= 4 && nt >= q4_hc_cs() &&
+    const bool own = own_on && mode == 1 && rs_ && comm_ && comm_->lbuf[0] && !dfl_ && cuts_.empty() && !card_shared && q4_hc_cs() >= 4 && nt >= q4_hc_cs() &&
                      nt <= std::min(q4_hc_fn(), q4_hc_x() ? (int) NMAX : 16) && q4_cols() && q4_hc_b() && q4_hc_fuse() && q4_hc_dm() == 3 && !getenv("G9_HC_SLOW") &&
                      rs_ko(c) && c.ple_layer >= 0;
     struct Own { bool & f; ~Own() { f = false; } } own_end{hc_own_};
@@ -567,7 +567,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
         if (g_q4_ple_due && (il == 1 || il == c.ple_layer)) want();
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
         if (own && il >= c.ple_layer) hc_own_ = true;   // no combine is pending at ple_layer: R is whole there
-        if (split_ && il == split_) {   // the combine first (as for PLE), then the hc residual crosses
+        if (!cuts_.empty() && il == cuts_[side_]) {   // the combine first (as for PLE), then the hc residual crosses
             if (pend) hc_post(nt);
             pend = nullptr;
             hop(hres_, (size_t) nt * HW * 4);
@@ -894,7 +894,7 @@ const DevMat * Qwen35::q4_qkvz_mat(int il) {
     static const bool on = !getenv("G9_QKVZ") || atoi(getenv("G9_QKVZ")) != 0;
     const QwenConfig & c = c_;
     if (!on || !c.qwen4 || !fuse_) return nullptr;   // the unfused GDN path reads z_
-    const DevMat * Wm = (split_ && il < split_ ? wf_ : w_).find_mat(L(il, "attn_qkv_gate.weight"));   // layer split: the far card's layers in wf_
+    const DevMat * Wm = Wof(il).find_mat(L(il, "attn_qkv_gate.weight"));   // layer split: the layer's side's weights
     const int64_t C = c.conv_dim();
     if (!Wm || !Wm->quant() || Wm->L.row || Wm->L.n_mat != 1 || Wm->L.K != c.n_embd || Wm->L.N != C + c.ssm_inner || C % 64 ||
         qkv_.n < (size_t) Wm->L.N * 4 || mv_splits(*Wm) != 1) return nullptr;

@@ -2393,6 +2393,30 @@ void Qwen35::set_n_past(int n) {
     if (kvh_) kvh_rewind(n);
 }
 
+// G9_SPLIT=d0,d1[,d2...][:K0,K1...]: the cards of the layer split, and the cuts (the first layer of sides 1 .. n-1)
+static std::vector<int> split_devices(const char * sp, std::vector<int> & cuts) {
+    cuts.clear();
+    const char * colon = strchr(sp, ':');
+    const std::string ds(sp, colon ? (size_t) (colon - sp) : strlen(sp));
+    auto nums = [&](const std::string & t) {
+        std::vector<int> v;
+        size_t p = 0;
+        for (;;) {
+            const size_t q = t.find(',', p);
+            const std::string tok = t.substr(p, q == std::string::npos ? std::string::npos : q - p);
+            if (tok.empty() || tok.find_first_not_of("0123456789") != std::string::npos)
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": not a list of numbers");
+            v.push_back(std::stoi(tok));
+            if (q == std::string::npos) break;
+            p = q + 1;
+        }
+        return v;
+    };
+    std::vector<int> dev = nums(ds);
+    if (colon && colon[1]) cuts = nums(std::string(colon + 1));
+    return dev;
+}
+
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
@@ -2427,14 +2451,33 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     g_ac_mul = rs_ ? 2 : 1;
     const QwenConfig & c = c_;
     if (const char * sp = getenv("G9_SPLIT"); sp && *sp && !comm_) {
-        int a = -1, b = -1, k = 0, nd = 0;
+        int nd = 0;
         G9_CK(hipGetDeviceCount(&nd));
-        if (sscanf(sp, "%d,%d:%d", &a, &b, &k) != 3 || a == b || a < 0 || b < 0 || a >= nd || b >= nd || k < 1 || k >= c.n_layer)
-            throw std::runtime_error("G9_SPLIT=far,home:K (two cards, the first layer on home: 1 .. n_layer - 1)");
-        if (c.qwen4 && c.ple_layer >= k) throw std::runtime_error("split: K must be past the PLE layer " + std::to_string(c.ple_layer));
-        split_ = k; dev_far_ = a; dev_home_ = b;
-        G9_CK(hipSetDevice(b));
-        fprintf(stderr, "g9: layer split: layers 0-%d on card %d, %d-%d and the head on card %d\n", k - 1, a, k, c.n_layer - 1, b);
+        std::vector<int> cut;
+        sdev_ = split_devices(sp, cut);
+        const int ns = (int) sdev_.size();
+        if (ns < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two cards (G9_SPLIT=d0,d1[,d2...]:K0[,K1...])");
+        for (int i = 0; i < ns; ++i) {
+            if (sdev_[i] < 0 || sdev_[i] >= nd)
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(sdev_[i]) + " (" + std::to_string(nd) + " visible)");
+            for (int j = 0; j < i; ++j)
+                if (sdev_[i] == sdev_[j]) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(sdev_[i]) + " twice");
+        }
+        if ((int) cut.size() != ns - 1)
+            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(ns) + " cards need " + std::to_string(ns - 1) +
+                                     " cut(s): G9_SPLIT=d0,d1[,d2...]:K0[,K1...]");
+        for (int i = 0; i < (int) cut.size(); ++i) {
+            if (cut[i] < 1 || cut[i] >= c.n_layer || (i && cut[i] <= cut[i - 1]))
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": the cuts must rise within 1 .. n_layer - 1");
+            if (c.qwen4 && c.ple_layer >= cut[i]) throw std::runtime_error("split: K must be past the PLE layer " + std::to_string(c.ple_layer));
+        }
+        cuts_ = cut;
+        side_ = home_side();
+        G9_CK(hipSetDevice(sdev_.back()));
+        fprintf(stderr, "g9: layer split: %d cards:", ns);
+        for (int i = 0; i < ns; ++i)
+            fprintf(stderr, " layers %d-%d on card %d%s", i ? cuts_[i - 1] : 0, (i < ns - 1 ? cuts_[i] : c.n_layer) - 1, sdev_[i],
+                    i == ns - 1 ? " (and the head)\n" : ",");
     }
     if (o.reader) st_ = stream_own_queue(0);
     else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
@@ -2477,7 +2520,12 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     auto is_mat = [&](const TensorInfo & t) { return qwen35_is_mat(t, c.qwen4); };
-    auto far_layer = [&](const TensorInfo & t) { return split_ && t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < split_; };
+    // the side of a tensor of the file: its layer's side; a global tensor (not blk.) is the home side's
+    auto tensor_side = [&](const TensorInfo & t) -> int {
+        if (cuts_.empty()) return 0;
+        if (t.name.rfind("blk.", 0) != 0) return home_side();
+        return side_of_layer(std::stoi(t.name.substr(4)));
+    };
     std::function<TensorSlice(const TensorInfo &)> cut;
     if (comm_) cut = [&](const TensorInfo & t) { return rs_ ? rs_slice(c0, t) : ts_slice(c0, t); };
     // G9_LOAD_CHECK: a matrix of a type with no decode or prefill kernel is an error now, not at the first prompt
@@ -2505,20 +2553,23 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                 const int b = slice_index(std::stoi(t.name.substr(4)));
                 if (b < 0 || ((!o.load_mtp || ext_head) && b >= n_trunk)) return true;   // ext_head: --mtp-file replaces the built-in head
             }
-            return far_layer(t);
+            return tensor_side(t) != home_side();
         }, true, cut, ts_rank_);
-    if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
+    wsides_.resize(home_side());
+    for (int s = 0; s < home_side(); ++s) {
+        DevScope d(sdev_[s]);
+        wsides_[s].load(f, is_mat, [&](const TensorInfo & t) { return tensor_side(t) != s; });
+    }
     lm9_load(o.share);
-    for (int d : {dev_far_, -1}) {
-        if (d >= 0 && !split_) continue;
-        DevScope ds(d);
+    for (int s = cuts_.empty() ? -1 : 0; s < (cuts_.empty() ? 0 : nside()); ++s) {
+        DevScope ds(s < 0 ? -1 : sdev_[s]);
         const int sig = c.qwen4 ? 1 : 0;
         G9_CK(hipMemcpyToSymbol(HIP_SYMBOL(g9_gdn_sig), &sig, sizeof(int)));
     }
     if (c.qwen4) {
         for (int il = 0; il < c.n_layer; ++il) {   // merged GDN tensors -> the names layer_gdn* read (row views, no copy)
             if (!c.is_recr[il]) continue;
-            Weights & W = split_ && il < split_ ? wf_ : w_;
+            Weights & W = Wof(il);
             W.add_row_view(L(il, "attn_qkv_gate.weight"), L(il, "attn_qkv.weight"), 0, c.conv_dim());
             W.add_row_view(L(il, "attn_qkv_gate.weight"), L(il, "attn_gate.weight"), c.conv_dim(), c.ssm_inner);
             W.add_row_view(L(il, "ssm_beta_alpha.weight"), L(il, "ssm_beta.weight"), 0, c.ssm_v_heads);
@@ -2573,7 +2624,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     if (kvq8_ && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8)) throw std::runtime_error("qwen35: q8_0 KV needs head_dim 256, gqa <= 8");
     kv_rb_ = kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
-    if (o.reader && (!o.share || split_ || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
+    if (o.reader && (!o.share || !cuts_.empty() || comm_)) throw std::runtime_error("qwen35: a reader shares another instance's weights on one card");
     const size_t kvr = o.reader ? 1 : qsa_kv_rows(c, o);   // a reader works on lent slots
     kv_k_.resize(nl); kv_v_.resize(nl); ssm_.resize(nl); conv_.resize(nl);
     if (drafter) {   // only blk.<n_layer> (the nextn block); embedding and LM head come from the trunk
@@ -2656,7 +2707,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         gsv_per_ = NM * (Hk * SV + H * SV + 2 * H); qkvs_per_ = NM * (c.conv_dim() + (c.qwen4 ? c.ssm_inner : 0));
         for (int il = 0; il < c.n_layer; ++il) n_recr_ += c.is_recr[il] ? 1 : 0;
         gsv_.alloc(gsv_per_ * n_recr_ * 4); qkvs_.alloc(qkvs_per_ * n_recr_ * 4);
-        nr_home_ = build_commit_table(ssm_, conv_, cl_, split_, c.n_layer);
+        cls_.resize(nside()); nrs_.assign(nside(), 0);
+        nrs_[home_side()] = build_commit_table(ssm_, conv_, cls_[home_side()], cuts_.empty() ? 0 : cuts_[home_side() - 1], c.n_layer);
     }
     mtp_on_ = (o.load_mtp && c.has_mtp) || drafter;
     if (mtp_on_) fprintf(stderr, "qwen35: MTP head: %s%s\n", drafter ? o.mtp_path.c_str() : "built-in",
@@ -2688,29 +2740,43 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             qsa_init(o, NB);   // qwen4_qsa.inc: indexer cache, selection buffers, host KV
         }
     }
-    if (split_) {
+    if (!cuts_.empty()) {
         reg_ = {&xres_[0], &xres_[1], &xn_, &q8_, &t_, &qkv_, &z_, &beta_, &alpha_, &co_, &g_, &b_, &go_, &gn_, &qg_, &kk_, &vv_, &q_,
                 &gate_, &ao_, &rsj_, &fg_, &fu_, &fh_, &scores_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &posb_,
                 &mlog_, &msel_, &myq_, &mg_, &mu_, &mhq_, &mdn_, &msh_, &mrow_,
                 &hres_, &hxn_, &hli_, &hlo2_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_};
-        {
-            DevScope ds(dev_far_);
-            alt_.resize(reg_.size());
-            for (size_t i = 0; i < reg_.size(); ++i) if (reg_[i]->n) alt_[i].alloc(reg_[i]->n);
-            G9_CK(hipStreamCreateWithFlags(&alt_st_, hipStreamNonBlocking));
-            if (pm_ > 0) alt_gemm_ = std::make_unique<Gemm>(alt_st_);
-            G9_CK(hipEventCreateWithFlags(&ev_far_, hipEventDisableTiming));
+        const int ns = nside();
+        sides_.resize(ns);
+        for (int s = 0; s < ns; ++s) sides_[s].reg.resize(reg_.size());
+        ev_out_.assign(ns, nullptr); ev_in_.assign(ns, nullptr);
+        for (int s = 0; s < ns; ++s) {   // a HIP event belongs to the device it was created on
+            DevScope ds(sdev_[s]);
+            G9_CK(hipEventCreateWithFlags(&ev_out_[s], hipEventDisableTiming));
+            G9_CK(hipEventCreateWithFlags(&ev_in_[s], hipEventDisableTiming));
         }
-        G9_CK(hipEventCreateWithFlags(&ev_home_, hipEventDisableTiming));
         G9_CK(hipHostMalloc((void **) &xfer_, NB * HW * 4, hipHostMallocDefault));
-        go_far();
-        nr_far_ = build_commit_table(ssm_, conv_, alt_cl_, 0, split_);   // the far card's gsv_ / qkvs_ are swapped in
+        // every side but the home one (the current one, whose buffers are the members): a copy of each reg_ buffer
+        for (int s = 0; s < ns - 1; ++s) {
+            DevScope ds(sdev_[s]);
+            SideRes & R = sides_[s];
+            for (size_t i = 0; i < reg_.size(); ++i) if (reg_[i]->n) R.reg[i].alloc(reg_[i]->n);
+            G9_CK(hipStreamCreateWithFlags(&R.st, hipStreamNonBlocking));
+            if (pm_ > 0) R.gemm = std::make_unique<Gemm>(R.st);
+        }
+        // every side's commit table, built with that side's gsv_ / qkvs_ swapped in (the home side's is done above)
+        for (int s = 0; s < ns - 1; ++s) {
+            go_side(s);
+            nrs_[s] = build_commit_table(ssm_, conv_, cls_[s], s ? cuts_[s - 1] : 0, cuts_[s]);
+        }
         go_home();
-        size_t fa = 0, fb = 0, t = 0;
-        { DevScope ds(dev_far_); G9_CK(hipMemGetInfo(&fa, &t)); }
-        G9_CK(hipMemGetInfo(&fb, &t));
-        fprintf(stderr, "g9: split: weights %.2f GB on card %d, %.2f GB on card %d; free %.2f / %.2f GB\n",
-                wf_.bytes() / 1e9, dev_far_, w_.bytes() / 1e9, dev_home_, fa / 1e9, fb / 1e9);
+        for (int s = 0; s < ns; ++s) {
+            size_t fr = 0, t = 0;
+            DevScope ds(sdev_[s]);
+            G9_CK(hipMemGetInfo(&fr, &t));
+            fprintf(stderr, "g9: split: side %d (card %d, layers %d-%d): weights %.2f GB, free %.2f GB%s\n", s, sdev_[s],
+                    s ? cuts_[s - 1] : 0, (s < ns - 1 ? cuts_[s] : c.n_layer) - 1, (s == home_side() ? w_.bytes() : wsides_[s].bytes()) / 1e9,
+                    fr / 1e9, s == home_side() ? " (the head)" : "");
+        }
     }
     { size_t fr = 0; G9_CK(hipMemGetInfo(&fr, &tot0)); scratch_b_ = free0 > fr ? free0 - fr : 0; }
     park_.resize(std::max(1, o.n_slots));
@@ -2719,21 +2785,23 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         auto same = [&](const std::vector<DevBuf> & a, std::vector<DevBuf> & b) {   // per layer: on the layer's card
             b.resize(a.size());
             for (size_t i = 0; i < a.size(); ++i)
-                if (a[i].n) { DevScope ds(split_ ? owner((int) i) : -1); b[i].alloc(a[i].n); G9_CK(hipMemset(b[i].p, 0, b[i].n)); }
+                if (a[i].n) { DevScope ds(owner((int) i)); b[i].alloc(a[i].n); G9_CK(hipMemset(b[i].p, 0, b[i].n)); }
         };
         same(kv_k_, S.kv_k); same(kv_v_, S.kv_v); same(ssm_, S.ssm); same(conv_, S.conv);
         S.hpend.alloc(hpend_.n); G9_CK(hipMemset(S.hpend.p, 0, S.hpend.n));
         if (c.qwen4) {   // per-sequence PLE history and indexer cache (images: pool_pos is allocated on the slot's first image)
-            if (pconv_.n) { DevScope ds(split_ ? owner(c.ple_layer) : -1); S.pconv.alloc(pconv_.n); G9_CK(hipMemset(S.pconv.p, 0, S.pconv.n)); }
+            if (pconv_.n) { DevScope ds(owner(c.ple_layer)); S.pconv.alloc(pconv_.n); G9_CK(hipMemset(S.pconv.p, 0, S.pconv.n)); }
             S.pcp = 0;
             S.ptok.assign(std::max(0, c.ple_ngram - 1), -1);
             same(ik_, S.ik); same(ip_, S.ip);
         }
         if (kvh_) { kvh_swap(S); (void) kvh_alloc(o.n_ctx); kvh_swap(S); }   // host KV: each slot its own rows and cache tables
-        if (split_) {   // each card's layers in its own table, with that card's scratch
-            build_commit_table(S.ssm, S.conv, S.cl, split_, c.n_layer);
-            go_far(); build_commit_table(S.ssm, S.conv, S.alt_cl, 0, split_); go_home();
-        } else build_commit_table(S.ssm, S.conv, S.cl);
+        S.cls.resize(nside()); S.pool_pos.resize(nside());
+        for (int sd = 0; sd < nside(); ++sd) {   // each side's layers in its own table, with that side's scratch
+            go_side(sd);
+            build_commit_table(S.ssm, S.conv, S.cls[sd], sd ? cuts_[sd - 1] : 0, sd < nside() - 1 ? cuts_[sd] : c.n_layer);
+        }
+        go_home();
     }
     if (kvh_ && !o.reader) kvh_report();
     if (!o.dflash_path.empty()) dfl_init(o.share ? o.share->dfl_.get() : nullptr);
@@ -2769,14 +2837,19 @@ int Qwen35::build_commit_table(const std::vector<DevBuf> & ssm, const std::vecto
     return (int) tab.size();
 }
 
-void Qwen35::swap_side() {
-    far_ = !far_;
-    G9_CK(hipSetDevice(far_ ? dev_far_ : dev_home_));
-    std::swap(st_, alt_st_);
-    std::swap(gemm_, alt_gemm_);
-    std::swap(q4_pool_pos_, q4_pool_pos_alt_);
-    std::swap(m9_, m9_alt_);
-    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], alt_[i]);
+// make side s current: exchange the active side's buffers (the members: stream, GEMM, m9 scratch, pool positions and
+// every reg_ buffer) with side s's, and its device
+void Qwen35::go_side(int s) {
+    if (s == side_) return;
+    SideRes & out = sides_[side_], &in = sides_[s];
+    out.st = st_; out.gemm = std::move(gemm_);
+    std::swap(q4_pool_pos_, out.pool_pos); std::swap(m9_, out.m9);
+    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], out.reg[i]);
+    st_ = in.st; gemm_ = std::move(in.gemm);
+    std::swap(q4_pool_pos_, in.pool_pos); std::swap(m9_, in.m9);
+    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], in.reg[i]);
+    side_ = s;
+    G9_CK(hipSetDevice(sdev_[s]));
     q8_src_ = nullptr;
     if (img_pos_) img_pos_ = (const int *) posb_.p;   // an image chunk: this card's copy of its positions
 }
@@ -2784,32 +2857,35 @@ void Qwen35::swap_side() {
 // an image chunk's per-row positions (4 ints a row) into posb_; on a layer split into both cards' posb_ (swap_side
 // re-points img_pos_ at the active card's copy)
 void Qwen35::set_img_pos(const void * host, size_t bytes) {
-    for (int side = 0; side < (split_ ? 2 : 1); ++side) {
-        if (side) swap_side();
+    for (int sd = 0; sd < nside(); ++sd) {
+        go_side(sd);
         if (!posb_.p) posb_.alloc((size_t) 16 * std::max(NMAX, pm_));
         G9_CK(hipMemcpyAsync(posb_.p, host, bytes, hipMemcpyHostToDevice, st_));
-        if (side) swap_side();
     }
+    go_home();
     img_pos_ = (const int *) posb_.p;
 }
 
 void Qwen35::hop(DevBuf & b, size_t bytes) {
-    G9_CK(hipStreamWaitEvent(st_, ev_home_, 0));   // the last hop's upload has read xfer_
+    const int next = side_ + 1;
+    if (next >= nside()) throw std::runtime_error("qwen35: hop past the last side (" + std::to_string(nside()) + ")");
+    G9_CK(hipStreamWaitEvent(st_, ev_in_[side_], 0));   // the last hop's upload into this side has read xfer_
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
-    G9_CK(hipEventRecord(ev_far_, st_));
-    swap_side();
-    G9_CK(hipStreamWaitEvent(st_, ev_far_, 0));
+    G9_CK(hipEventRecord(ev_out_[side_], st_));
+    go_side(next);
+    G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
+    if (b.n < bytes) throw std::runtime_error("qwen35: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
-    G9_CK(hipEventRecord(ev_home_, st_));
+    G9_CK(hipEventRecord(ev_in_[side_], st_));
 }
 
 void Qwen35::hop_x(const float * pend, int nt) {
-    if (pend) norm_q8(pend, Vv(L(split_ - 1, "post_attention_norm.weight")), nt);   // only its add is kept (x += pend)
+    if (pend) norm_q8(pend, Vv(L(cuts_[side_] - 1, "post_attention_norm.weight")), nt);   // only its add is kept (x += pend)
     hop(xres_[cur_], (size_t) nt * c_.n_embd * 4);
 }
 
 void Qwen35::zero_state(std::vector<DevBuf> & v) {
-    if (!split_) { for (auto & b : v) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_)); return; }
+    if (cuts_.empty()) { for (auto & b : v) if (b.p) G9_CK(hipMemsetAsync(b.p, 0, b.n, st_)); return; }
     // G9_SPLIT_ZSYNC (audit2-split finding 5, default 1): hipMemset runs on the null stream, which does not wait for the
     // non-blocking streams: drain both cards first (reset() already did; bench_depth did not)
     static const bool zsync = !getenv("G9_SPLIT_ZSYNC") || atoi(getenv("G9_SPLIT_ZSYNC")) != 0;
@@ -2823,35 +2899,36 @@ void Qwen35::use_slot(int s) {
     if (s < 0 || s >= (int) park_.size()) throw std::runtime_error("qwen35: no slot " + std::to_string(s));
     if (s == slot_) return;
     if (last_n_) throw std::runtime_error("qwen35: use_slot between forward_n and commit");
-    if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);   // park and fetch in the home card's order
     swap_state(park_[slot_]);   // park the current slot
     swap_state(park_[s]);       // bring s in
-    if (far_) std::swap(q4_pool_pos_, q4_pool_pos_alt_);
     slot_ = s;
 }
 
 void Qwen35::swap_state(SlotState & S) {
         std::swap(kv_k_, S.kv_k); std::swap(kv_v_, S.kv_v); std::swap(ssm_, S.ssm); std::swap(conv_, S.conv);
-        std::swap(hpend_, S.hpend); std::swap(cl_, S.cl); std::swap(n_past_, S.n_past); std::swap(pos_off_, S.pos_off);
-        std::swap(alt_cl_, S.alt_cl);
+        std::swap(hpend_, S.hpend); std::swap(n_past_, S.n_past); std::swap(pos_off_, S.pos_off);
+        if (S.cls.size() != cls_.size()) { S.cls.resize(cls_.size()); S.pool_pos.resize(cls_.size()); }
+        for (size_t sd = 0; sd < cls_.size(); ++sd) {
+            std::swap(cls_[sd], S.cls[sd]);
+            std::swap((int) sd == side_ ? q4_pool_pos_ : sides_[sd].pool_pos, S.pool_pos[sd]);
+        }
         std::swap(pconv_, S.pconv); std::swap(pcp_, S.pcp); std::swap(ptok_, S.ptok); std::swap(ik_, S.ik); std::swap(ip_, S.ip);
-        std::swap(q4_pool_pos_, S.pool_pos); std::swap(q4_pool_pos_alt_, S.pool_pos_alt);
         if (kvh_) kvh_swap(S);
         std::swap(dst_, S.dst);
 }
 
 void Qwen35::lend(int s, Qwen35 & r) {
-    if (s == slot_ || s < 0 || s >= (int) park_.size() || last_n_ || split_ || ts_ || comm_ || !r.o_.reader) throw std::runtime_error("qwen35: lend");
+    if (s == slot_ || s < 0 || s >= (int) park_.size() || last_n_ || !cuts_.empty() || ts_ || comm_ || !r.o_.reader) throw std::runtime_error("qwen35: lend");
     SlotState & S = park_[s];
-    std::swap(S.cl, r.cl_);     // the commit table names an instance's forward_n buffers: r keeps its own
+    std::swap(S.cls[0], r.cls_[0]);     // the commit table names an instance's forward_n buffers: r keeps its own
     r.swap_state(S);
-    r.build_commit_table(r.ssm_, r.conv_, r.cl_);
+    r.build_commit_table(r.ssm_, r.conv_, r.cls_[0]);
     r.kstep_ = kstep_; r.last_n_ = 0; r.q8_src_ = nullptr;
 }
 
 void Qwen35::take_back(int s, Qwen35 & r) {
     SlotState & S = park_[s];
-    std::swap(S.cl, r.cl_);
+    std::swap(S.cls[0], r.cls_[0]);
     r.swap_state(S);
     kstep_ = std::max(kstep_, r.kstep_);   // the lent slot's block stamps stay in the past
 }
@@ -2873,13 +2950,13 @@ void Qwen35::set_cus(int n) {
 
 const DevMat & Qwen35::M(const std::string & n) const {
     if (const DevMat * p = w_.find_mat(n)) return *p;
-    if (split_) if (const DevMat * p = wf_.find_mat(n)) return *p;
+    for (const Weights & wf : wsides_) if (const DevMat * p = wf.find_mat(n)) return *p;
     if (mf_) if (const DevMat * p = mw_.find_mat(n)) return *p;
     return w_.mat(n);
 }
 const float * Qwen35::Vv(const std::string & n) const {
     if (const float * p = w_.find_vec(n)) return p;
-    if (split_) if (const float * p = wf_.find_vec(n)) return p;
+    for (const Weights & wf : wsides_) if (const float * p = wf.find_vec(n)) return p;
     if (mf_) if (const float * p = mw_.find_vec(n)) return p;
     return w_.vec(n);
 }
@@ -2896,11 +2973,20 @@ Qwen35::~Qwen35() {
         ts_->peer.reset();
         G9_CK(hipSetDevice(ts_dev_));
     } else if (comm_) G9_CK(hipSetDevice(ts_dev_));
-    if (split_) {
+    if (!cuts_.empty()) {
         go_home();
-        if (alt_st_) { (void) hipStreamSynchronize(alt_st_); }
-        { DevScope ds(dev_far_); alt_gemm_.reset(); if (alt_st_) (void) hipStreamDestroy(alt_st_); if (ev_far_) (void) hipEventDestroy(ev_far_); }
-        if (ev_home_) (void) hipEventDestroy(ev_home_);
+        for (int s = 0; s < nside(); ++s) {
+            if (s == side_) continue;   // the active side's stream is st_ (destroyed below)
+            DevScope ds(sdev_[s]);
+            if (sides_[s].st) (void) hipStreamSynchronize(sides_[s].st);
+            sides_[s].gemm.reset();
+            if (sides_[s].st) (void) hipStreamDestroy(sides_[s].st);
+        }
+        for (int s = 0; s < nside(); ++s) {
+            DevScope ds(sdev_[s]);
+            if (ev_out_[s]) (void) hipEventDestroy(ev_out_[s]);
+            if (ev_in_[s]) (void) hipEventDestroy(ev_in_[s]);
+        }
         if (xfer_) (void) hipHostFree(xfer_);
     }
     if (tk_host_) (void) hipHostFree(tk_host_);
@@ -2920,12 +3006,12 @@ Qwen35::~Qwen35() {
 
 void Qwen35::reset() {
     if (ts_fan()) { ts_run([](Qwen35 & r) { r.reset(); }); return; }
-    if (split_) { G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(alt_st_)); }
+    if (!cuts_.empty()) sync_both();
     zero_state(ssm_);
     zero_state(conv_);
     if (hpend_.p) G9_CK(hipMemsetAsync(hpend_.p, 0, hpend_.n, st_));
     if (pconv_.p) {   // qwen4 PLE conv history: zeros (upstream's empty recurrent row)
-        if (split_) { DevScope ds(owner(c_.ple_layer)); G9_CK(hipMemset(pconv_.p, 0, pconv_.n)); }
+        if (!cuts_.empty()) { DevScope ds(owner(c_.ple_layer)); G9_CK(hipMemset(pconv_.p, 0, pconv_.n)); }
         else G9_CK(hipMemsetAsync(pconv_.p, 0, pconv_.n, st_));
     }
     pcp_ = 0;
@@ -3512,7 +3598,7 @@ void Qwen35::layer_moe(int il, int nt) {
         static const int mdev_env = getenv("G9_MOE_DEV") ? (atoi(getenv("G9_MOE_DEV")) != 0) : -1;
         // row split: the cards' rows meet only when the SwiGLU halves or the output halves are joined; with the down cut by columns
         // (fcol) each card sums its own rows into whole outputs, so k_moe_group's own (atomic) row order is fine
-        const bool mdev = (!rs || fcol) && (mdev_env >= 0 ? mdev_env != 0 : split_ != 0 || fcol);
+        const bool mdev = (!rs || fcol) && (mdev_env >= 0 ? mdev_env != 0 : !cuts_.empty() || fcol);
         auto mmq_it = [&](int j, const int * it, int n, const void * y, int64_t ys, float * out, int64_t os) {
             if (pk[j]) mmqk_pk_items(*Wm[j], it, n, y, ys, out, os, st_);
             else mv_mmq_items(*Wm[j], it, n, y, ys, out, os, st_);
@@ -3779,7 +3865,7 @@ void Qwen35::pf_yield(bool in_chunk) {
     if (comm_) { if (!in_chunk) pf_split_edge(); return; }   // a split: no yield_fn (both ranks' chunks run in step)
     if (!yield_fn) return;
     if (!in_chunk) { yield_fn(false); return; }
-    if (split_ || img_pos_ || !yield_want || !yield_want()) return;
+    if (!cuts_.empty() || img_pos_ || !yield_want || !yield_want()) return;
     const size_t R = std::max<int>(NMAX, BMAX), E = c_.n_embd, HW = h_width();
     DevBuf * live[5] = {&t_, c_.qwen4 ? &hres_ : &xres_[0], c_.qwen4 ? &hinj_ : &xres_[1], c_.qwen4 && pn_.n ? &pn_ : nullptr, dfl_ ? &dtap_ : nullptr};
     const size_t need[5] = {R * E * 4, R * HW * 4, c_.qwen4 ? 2 * R * c_.hc * 4 : R * E * 4, R * HW * 4, dfl_ ? R * DFlash2::TW * 4 : 0};
@@ -3874,7 +3960,7 @@ const float * Qwen35::prefill(const int32_t * toks, int n, bool mtp_pairs, float
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
             if (il) pf_yield(true);
-            if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
+            if (!cuts_.empty() && il == cuts_[side_]) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
             if (c.is_recr[il]) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
             ts_sum(t_.as<float>(), (size_t) P * E);
@@ -3956,7 +4042,7 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
         int pos4[4] = {0, 0, 0, 0};   // unused: img_pos_ gives every row's positions
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {
-            if (split_ && il == split_) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
+            if (!cuts_.empty() && il == cuts_[side_]) { hop_x(pend, P); pend = nullptr; gemm_->begin(); }
             norm_q8(pend, Vv(L(il, "attn_norm.weight")), P);
             if (c.is_recr[il]) layer_gdn_pf(il, P); else layer_attn(il, pos4, P, n_past_);
             ts_sum(t_.as<float>(), (size_t) P * E);
@@ -4003,7 +4089,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     auto body = [&]() {
     const float * pend = nullptr;   // residual not yet added (the last FFN output): fused into the next norm
     for (int il = 0; il < c.n_layer; ++il) {
-        if (split_ && il == split_) { hop_x(pend, 1); pend = nullptr; }
+        if (!cuts_.empty() && il == cuts_[side_]) { hop_x(pend, 1); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")));
         if (c.is_recr[il]) layer_gdn(il); else layer_attn(il, pos4, 1, n_past_);
         ts_sum(t_.as<float>(), E);
@@ -4039,7 +4125,7 @@ const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int 
     struct Cols { int & m; int v; Cols(int & m_, int nv) : m(m_), v(m_) { m = nv; } ~Cols() { m = v; } } cols(mv_cols_, BMAX);
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
-        if (split_ && il == split_) { hop_x(pend, B); pend = nullptr; }
+        if (!cuts_.empty() && il == cuts_[side_]) { hop_x(pend, B); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), B);
         if (c.is_recr[il]) layer_gdn_b(il, slots, B); else layer_attn_b(il, slots, B);
         ts_sum(t_.as<float>(), (size_t) B * E);
@@ -4128,7 +4214,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     int pos4[4] = {pp0, pp0, pp0, pp0};
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
-        if (split_ && il == split_) { hop_x(pend, n); pend = nullptr; }
+        if (!cuts_.empty() && il == cuts_[side_]) { hop_x(pend, n); pend = nullptr; }
         norm_q8(pend, Vv(L(il, "attn_norm.weight")), n);
         if (c.is_recr[il]) layer_gdn_n(il, n); else layer_attn(il, pos4, n, n_past_);
         ts_sum(t_.as<float>(), (size_t) n * E);
@@ -4159,11 +4245,12 @@ std::vector<StateRegion> Qwen35::state_regions() {
     std::vector<StateRegion> r;
     for (int il = 0; il < c_.n_layer; ++il)
         if (c_.is_recr[il]) {   // layer split: the far card's layers are copied on its stream (host checkpoints, no peer copy)
-            hipStream_t s = split_ && il < split_ ? far_st() : nullptr;
+            const int ls = cuts_.empty() ? 0 : side_of_layer(il);
+            hipStream_t s = !cuts_.empty() && ls != home_side() ? side_st(ls) : nullptr;
             r.push_back({ssm_[il].p, ssm_[il].n, s}); r.push_back({conv_[il].p, conv_[il].n, s});
         }
     r.push_back({hpend_.p, hpend_.n});
-    if (pconv_.p) r.push_back({pconv_.p, pconv_.n, split_ && c_.ple_layer < split_ ? far_st() : nullptr});   // prepare_checkpoint() canonicalizes the active half
+    if (pconv_.p) { const int ps = cuts_.empty() ? home_side() : side_of_layer(c_.ple_layer); r.push_back({pconv_.p, pconv_.n, ps != home_side() ? side_st(ps) : nullptr}); }   // prepare_checkpoint() canonicalizes the active half
     if (ts_)
         for (StateRegion x : ts_->peer->state_regions()) { x.s = ts_->peer->st_; r.push_back(x); }
     return r;
@@ -4171,7 +4258,7 @@ std::vector<StateRegion> Qwen35::state_regions() {
 
 std::vector<StateRegion> Qwen35::seq_regions(int n) {
     std::vector<StateRegion> r;
-    if (kvh_ || split_ || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
+    if (kvh_ || !cuts_.empty() || ts_ || q4_pool_pos_.p || n < 0 || n > o_.n_ctx) return r;
     const size_t kb = (size_t) n * c_.n_head_kv * kv_rb_;
     for (size_t il = 0; il < kv_k_.size(); ++il)
         if (kv_k_[il].p) { r.push_back({kv_k_[il].p, kb}); r.push_back({kv_v_[il].p, kb}); }
@@ -4201,7 +4288,7 @@ void Qwen35::commit_col(int s, int col, int a) {
         cl.alloc(tab.size() * sizeof(GdnCommitL));
         G9_CK(hipMemcpy(cl.p, tab.data(), cl.n, hipMemcpyHostToDevice));
     }
-    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr_home_), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
+    k_gdn_commit<128><<<dim3(c.ssm_v_heads, nrs_[side_]), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
         (int64_t) c.conv_dim() * (c.ssm_conv - 1), n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_);
     if (c.ple_layer >= 0) ple_commit(vtoks_.data() + col, a, col);
     dfl_feed(col, a, n_past_);
@@ -4219,8 +4306,9 @@ void Qwen35::commit(int a) {
             k_gdn_commit<128><<<dim3(c.ssm_v_heads, nr), 512, 0, st_>>>((const GdnCommitL *) cl.p, a, c.conv_dim(), c.ssm_conv, c.key_dim(),
                 half, n_past_ & 1, (n_past_ + a) & 1, c.ssm_k_heads, c.ssm_v_heads, qst_ > 0 ? qst_ : (int64_t) c.conv_dim());
     };
-    if (split_) { go_far(); run(alt_cl_, nr_far_); go_home(); }
-    run(cl_, nr_home_);
+    for (int sd = 0; sd < nside() - 1; ++sd) { go_side(sd); run(cls_[sd], nrs_[sd]); }
+    go_home();
+    run(cls_[home_side()], nrs_[home_side()]);
     if (c.qwen4 && c.ple_layer >= 0) ple_commit(fwd_toks_.data(), a);
     dfl_feed(0, a, n_past_);
     n_past_ += a;
@@ -4380,7 +4468,7 @@ void Qwen35::mtp_upload(const float * rows, int n) {
     const size_t bytes = (size_t) n * c_.n_embd * 4;
     // Large Qwen4 prefill uploads from a pageable vector can leave USERPTR ranges
     // that stall unrelated decode work during compaction. Reuse the split prefill ring.
-    if (n <= NMAX || (!split_ && !c_.qwen4)) {
+    if (n <= NMAX || (cuts_.empty() && !c_.qwen4)) {
         G9_CK(hipMemcpyAsync(mtpe_.p, up_rows(rows, n), bytes, hipMemcpyHostToDevice, st_));
         return;
     }

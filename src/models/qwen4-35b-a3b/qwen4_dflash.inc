@@ -5,7 +5,7 @@ Qwen35::SlotState::~SlotState() = default;
 
 void Qwen35::dfl_init(const DFlash2 * share) {
     const QwenConfig & c = c_;
-    if (!c.qwen4 || split_ || (comm_ && !rs_)) throw std::runtime_error("dflash2: Qwen4-35B-A3B on one card or the row split only (not with G9_SPLIT / G9_TSPLIT)");
+    if (!c.qwen4 || !cuts_.empty() || (comm_ && !rs_)) throw std::runtime_error("dflash2: Qwen4-35B-A3B on one card or the row split only (not with G9_SPLIT / G9_TSPLIT)");
     if (c.n_embd != DFlash2::E || c.n_layer <= 36) throw std::runtime_error("dflash2: the drafter is for Qwen4-35B-A3B");
     dfl_ = std::make_unique<DFlash2>(o_.dflash_path, c.n_vocab, st_, share);
     dtap_.alloc((size_t) std::max<int>(std::max<int>(NMAX, BMAX), pm_) * DFlash2::TW * 4);

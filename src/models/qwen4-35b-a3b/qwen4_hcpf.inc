@@ -61,7 +61,7 @@ __global__ void __launch_bounds__(256) k_hcp_mix(const __half * __restrict__ xn,
 bool Qwen35::hcp_on(int nt) {
     static const bool on = !getenv("G9_HC_PF") || atoi(getenv("G9_HC_PF")) != 0;
     const QwenConfig & c = c_;
-    if (!on || !rs_ || !comm_ || !comm_->lbuf[0] || dfl_ || split_ || !gemm_ || nt / 2 <= mv_cols_ || c.n_embd % 1024 || c.n_embd > 4096) return false;
+    if (!on || !rs_ || !comm_ || !comm_->lbuf[0] || dfl_ || !cuts_.empty() || !gemm_ || nt / 2 <= mv_cols_ || c.n_embd % 1024 || c.n_embd > 4096) return false;
     const DevMat & Wd = M(L(0, "hc_attn_down_inject.weight")), & Wu = M(L(0, "hc_attn_up.weight"));
     return dq_supported(Wd.L.type) && dq_supported(Wu.L.type) && Wd.L.K % 32 == 0 && Wu.L.K % 32 == 0 && !Gemm::int8_path(Wd) && !Gemm::int8_path(Wu);
 }

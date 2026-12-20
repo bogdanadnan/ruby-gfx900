@@ -227,7 +227,7 @@ void Qwen35::rsg_alloc() {
 bool Qwen35::rsg_head(int il, float * zp) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
-    if (!rsg_.p || !rs_ || !comm_ || split_ || !c.qwen4 || H != RSG_H || SV != 128 || c.ssm_conv != 4 || il < 0 || il >= c.n_layer_all) return false;
+    if (!rsg_.p || !rs_ || !comm_ || !cuts_.empty() || !c.qwen4 || H != RSG_H || SV != 128 || c.ssm_conv != 4 || il < 0 || il >= c.n_layer_all) return false;
     static const bool gpf = !getenv("G9_GDN_PF") || atoi(getenv("G9_GDN_PF")) != 0;
     if (!gpf) return false;   // G9_GDN_PF=0 asks for k_gdn_head's late state loads
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));

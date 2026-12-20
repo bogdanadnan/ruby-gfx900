@@ -91,7 +91,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
         if (il == c.ple_layer) { if (pend) hc_post(B); pend = nullptr; ple_apply(B, slots); }
-        if (split_ && il == split_) {   // the combine first, then the hc residual crosses (as q4_body)
+        if (!cuts_.empty() && il == cuts_[side_]) {   // the combine first, then the hc residual crosses (as q4_body)
             if (pend) hc_post(B);
             pend = nullptr;
             hop(hres_, (size_t) B * HW * 4);
@@ -120,7 +120,7 @@ const float * Qwen35::q4_decode_batch(const int * slots, const int32_t * toks, i
 
 bool Qwen35::can_verify_batch(int S, int C) const {
     static const bool on = !getenv("G9_MTP_BATCH") || atoi(getenv("G9_MTP_BATCH")) != 0;
-    return on && c_.qwen4 && mtp_on_ && S * C <= VMAX && !split_ && !ts_ && !comm_ && (!kvh_ || qsa_S_ >= C * qsa_kb_);
+    return on && c_.qwen4 && mtp_on_ && S * C <= VMAX && cuts_.empty() && !ts_ && !comm_ && (!kvh_ || qsa_S_ >= C * qsa_kb_);
 }
 
 // decode_batch's pass with C columns a slot: every per-column launch takes row n_past + i of its slot (the KV and indexer
