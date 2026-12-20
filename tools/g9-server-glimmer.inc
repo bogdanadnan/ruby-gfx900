@@ -98,6 +98,10 @@ public:
             fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB, up to %d drafts a cycle, taps %d/%d/%d/%d/%d)\n",
                     dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4]);
         }
+        live_.n_ctx.store(n_ctx_, std::memory_order_relaxed);
+        live_.speculative.store(dft_ != nullptr, std::memory_order_relaxed);
+        live_.processing.store(false, std::memory_order_relaxed);
+        live_.n_prompt_cache.store(0, std::memory_order_relaxed);
         warmup();
     }
     // G9_WARMUP (default 1): a dummy prompt of a chunk + 40 tokens, a verify pass and (DFlash-2) one draft, then reset
@@ -126,6 +130,27 @@ public:
     int n_slots() const override { return 1; }
     int n_embd() const override { return mc_.glim.n_embd; }
     bool has_drafter() const { return dft_ != nullptr; }
+    json slots_json(int id_offset = 0) const override {
+        const bool proc = live_.processing.load(std::memory_order_acquire);
+        const int pt = live_.n_prompt_tokens.load(std::memory_order_relaxed);
+        const int pc = live_.n_prompt_cache.load(std::memory_order_relaxed);
+        const int pp = live_.n_prompt_processed.load(std::memory_order_relaxed);
+        const int nd = live_.n_decoded.load(std::memory_order_relaxed);
+        const int mt = live_.max_tokens.load(std::memory_order_relaxed);
+        const int rem = (proc && mt > 0) ? std::max(0, mt - nd) : -1;
+        return json::array({json{
+            {"id", id_offset},
+            {"id_task", proc ? live_.id_task.load(std::memory_order_relaxed) : 0},
+            {"n_ctx", live_.n_ctx.load(std::memory_order_relaxed)},
+            {"speculative", live_.speculative.load(std::memory_order_relaxed)},
+            {"is_processing", proc},
+            {"n_prompt_tokens", proc ? pt : 0},
+            {"n_prompt_tokens_cache", pc},
+            {"n_prompt_tokens_processed", proc ? pp : 0},
+            {"params", {{"n_predict", mt}}},
+            {"next_token", json::array({json{{"n_decoded", proc ? nd : 0}, {"n_remain", rem}}})},
+        }});
+    }
 
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
@@ -183,6 +208,25 @@ public:
             out.img_rows += im.nx;
             out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
         }
+        const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+        live_.id_task.store(g_live_seq_.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        live_.n_prompt_tokens.store(N, std::memory_order_relaxed);
+        live_.n_prompt_cache.store((int) L, std::memory_order_relaxed);
+        live_.n_prompt_processed.store(0, std::memory_order_relaxed);
+        live_.n_decoded.store(0, std::memory_order_relaxed);
+        live_.max_tokens.store(max_new, std::memory_order_relaxed);
+        live_.processing.store(true, std::memory_order_release);
+        g_pf.begin(0, N - (int) L, (int) L);
+        struct LiveGuard {
+            LiveSlot & ls;
+            const std::vector<int32_t> & cur;
+            bool pf_open = true;
+            ~LiveGuard() {
+                if (pf_open) g_pf.end(0);
+                ls.n_prompt_cache.store((int) cur.size(), std::memory_order_relaxed);
+                ls.processing.store(false, std::memory_order_release);
+            }
+        } live_guard{live_, cur_, true};
         try {
             // T[a .. e) into the state, committed, in chunks; a chunk with image rows goes in as embedding rows
             std::vector<float> rows;
@@ -206,10 +250,14 @@ public:
                     } else m.prefill(&T[a], n);
                     cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
                     a += n;
+                    live_.n_prompt_processed.store(std::max(0, a - (int) L), std::memory_order_relaxed);
+                    g_pf.mark(0, a);
                     if (a < e && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
                 }
             };
             feed((int) L, N);
+            live_guard.pf_open = false;
+            g_pf.end(0);
             cur_imgs_ = req;
             ix_.extend(cur_);
 
@@ -234,7 +282,6 @@ public:
             smp.accept(pend);
             const auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
-            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
             size_t maxstop = 0;
             for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
             out.finish = "length";
@@ -243,6 +290,7 @@ public:
                 if (glimmer_end(y)) { out.finish = "stop"; return false; }
                 out.text += tx->piece(y, true);   // <|start|>, <|message|>, <|eom|> are the parser's delimiters
                 ++out.n_gen;
+                live_.n_decoded.store(out.n_gen, std::memory_order_relaxed);
                 for (auto & s : r.stop) {
                     if (s.empty()) continue;
                     const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
@@ -365,6 +413,7 @@ private:
     LookupIndex ix_;                // cur_, for lookup drafts
     GlLookGate gate_;               // lookup vs DFlash-2
     int n_ctx_, dev_ = 0;
+    LiveSlot live_;
     std::mutex mu_;
 };
 
