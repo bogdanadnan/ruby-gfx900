@@ -86,7 +86,7 @@ if (G9_GFX900)
 endif()
 find_package(hip REQUIRED)
 find_package(rocblas REQUIRED)   # prefill GEMM (gemm.hip)
-target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX)
+target_link_libraries(g9core PUBLIC ggml-base ggml llama hip::host roc::rocblas OpenMP::OpenMP_CXX omp)   # omp: mv_gfx900.hip is clang -fopenmp (libomp); OpenMP::OpenMP_CXX is gcc libgomp
 
 # text side (tokenizer, templates, sampler) needs llama-common
 add_library(g9text STATIC src/text/text.cpp src/text/vision.cpp src/text/video.cpp)
