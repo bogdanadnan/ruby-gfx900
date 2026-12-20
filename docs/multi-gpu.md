@@ -27,6 +27,19 @@ docker run ... -e G9_SPLIT=1,0:22 ...       # or say where: layers 0-21 on card 
   `G9_SPLIT_PIPE=0` turns that off. Prefill of long prompts also keeps both cards busy.
 - No peer-to-peer copies between the cards: state goes through host memory, so it works on boards where one card has a
   small (16 GB) BAR.
+- More than two cards: `G9_SPLIT=d0,d1[,d2...][:K0,K1...]`, a side a card, the cuts the first layer of sides 1 .. n-1.
+- **Hybrid, a pair of dies a side:** `G9_SPLIT=d0,d1;e0,e1[:K0,...]` takes the two dies of one board as one side: each
+  side splits every matrix by its rows (the row split's scheme: half the expert rows, half the attention and GDN
+  heads, the head) and the layer ranges are split between the pairs. Qwen4-35B-A3B UD-Q4_K_XL on four pairs of V340
+  dies (8.6 GB a die, 24.7 GB of weights + the 11.5 GB n-gram table in host RAM): 86-88 tok/s decode and 183 tok/s
+  prefill against 62-63 tok/s for the same model on the four dies layer-split. The row split sums `attn_output` /
+  `ssm_out` halves (`G9_RS_KO`, the Qwen4 default), so replies are close to one card's, not byte-identical.
+- The row split's MoE kernels (`k_ffn`, `k_ffm`) synchronise with a grid barrier over all `RS_G = 64` work-groups, so
+  every work-group must be resident: 128 VGPRs allow one 512-work-item work-group a CU. A 56-CU Vega 10 die (Radeon
+  Pro V340) launches 56 blocks, and below 64 blocks the MoE runs `k_ffn` (grid-independent) instead of `k_ffm`
+  (whose block pairs cover the 32 row groups two each). `G9_RS_FFM` overrides the choice. The three block numbers of
+  a card are printed once at load. `tools/g9-rsffn-fixture.cpp` measures one MoE launch alone (grid, columns, both
+  kernels): 64.9 us (k_ffn) / 89.7 us (k_ffm) at 56 blocks, c=1.
 
 Measured on two MI50 32 GB, 2026-12-09, same session, cool cards, current power cap. Qwen4-35B-A3B UD-Q4_K_XL:
 

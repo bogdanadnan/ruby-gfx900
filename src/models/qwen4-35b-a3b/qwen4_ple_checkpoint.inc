@@ -3,7 +3,7 @@
 void Qwen35::prepare_checkpoint() {
     if (ts_fan()) { ts_run([](Qwen35 & r) { r.prepare_checkpoint(); }); return; }
     if (ts_ && ts_->met) {   // G9_SPLIT_CANCEL's split_edge: rank 1 waits at a chunk's start inside the fanned prefill, its thread idle
-        G9_CK(hipSetDevice(ts_->comm.dev[1]));
+        G9_CK(hipSetDevice(sdev_peer_[side_]));
         ts_->peer->prepare_checkpoint();
         G9_CK(hipSetDevice(ts_dev_));
     }

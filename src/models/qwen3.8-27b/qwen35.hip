@@ -2338,8 +2338,10 @@ bool Qwen35::ts_fan() const { return ts_ && !ts_->inside; }
 template <class F> auto Qwen35::ts_run(F f) {
     TsGroup & g = *ts_;
     G9_CK(hipSetDevice(ts_dev_));   // the caller may be a new thread
+    TsComm * k = comm_;
     struct Join {
         TsGroup & g;
+        TsComm * k;
         int uncaught = std::uncaught_exceptions();
         ~Join() {
             std::exception_ptr e = g.worker->wait();
@@ -2348,9 +2350,9 @@ template <class F> auto Qwen35::ts_run(F f) {
                 try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: tensor split: card 2: %s\n", x.what()); }
                 abort();
             }
-            g.comm.check();
+            k->check();
         }
-    } join{g};
+    } join{g, k};
     g.inside = true;
     Qwen35 * p = g.peer.get();
     // G9_SPLIT_CANCEL: a rank that leaves its call by a throw closes the prefill handshake, so the other never waits for it
@@ -2360,10 +2362,9 @@ template <class F> auto Qwen35::ts_run(F f) {
         int uncaught = std::uncaught_exceptions();
         ~Close() { if (std::uncaught_exceptions() > uncaught) a.store(TsComm::PF_CLOSED, std::memory_order_release); }
     };
-    g.comm.pf_reset();   // rank 1 is idle: the last call's Join waited for it
-    TsComm * k = &g.comm;
+    k->pf_reset();   // rank 1 is idle: the last call's Join waited for it
     g.worker->post([f, p, k] { Close c{k->pf_arr}; f(*p); });
-    Close c{g.comm.pf_dec};
+    Close c{k->pf_dec};
     return f(*this);
 }
 
@@ -2393,8 +2394,9 @@ void Qwen35::set_n_past(int n) {
     if (kvh_) kvh_rewind(n);
 }
 
-// G9_SPLIT=d0,d1[,d2...][:K0,K1...]: the cards of the layer split, and the cuts (the first layer of sides 1 .. n-1)
-static std::vector<int> split_devices(const char * sp, std::vector<int> & cuts) {
+// G9_SPLIT=d0[,d1];e0[,e1][:K0,K1...]: the sides of the layer split - one card a side, or a pair (row split inside the
+// side) - and the cuts (the first layer of sides 1 .. n-1)
+static std::vector<std::vector<int>> split_sides(const char * sp, std::vector<int> & cuts) {
     cuts.clear();
     const char * colon = strchr(sp, ':');
     const std::string ds(sp, colon ? (size_t) (colon - sp) : strlen(sp));
@@ -2412,23 +2414,64 @@ static std::vector<int> split_devices(const char * sp, std::vector<int> & cuts) 
         }
         return v;
     };
-    std::vector<int> dev = nums(ds);
     if (colon && colon[1]) cuts = nums(std::string(colon + 1));
-    return dev;
+    std::vector<std::vector<int>> sides;
+    size_t p = 0;
+    for (;;) {
+        const size_t q = ds.find(';', p);
+        sides.push_back(nums(ds.substr(p, q == std::string::npos ? std::string::npos : q - p)));
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    return sides;
 }
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
     const char * tse = getenv("G9_TSPLIT"), * rse = getenv("G9_RSPLIT");
+    // ---- the sides of the layer split: one card each, or a pair each (the hybrid: row split inside the side)
+    const char * sp = getenv("G9_SPLIT");
+    std::vector<std::vector<int>> sides;
+    std::vector<int> scut;
+    bool hybrid = false;
+    if (sp && *sp) {
+        sides = split_sides(sp, scut);
+        const size_t w = sides[0].size();
+        if (w > 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a side is one card (d) or a pair (d0,d1)");
+        for (const auto & d : sides)
+            if (d.size() != w) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": every side must have the same number of cards");
+        hybrid = w == 2;
+    }
     if (rse && *rse) {
         if (tse && *tse) throw std::runtime_error("G9_RSPLIT and G9_TSPLIT exclude each other");
+        if (hybrid) throw std::runtime_error("G9_SPLIT with card pairs (the hybrid) and G9_RSPLIT exclude each other");
         if (!c0.qwen4 && (c0.moe || !getenv("G9_RSPLIT_DENSE"))) throw std::runtime_error("row split (G9_RSPLIT): Qwen4 only");   // G9_RSPLIT_DENSE: Qwen3.8-27B, unfinished (long prompts and speed untested)
         rs_ = true; tse = rse;
     }
     if (peer_of) {
-        comm_ = peer_of->comm; ts_rank_ = peer_of->rank; ts_dev_ = peer_of->dev; rs_ = peer_of->rs;
+        comm_ = peer_of->comm; ts_rank_ = peer_of->rank; ts_dev_ = peer_of->dev; rs_ = peer_of->rs; comms_all_ = peer_of->comms;
         G9_CK(hipSetDevice(ts_dev_));
+    } else if (hybrid) {
+        if (tse && *tse) throw std::runtime_error("G9_SPLIT with card pairs (the hybrid) and G9_TSPLIT / G9_RSPLIT exclude each other");
+        if (!c0.qwen4) throw std::runtime_error("G9_SPLIT with card pairs (the hybrid): Qwen4 only");
+        if (!o.mtp_path.empty()) throw std::runtime_error("the hybrid (G9_SPLIT card pairs): a separate drafter file is not supported yet");
+        int nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        std::vector<int> seen;
+        for (const auto & d : sides)
+            for (int x : d) {
+                if (x < 0 || x >= nd) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(x) + " (" + std::to_string(nd) + " visible)");
+                if (std::find(seen.begin(), seen.end(), x) != seen.end())
+                    throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(x) + " twice");
+                seen.push_back(x);
+            }
+        rs_ = true;
+        ts_ = std::make_unique<TsGroup>(sides, rs_);
+        comms_all_ = &ts_->comms;
+        ts_rank_ = 0; ts_dev_ = sides[0][0]; comm_ = ts_->comms[0].get();
+        fprintf(stderr, "g9: hybrid: %d sides, a row-split pair each:", (int) sides.size());
+        for (size_t i = 0; i < sides.size(); ++i) fprintf(stderr, " (%d,%d)%s", sides[i][0], sides[i][1], i + 1 == sides.size() ? "\n" : "");
     } else if (tse && *tse) {
         int a = -1, b = -1, nd = 0;
         G9_CK(hipGetDeviceCount(&nd));
@@ -2443,42 +2486,47 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             throw std::runtime_error("tensor split (G9_TSPLIT) is not supported on Qwen4 in this version; for two cards, "
                                      "including two 16 GB cards, use the layer split: G9_SPLIT=1,0 (docs/multi-gpu.md)");
         ts_ = std::make_unique<TsGroup>(a, b, rs_);
-        comm_ = &ts_->comm; ts_rank_ = 0; ts_dev_ = a;
+        comms_all_ = &ts_->comms;
+        comm_ = ts_->comms[0].get(); ts_rank_ = 0; ts_dev_ = a;
         if (rs_) fprintf(stderr, "g9: row split: half of the heads and of every %s rows on card %d, half on card %d, the rest on both\n", c0.moe ? "expert's" : "feed-forward matrix's", a, b);
         else fprintf(stderr, "g9: tensor split: half of every layer on card %d and half on card %d\n", a, b);
     }
     if (comm_) c_ = rs_ ? rs_config(c0) : ts_config(c0);
     g_ac_mul = rs_ ? 2 : 1;
     const QwenConfig & c = c_;
-    if (const char * sp = getenv("G9_SPLIT"); sp && *sp && !comm_) {
-        int nd = 0;
-        G9_CK(hipGetDeviceCount(&nd));
-        std::vector<int> cut;
-        sdev_ = split_devices(sp, cut);
-        const int ns = (int) sdev_.size();
-        if (ns < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two cards (G9_SPLIT=d0,d1[,d2...]:K0[,K1...])");
+    if (!sides.empty()) {
+        const int ns = (int) sides.size();
+        if (ns < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two sides");
+        sdev_.resize(ns); sdev_peer_.assign(ns, -1);
         for (int i = 0; i < ns; ++i) {
-            if (sdev_[i] < 0 || sdev_[i] >= nd)
-                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(sdev_[i]) + " (" + std::to_string(nd) + " visible)");
-            for (int j = 0; j < i; ++j)
-                if (sdev_[i] == sdev_[j]) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(sdev_[i]) + " twice");
+            sdev_[i] = sides[i][ts_rank_];
+            if (hybrid) sdev_peer_[i] = sides[i][1 - ts_rank_];
         }
-        if ((int) cut.size() != ns - 1)
-            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(ns) + " cards need " + std::to_string(ns - 1) +
-                                     " cut(s): G9_SPLIT=d0,d1[,d2...]:K0[,K1...]");
-        for (int i = 0; i < (int) cut.size(); ++i) {
-            if (cut[i] < 1 || cut[i] >= c.n_layer || (i && cut[i] <= cut[i - 1]))
-                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": the cuts must rise within 1 .. n_layer - 1");
-            if (c.qwen4 && c.ple_layer >= cut[i]) throw std::runtime_error("split: K must be past the PLE layer " + std::to_string(c.ple_layer));
-        }
-        cuts_ = cut;
-        side_ = home_side();
-        G9_CK(hipSetDevice(sdev_.back()));
-        fprintf(stderr, "g9: layer split: %d cards:", ns);
         for (int i = 0; i < ns; ++i)
-            fprintf(stderr, " layers %d-%d on card %d%s", i ? cuts_[i - 1] : 0, (i < ns - 1 ? cuts_[i] : c.n_layer) - 1, sdev_[i],
-                    i == ns - 1 ? " (and the head)\n" : ",");
+            for (int j = 0; j < i; ++j)
+                if (sdev_[i] == sdev_[j] || (hybrid && (sdev_peer_[i] == sdev_[j] || sdev_[i] == sdev_peer_[j] || sdev_peer_[i] == sdev_peer_[j])))
+                    throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a card is used twice");
+        if ((int) scut.size() != ns - 1)
+            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(ns) + " sides need " + std::to_string(ns - 1) +
+                                     " cut(s): G9_SPLIT=d0,d1[,d2...]:K0[,K1...] or d0,d1;e0,e1:...");
+        for (int i = 0; i < (int) scut.size(); ++i) {
+            if (scut[i] < 1 || scut[i] >= c.n_layer || (i && scut[i] <= scut[i - 1]))
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": the cuts must rise within 1 .. n_layer - 1");
+            if (c.qwen4 && c.ple_layer >= scut[i]) throw std::runtime_error("split: K must be past the PLE layer " + std::to_string(c.ple_layer));
+        }
+        cuts_ = scut;
+        side_ = home_side();
+        ts_dev_ = sdev_[side_];
+        if (comms_all_) comm_ = (*comms_all_)[side_].get();
+        G9_CK(hipSetDevice(sdev_.back()));
+        fprintf(stderr, "g9: layer split: %d sides:", ns);
+        for (int i = 0; i < ns; ++i)
+            fprintf(stderr, " layers %d-%d on %s %d%s", i ? cuts_[i - 1] : 0, (i < ns - 1 ? cuts_[i] : c.n_layer) - 1, hybrid ? "cards" : "card",
+                    sdev_[i], i == ns - 1 ? " (and the head)\n" : ",");
+        if (hybrid)
+            for (int i = 0; i < ns; ++i) fprintf(stderr, "g9: hybrid side %d: cards %d and %d (row split)\n", i, sdev_[i], sdev_peer_[i]);
     }
+    if (comm_ && sdev_peer_.empty()) sdev_peer_.assign(1, comm_->dev[1 - ts_rank_]);   // a plain row / tensor split: one side
     if (o.reader) st_ = stream_own_queue(0);
     else G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
     fuse_ = getenv("G9_NO_FUSE") == nullptr;
@@ -2558,7 +2606,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     wsides_.resize(home_side());
     for (int s = 0; s < home_side(); ++s) {
         DevScope d(sdev_[s]);
-        wsides_[s].load(f, is_mat, [&](const TensorInfo & t) { return tensor_side(t) != s; });
+        wsides_[s].load(f, is_mat, [&](const TensorInfo & t) { return tensor_side(t) != s; }, true, cut, ts_rank_);
     }
     lm9_load(o.share);
     for (int s = cuts_.empty() ? -1 : 0; s < (cuts_.empty() ? 0 : nside()); ++s) {
@@ -2740,8 +2788,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             qsa_init(o, NB);   // qwen4_qsa.inc: indexer cache, selection buffers, host KV
         }
     }
+    if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
     if (!cuts_.empty()) {
         reg_ = {&xres_[0], &xres_[1], &xn_, &q8_, &t_, &qkv_, &z_, &beta_, &alpha_, &co_, &g_, &b_, &go_, &gn_, &qg_, &kk_, &vv_, &q_,
+                &ts_hin_, &rs_bar_,
                 &gate_, &ao_, &rsj_, &fg_, &fu_, &fh_, &scores_, &q8b_, &attn_part_, &gpf_, &gsv_, &qkvs_, &posb_,
                 &mlog_, &msel_, &myq_, &mg_, &mu_, &mhq_, &mdn_, &msh_, &mrow_,
                 &hres_, &hxn_, &hli_, &hlo2_, &hgate_, &hinj_, &kidx_, &qir_, &qiq_, &qsc_, &qsel_, &qpart_, &kneed_, &kst_, &kmiss_};
@@ -2805,9 +2855,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
     }
     if (kvh_ && !o.reader) kvh_report();
     if (!o.dflash_path.empty()) dfl_init(o.share ? o.share->dfl_.get() : nullptr);
-    if (comm_) ts_hin_.alloc((size_t) std::max<int>(NMAX, pm_) * h_width() * 4);
     if (ts_) {
-        const TsRankArg arg{comm_, 1, ts_->comm.dev[1], rs_};
+        const TsRankArg arg{comm_, 1, sdev_peer_[side_], rs_, comms_all_};
         ts_->peer.reset(new Qwen35(f, c0, o, &arg));
         Qwen35 & p = *ts_->peer;
         pm_ = p.pm_ = std::min(pm_, p.pm_);   // both ranks must cut a prompt into the same chunks
@@ -2843,12 +2892,13 @@ void Qwen35::go_side(int s) {
     if (s == side_) return;
     SideRes & out = sides_[side_], &in = sides_[s];
     out.st = st_; out.gemm = std::move(gemm_);
-    std::swap(q4_pool_pos_, out.pool_pos); std::swap(m9_, out.m9);
+    std::swap(q4_pool_pos_, out.pool_pos); std::swap(m9_, out.m9); std::swap(rs_gen_, out.gen);
     for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], out.reg[i]);
     st_ = in.st; gemm_ = std::move(in.gemm);
-    std::swap(q4_pool_pos_, in.pool_pos); std::swap(m9_, in.m9);
+    std::swap(q4_pool_pos_, in.pool_pos); std::swap(m9_, in.m9); std::swap(rs_gen_, in.gen);
     for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], in.reg[i]);
     side_ = s;
+    if (comms_all_) { comm_ = (*comms_all_)[s].get(); ts_dev_ = sdev_[s]; }
     G9_CK(hipSetDevice(sdev_[s]));
     q8_src_ = nullptr;
     if (img_pos_) img_pos_ = (const int *) posb_.p;   // an image chunk: this card's copy of its positions
@@ -2965,11 +3015,14 @@ Qwen35::~Qwen35() {
     if (q4g_ && st_) { (void) hipStreamSynchronize(st_); q4g_.reset(); }   // its graphs before their stream and buffers
     if (ts_) {
         ts_->worker.reset();
-        G9_CK(hipSetDevice(ts_->comm.dev[1]));
-        if (ts_->peer) (void) hipStreamSynchronize(ts_->peer->st_);
+        if (ts_->peer) {   // every side of the peer
+            for (int s = 0; s < ts_->peer->nside(); ++s) {
+                G9_CK(hipSetDevice(ts_->peer->sdev_.empty() ? ts_->peer->ts_dev_ : ts_->peer->sdev_[s]));
+                (void) hipStreamSynchronize(ts_->peer->side_st(s));
+            }
+        }
         G9_CK(hipSetDevice(ts_dev_));
         if (st_) (void) hipStreamSynchronize(st_);
-        G9_CK(hipSetDevice(ts_->comm.dev[1]));
         ts_->peer.reset();
         G9_CK(hipSetDevice(ts_dev_));
     } else if (comm_) G9_CK(hipSetDevice(ts_dev_));

@@ -471,12 +471,16 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
 
 // what rank 0 owns
 struct TsGroup {
-    TsComm comm;
+    // one TsComm per side of a layer split (a plain row / tensor split: one): the two ranks of a side are its dev[0], dev[1]
+    std::vector<std::unique_ptr<TsComm>> comms;
     std::unique_ptr<Qwen35> peer;
     std::unique_ptr<TsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
     bool met = false;      // G9_SPLIT_CANCEL: rank 1 waits at a prefill chunk's start (its thread queues nothing; rank 0 may use its stream)
-    TsGroup(int a, int b, bool rs) : comm(a, b, rs) {}
+    explicit TsGroup(const std::vector<std::vector<int>> & sides, bool rs) {
+        for (const auto & d : sides) comms.push_back(std::make_unique<TsComm>(d[0], d[1], rs));
+    }
+    TsGroup(int a, int b, bool rs) : TsGroup(std::vector<std::vector<int>>{{a, b}}, rs) {}
 };
 
 // the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole

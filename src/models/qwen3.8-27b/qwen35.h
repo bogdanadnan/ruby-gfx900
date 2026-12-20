@@ -195,11 +195,13 @@ public:
 
 private:
     // ---- tensor split. ts_ (rank 0 only) holds the other rank; comm_ is set on both
-    struct TsRankArg { TsComm * comm; int rank, dev; bool rs; };
+    struct TsRankArg { TsComm * comm; int rank, dev; bool rs; const std::vector<std::unique_ptr<TsComm>> * comms = nullptr; };
     Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o, const TsRankArg * peer_of);
     std::unique_ptr<TsGroup> ts_;
     TsComm * comm_ = nullptr;
     int ts_rank_ = 0, ts_dev_ = 0;
+    std::vector<int> sdev_peer_;   // the other rank's card of each side (a plain row / tensor split: one)
+    const std::vector<std::unique_ptr<TsComm>> * comms_all_ = nullptr;   // the side comms (absent: comm_ only)
     std::shared_ptr<struct PartProf> parts_;   // G9_PARTS=1 (measurement only): where a Qwen4 pass's time goes, both cards of a row split too
     void part(int kind, bool end = false);
     DevBuf rsj_;                           // row split: both cards' head outputs, joined
@@ -398,6 +400,7 @@ private:
         std::unique_ptr<Gemm> gemm;
         DevBuf pool_pos;
         Mv9Buf m9;
+        unsigned gen = 0;   // the row split: this side card's barrier generation (rs_gen_ of the active side)
     };
     std::vector<SideRes> sides_;
     float * xfer_ = nullptr;               // pinned: the residual rows of a hop
