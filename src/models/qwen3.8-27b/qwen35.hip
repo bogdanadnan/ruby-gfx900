@@ -2714,7 +2714,13 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         const size_t fixed = 2 * (2 * FW * E * 2) + (512u << 20) + (size_t) 7 * c.n_expert * c.moe_row_bytes();   // two fp16 weight slots (gate + up) + attention scores
         size_t fr = 0, tot = 0;
         G9_CK(hipMemGetInfo(&fr, &tot));
-        while (pm_ > 2 * (int) NMAX && (size_t) pm_ * (row + mrow) + fixed + (1536u << 20) > fr) pm_ /= 2;
+        // G9_PCHUNK_MIN (default 256): the chunk stops halving here. Under it the prefill GEMM gives way to the
+        // token-row path, which is 2-3x slower on a long prompt (chunk 0: 154 tok/s against 367 at 512), so the
+        // chunk is sized by the fit and G9_PCHUNK, and this shrink only guards the last case
+        static const int pm_min = std::max(2 * (int) NMAX, getenv("G9_PCHUNK_MIN") ? atoi(getenv("G9_PCHUNK_MIN")) : 256);
+        const int pm0 = pm_;
+        while (pm_ > pm_min && (size_t) pm_ * (row + mrow) + fixed + (1536u << 20) > fr) pm_ /= 2;
+        if (pm_ != pm0) fprintf(stderr, "g9: prefill chunk %d -> %d (%.1f GB free)\n", pm0, pm_, fr / 1e9);
     }
     if (pm_ > 0) gemm_ = std::make_unique<Gemm>(st_, o.reader);
     const size_t NB = std::max<size_t>(std::max<size_t>(NM, BMAX), pm_);   // rows of the token-row buffers

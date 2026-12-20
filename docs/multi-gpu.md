@@ -34,6 +34,11 @@ docker run ... -e G9_SPLIT=1,0:22 ...       # or say where: layers 0-21 on card 
   dies (8.6 GB a die, 24.7 GB of weights + the 11.5 GB n-gram table in host RAM): 86-88 tok/s decode and 183 tok/s
   prefill against 62-63 tok/s for the same model on the four dies layer-split. The row split sums `attn_output` /
   `ssm_out` halves (`G9_RS_KO`, the Qwen4 default), so replies are close to one card's, not byte-identical.
+- The fit sizes the hybrid honestly: a rank holds half the attention and GDN heads, so its KV cache and state are the
+  halved config's (the row split's buffers and KV), and the cuts are chosen by weights **plus the KV rows of the
+  context asked for** (at 256k that outweighs the weights). Qwen4-35B-A3B UD-Q4_K_XL on four V340 pairs, 8.6 GB a
+  die: --ctx 262144 needs 5.6-6.5 GB a card and passes, the most that fits is 754k; 3,067-token prefill 837 tok/s,
+  decode 87 tok/s.
 - The row split's MoE kernels (`k_ffn`, `k_ffm`) synchronise with a grid barrier over all `RS_G = 64` work-groups, so
   every work-group must be resident: 128 VGPRs allow one 512-work-item work-group a CU. A 56-CU Vega 10 die (Radeon
   Pro V340) launches 56 blocks, and below 64 blocks the MoE runs `k_ffn` (grid-independent) instead of `k_ffm`

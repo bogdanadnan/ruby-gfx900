@@ -92,7 +92,16 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
             printf("    %s KV, MTP %s: weights %.2f GB + buffers %.2f GB + KV %.1f KiB a token: most that fits --ctx %d\n",
                    q8 ? "q8_0" : "f16 ", m ? "on " : "off", p.weights / 1e9, (p.fixed + p.per_slot) / 1e9, (p.per_token + p.per_token_all) / 1024.0,
                    p.max_ctx(1));
+        }    // G9_SPLIT set: the same question for the layer split (or the hybrid: a pair of cards a side), a card assumed to
+    // have gb_free. fit_qwen_ctx prints its per-side lines (to stderr) and picks the cuts
+    if (const char * sp = getenv("G9_SPLIT"); sp && *sp) {
+        printf("  split G9_SPLIT=%s, a card assumed to have %.2f GB free (its fit lines above)\n", sp, gb_free);
+        try {
+            (void) fit_qwen_ctx(f, c, false, false, 0, "", 0, false, 1, path, gb_free);
+        } catch (const std::exception & e) {
+            printf("    does not fit: %s\n", e.what());
         }
+    }
 }
 
 int main(int argc, char ** argv) {

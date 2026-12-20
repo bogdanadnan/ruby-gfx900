@@ -44,9 +44,11 @@ FitPlan fit_qwen(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     return fit_qwen_part(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, 0, c.n_layer, true, -1);
 }
 
+static double g_fit_gb_free = 0;   // fit_qwen_ctx's gb_free: that much free on every card, read from no device (g9-info)
 FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                       int lo, int hi, bool head, int dev) {
     FitPlan p = fit_qwen_est(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, lo, hi, head);
+    if (g_fit_gb_free > 0) { p.free = p.total = (size_t) (g_fit_gb_free * 1e9); return p; }
     int prev = -1;
     if (dev >= 0) { G9_CK(hipGetDevice(&prev)); G9_CK(hipSetDevice(dev)); }
     p.free = device_free_bytes();
@@ -173,7 +175,8 @@ static std::string join_ints(const std::vector<int> & v, const char * sep) {
 }
 
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                 int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
+                 int n_ctx, bool ctx_given, int n_slots, const std::string & model_path, double gb_free) {
+    struct GbScope { double & v; double old; GbScope(double & v_, double n) : v(v_), old(v_) { v = n; } ~GbScope() { v = old; } } gbs(g_fit_gb_free, gb_free);
     const char * sp = getenv("G9_SPLIT");
     if (!sp || !*sp || (getenv("G9_TSPLIT") && *getenv("G9_TSPLIT")))
     {
@@ -276,15 +279,23 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
         if (c.moe && trunk && t.name.find("_exps.weight") != std::string::npos) return true;
         return ko && trunk && (t.name.find(".attn_output.weight") != std::string::npos || t.name.find(".ssm_out.weight") != std::string::npos);
     };
+    // the hybrid: a rank holds half the attention and GDN heads of the row split (each row of it its own KV rows and
+    // state), so its KV, state and chunk buffers are the halved config's
+    QwenConfig cr = c;
+    if (hybrid)
+        for (int * v : {&cr.n_head, &cr.n_head_kv, &cr.ssm_k_heads, &cr.ssm_v_heads, &cr.ssm_inner}) {
+            if (*v % 2) throw std::runtime_error("row split (G9_SPLIT pairs): an odd head count");
+            *v /= 2;
+        }
     auto parts = [&](const std::vector<int> & cc) {
         std::vector<FitPlan> v;
         for (int s = 0; s < ns; ++s) {
             const int lo = s ? cc[s - 1] : 0, hi = s < ns - 1 ? cc[s] : c.n_layer;
             const bool head = s == ns - 1;
-            FitPlan p = fit_qwen_part(f, c, load_mtp, kv_q8, 0, mtp_path, lo, hi, head, dev[s]);
+            FitPlan p = fit_qwen_part(f, hybrid ? cr : c, load_mtp, kv_q8, 0, mtp_path, lo, hi, head, dev[s]);
             if (hybrid) {
                 for (const TensorInfo & t : f.tensors()) if (rs_cut(t, lo, hi, head)) p.weights -= mat_bytes(t) / 2;
-                FitPlan q = fit_qwen_part(f, c, load_mtp, kv_q8, 0, mtp_path, lo, hi, head, sides[s][1]);
+                FitPlan q = fit_qwen_part(f, cr, load_mtp, kv_q8, 0, mtp_path, lo, hi, head, sides[s][1]);
                 p.free = std::min(p.free, q.free); p.total = std::min(p.total, q.total);
             }
             v.push_back(p);
@@ -299,10 +310,17 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     if ((int) cut.size() != ns - 1) {
         if (!cut.empty())
             throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(ns) + " cards need " + std::to_string(ns - 1) + " cut(s)");
-        // no cuts given: put the sides at equal weights (the fit formula's per-layer weight)
+        // no cuts given: the sides at equal cost, a layer's weights (the row split's halves deducted) plus its KV rows over
+        // the context asked for: at 256k that outweighs the weights, and attention layers are not spread evenly
+        const double kvw = ctx_given ? (double) n_ctx : 0.0;
         std::vector<double> cum(c.n_layer + 1, 0.0);
-        for (int il = 0; il < c.n_layer; ++il)
-            cum[il + 1] = cum[il] + (double) fit_qwen_part(f, c, load_mtp, kv_q8, 0, mtp_path, il, il + 1, false, dev[0]).weights;
+        for (int il = 0; il < c.n_layer; ++il) {
+            const FitPlan p1 = fit_qwen_part(f, hybrid ? cr : c, load_mtp, kv_q8, 0, mtp_path, il, il + 1, false, dev[0]);
+            double w = (double) p1.weights;
+            if (hybrid)
+                for (const TensorInfo & t : f.tensors()) if (rs_cut(t, il, il + 1, false)) w -= 0.5 * (double) mat_bytes(t);
+            cum[il + 1] = cum[il] + w + kvw * (double) p1.per_token;
+        }
         const double total = cum[c.n_layer];
         for (int s = 1; s < ns; ++s) {
             int k = cut.empty() ? k_lo : cut.back() + 1;
