@@ -241,6 +241,11 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
         fprintf(stderr, "fit: card %d (%s): weights %.1f GB + buffers %.1f GB + KV %.0f KiB a token x %d tokens: %.1f of %.1f GB free\n", d, what,
                 gb(p.weights), gb(p.fixed + (size_t) n_slots * p.per_slot), (p.per_token + p.per_token_all) / 1024.0, ctx, gb(p.need(ctx, n_slots)), gb(p.free));
     };
+    if (fit_sw("G9_FIT_SKIP", false)) {   // an experiment: load it and see what the allocator says
+        line(pp.first, a, "far", n_ctx); line(pp.second, b, "home", n_ctx);
+        fprintf(stderr, "fit: G9_FIT_SKIP: loading the layer split anyway (--ctx %d)\n", n_ctx);
+        return n_ctx;
+    }
     if (mx <= 0) {
         line(pp.first, a, "far", 0); line(pp.second, b, "home", 0);
         throw std::runtime_error(model_path + " does not fit on the two cards, not even with a tiny context: a smaller quant is needed.");
@@ -308,6 +313,11 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 }
 
 int fit_ctx(const FitPlan & p, int n_ctx, bool ctx_given, int n_slots, const std::string & model_path) {
+    if (const char * fs = getenv("G9_FIT_SKIP"); fs && atoi(fs) != 0) {   // an experiment: load it and see what the allocator says
+        fprintf(stderr, "fit: G9_FIT_SKIP: not checking %.1f GB of weights + %.1f GB of buffers against %.1f GB free\n",
+                gb(p.weights), gb(p.fixed + (size_t) n_slots * p.per_slot), gb(p.free));
+        return n_ctx;
+    }
     const int mx = p.max_ctx(n_slots);
     // what G9_CKPT_VRAM=0 would give back (the server's VRAM checkpoints), as a hint when the fit is short
     FitPlan p0 = p;
