@@ -7,6 +7,7 @@
 // Attention is dense here (n_kv <= idx_topk keys: llama.cpp's own threshold), so the lightning indexer is not run and a
 // token past idx_topk positions is refused.
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -58,7 +59,9 @@ private:
     void run_attn(int il);
     void run_gdp(int il);
     void run_ffn(int il);
-    void run_moe(int il);
+    bool run_moe(int il);            // true: the fused kernel also wrote the hyper-connection streams (hc_ffn_*)
+    bool mffn_ok(int il) const;      // the fused MoE kernel (k_nm_ffn) applies to this layer
+    bool run_moe_fused(int il);
     void mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true);
     void read_hc(int il, const char * hc, const char * norm, float * out, void * outq);
     void write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2 = nullptr);
@@ -92,6 +95,9 @@ private:
     std::vector<NmSlot> slots_;
     std::vector<std::unique_ptr<NmComm>> comms_;
     std::vector<unsigned> bar_next_;        // the fused expert kernel's barrier target, one a slot
+    int ffn_g_ = 0;                          // the fused MoE kernel's grid: the least CU count of the slots
+    uint32_t fseq_ = 0;                      // the fused MoE kernel's exchange sequence of the current layer
+    int fseq_il_ = -1, fseq_tok_ = -1;       // the (layer, position) fseq_ was taken for (both ranks share it)
     std::vector<DevBuf *> reg_;             // the current scratch, in NmSlot::reg's order
     float * xfer_ = nullptr;                // the hop's pinned stage: (nside - 1) x 3 x E floats
     float * lpin_ = nullptr;                // the logits' pinned stage (n_vocab floats)

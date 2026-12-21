@@ -16,10 +16,10 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 
 | id | status | Qwen4 | Nemochonk | plan |
 |----|--------|-------|-----------|------|
-| G1 | [~] | **1 launch a block**: `k_ffn` = router + routed experts + shared expert + their sum, both exchanges inside (`xswap`); `k_ffm` variant (an expert picked by several columns is read once), `dcol` (column-cut down), `ord` | `k_nm_experts` (up + relu^2 + down for all active experts, grid barrier) **+ 12 launches**: read_hc x2, shared up/relu/down, router fp32, latent_down, route, quantize, moe_sum, rmsnorm, latent_up, write_hc; **3 reduces** | fold the rest into a `k_nm_ffn`: router, shared expert, sums and the exchanges inside the kernel (see G2) |
-| G2 | [x] | exchange lives **inside** the fused kernels: `xswap(A, src, n, cap, seq)` - per block symmetric swap into `TsComm`'s P2P slots, `__hip_atomic_store/load(... SCOPE_SYSTEM)` with RELEASE/ACQUIRE, `__threadfence_system`, deadline | separate `k_nm_ts_sum` launch per reduce (128 a token: 3 a MoE block, 1 a GDP/attention/dense block) | part of G1: a per-block `xswap` needs the reduce sites to be inside the fused kernels |
+| G1 | [x] | **1 launch a block**: `k_ffn` = router + routed experts + shared expert + their sum, both exchanges inside (`xswap`); `k_ffm` variant (an expert picked by several columns is read once), `dcol` (column-cut down), `ord` | **1 launch a MoE block** now (`k_nm_ffn`, 8 phases, 7 grid barriers, 3 exchanges inside): reads -> shared up | router | latent down -> route + shared down -> expert up -> expert down -> weighted sum -> routed rmsnorm -> latent up + hc write. `G9_NM_NOFUSE=1` keeps the old 12-launch path | done (49.0 tok/s, KLD 0.097767) |
+| G2 | [x] | exchange lives **inside** the fused kernels: `xswap(A, src, n, cap, seq)` - per block symmetric swap into `TsComm`'s P2P slots, `__hip_atomic_store/load(... SCOPE_SYSTEM)` with RELEASE/ACQUIRE, `__threadfence_system`, deadline | `k_nm_ffn`'s `nm_xchg`: the same per-block swap on `NmComm`'s xswap planes (uncached P2P, volatile flag + `__threadfence_system`, 2 s deadline on `bar_ + 1`), 3 kinds x 2 sequence slots; a layer takes one sequence number | done |
 | G3 | [ ] | - | router is **column-split + reduced** (qwen4 mirrors it); the reduce is merged with `latent_down`'s (one 1280-float message) | mirror it (needs a BF16/one-time copy to be a win, as qwen4's `k_bf16_pack`) or keep it split |
-| G4 | [~] | fp32 router rows copied to **BF16 once per (device, layer)** (`k_bf16_pack`), half the bytes read | fp32 read every token: 6.3 MB a layer = 28 x 27 us | BF16 copy (0.4 ms) - changes the sums, needs the KLD gate |
+| G4 | [~] | fp32 router rows copied to **BF16 once per (device, layer)** (`k_bf16_pack`), half the bytes read | fp32 read every token: 6.3 MB a layer, 393 KB a row group: **the long pole of `k_nm_ffn` phase 1** (65 us vs 34 us shared-up, 17 us latent) - 8 blocks of 56 | one-time per-layer copy: BF16 (half the bytes; the router's fp32 rows are not BF16-exact -> KLD gate) or **q8_0** (104 KB a row group, reuses `bq8` + `nm_rg_mv<Q8_0>`; needs the KLD gate) |
 | G5 | [~] | column counts up to `CM` (`k_ffm`, `k_q4_router`, `mv_wide`, `mv_q8_ids2`) | decode only, one column | - (prefill is out of scope here) |
 
 ## 2. Exchange mechanism
@@ -27,7 +27,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | id | status | Qwen4 | Nemochonk | plan |
 |----|--------|-------|-----------|------|
 | G6 | [x] | `TsComm::sum` / `sum_own` (a card's own columns) / `join` (gather of two halves) / `TsComm::f16` (halves cross as fp16) / `G9_RS_DMA` (copy engine for >= 128 KiB) | `NmComm::sum` (in place, fp32, uncached P2P), 2 slots, own sequence counter, 30 s watchdog + `check()` a pass | `join` / fp16 / DMA are not needed: reduces are <= 24 KiB and fp32 |
-| G7 | [~] | flags per **block**, 2 sequence slots; the sequence counter is `TsComm::seq`, shared with the other users of the same buffers | flags per rank, `NMTS_NB = 16` blocks, 2 slots, own counter | per block flags when the exchange is inside kernels (G1) |
+| G7 | [x] | flags per **block**, 2 sequence slots; the sequence counter is `TsComm::seq`, shared with the other users of the same buffers | `NmComm`'s xswap flags: a flag a block (`NMX_FS = 16` ints apart) in each of the 3 exchange kinds x 2 sequence slots, its own counter (`xseq_next`); the host hands both ranks the same number | done |
 | G8 | [ ] | split-K partials (`mv_splits`) summed by the **same** `ts_sum` that does the cross-card sum (`T*E` rows) | `mv_splits` + a **separate** `k_nm_combine` launch (only hit by matrices with < 30 row groups) | let `NmComm::sum` take a partial count, or keep the combine (small: only `latent_down` hits both) |
 
 ## 3. What is split
@@ -68,7 +68,9 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + G15 (L1 invalidate, G = CU count) + G17 (5 launch pairs fused) | 43.2 | 0.0987 | 96.47 % |
 | + G18 (shared expert fused: up+relu^2+down one launch) | 43.1 | 0.0995 | 96.47 % |
 | + G19 (float4 reads, group-of-8 q8 store) | 44.9 | 0.0996 | 96.08 % |
-| + G20 (`moe_sum` folded into `k_nm_experts`, a third phase) | **45.1** | 0.0996 | 96.08 % |
+| + G20 (`moe_sum` folded into `k_nm_experts`, a third phase) | 45.1 | 0.0996 | 96.08 % |
+| + G1/G2 (`k_nm_ffn`: a MoE block in one launch, 3 exchanges inside) | **49.0** | 0.0978 | 96.47 % |
+| same build, layer split (10 dies), `mffn_ok` also applies there | 35.3 | 0.0992 | 96.08 % |
 
 ## 7. Progress log
 
@@ -93,7 +95,20 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   unchanged in character (sum order of the rms moved, 0.0995 -> 0.0996).
 * G20 closed: the experts weighted sum moved into `k_nm_experts` (phase 3 after a barrier); bit-identical KLD to
   the separate kernel, 44.9 -> 45.1 tok/s. Committed with the engine as 3256b42.
-* open, in order: G1/G2 (a `k_nm_ffn` with the exchanges inside: the 12 remaining launches and 3 reduces a MoE
-  block), G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps the one
-  set of live buffers, so the enqueue cannot be split), G4 (BF16 router copy), G3 (mirror the router), G8
-  (split-K partials summed by the same kernel as the cross-card sum), G14 (recorded graph, prefill).
+* G1/G2 closed: `k_nm_ffn` runs a whole MoE block in one launch (8 phases, 7 grid barriers, `G = ffn_g_`, the least
+  CU count of the slots, `G9_NM_FFN_G` caps it): the two hyper-connection reads, shared up | router | latent down
+  (a row group a block, the router/latent partials exchanged by their block), route (block 0) + shared down (the
+  rest), routed up, routed down, weighted sum + latent exchange, routed rmsnorm (block 0), latent up + exchange
+  with the shared half + the hc write. The exchanges are Qwen4's `xswap`: per-block planes in the pair's uncached
+  P2P memory (`NmComm` xswap buffers/flags, 3 kinds x 2 sequence slots, a layer one sequence number from
+  `xseq_next`), volatile flag + `__threadfence_system`, 2 s deadline into `bar_ + 1`. `G9_NM_NOFUSE=1` keeps the
+  old path; `G9_NM_NOMV=1` skips it. 45.1 -> 49.0 tok/s (mean KLD 0.0996 -> 0.0978, same top 96.47 %); layer split
+  35.1 -> 35.3 tok/s (KLD 0.0992 / 96.08 %). A block's second exchange alternates its sequence slot by giving each
+  exchange kind its own planes (a shared counter made a block that skips phase 1 reuse a slot).
+* NOMV floor (hybrid): 112 tok/s = 8.9 ms/token without matvecs, so the hybrid is still launch-bound (~900
+  launches a token at ~10-12 us of host time): the next big win is fusing the mixer blocks / the hc read and
+  write, or G13/G14.
+* open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
+  the one set of live buffers, so the enqueue cannot be split), G4 (router copy: the long pole of k_nm_ffn phase
+  1), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
+  (recorded graph, prefill), fusing the attention/GDP mixer launches.
