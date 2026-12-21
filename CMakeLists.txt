@@ -125,6 +125,7 @@ g9_tool(g9-mvtest)
 g9_tool(g9-dqtest)
 g9_tool(g9-kld llama-common)
 g9_tool(g9-gen g9text)
+g9_tool(g9-glw4-bench g9text)   # decode matvec GB/s: gl_w4_mv vs mv_q8 per tensor (G9_GL_W4 / G9_GL_W4_DEC tuning)
 g9_tool(g9-vbench g9text)   # check passes of 1 .. 8 columns: ms a pass, logits against decode()
 g9_tool(g9-inkbatch-test g9text)   # Inkling slots: decode_batch vs solo decode, batch speed
 g9_tool(g9-lab g9text)   # live kernel-swap bench (interposes hipLaunchKernel in this binary only; scripts/lab.sh)

@@ -175,7 +175,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         fflush(stdout);
         int n = 0;
         long cycles = 0, drafted = 0, accepted = 0, c_lk = 0, c_dfl = 0, a_lk = 0, a_dfl = 0;
-        double dfl_ms = 0;
+        double dfl_ms = 0, d_warm = 0;
         if (lookup || dft) {   // greedy: pending token + drafts (lookup first, else DFlash-2) through forward_n; keep the agreed ones
             std::vector<int32_t> hist(toks.begin(), toks.end());
             int32_t pend = (int32_t) (std::max_element(lg.begin(), lg.end()) - lg.begin());
@@ -211,8 +211,10 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 if (eog) break;
                 pend = ids[a];
             }
-        } else
+        } else {
+            double d_first = 0;
             for (; n < n_gen; ++n) {
+                const auto c0 = clk::now();
                 const int32_t t = smp.sample(lg.data());
                 smp.accept(t);
                 if (is_end(t)) break;
@@ -220,11 +222,17 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 fflush(stdout);
                 m.decode(t);
                 m.logits_to_host(lg.data());
+                if (n == 0) d_first = std::chrono::duration<double>(clk::now() - c0).count();   // the decode kernels load here
             }
+            d_warm = d_first;
+        }
         auto t2 = clk::now();
         const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
-        fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
+        fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)", toks.size(), tp,
                 toks.size() / tp, n, tg, n / tg);
+        if (d_warm > 0 && n > 1)   // the first token loads the decode kernels: rate of the rest
+            fprintf(stderr, " [%.1f tok/s over the last %d, the first %.2f s]", (n - 1) / (tg - d_warm), n - 1, d_warm);
+        fprintf(stderr, "\n");
         if (lookup || dft) fprintf(stderr, "spec: %ld passes, %ld drafts, %ld accepted (%.2f tokens a pass); lookup %ld passes %ld kept, "
                                    "DFlash-2 %ld passes %ld kept (%.2f ms a draft)\n", cycles, drafted, accepted, cycles ? (double) n / cycles : 0.0,
                                    c_lk, a_lk, c_dfl, a_dfl, c_dfl ? dfl_ms / c_dfl : 0.0);

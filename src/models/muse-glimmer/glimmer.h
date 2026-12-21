@@ -20,7 +20,7 @@
 //     MTP-free speculative verify: prompt lookup (g9-gen --lookup, G9_LOOKUP_STRIP in g9-server) or DFlash2 drafts.
 //
 // Wave 2A speed knobs (env, read at construction):
-//   G9_GL_W4=n (default 1)    forward_n / prefill heads / lm_head_raw of >= n columns run the Q4_K matvecs through k_gl_w4
+//   G9_GL_W4=n (default 2)    forward_n / prefill heads / lm_head_raw of >= n columns run the Q4_K matvecs through k_gl_w4
 //                             (gl_w4.{h,hip}): the weights read once for up to 16 columns, the q8_1 products in packed int16
 //                             (v_pk_mad_i16, no v_dot4 on gfx900). Exact integer dot products, the float sums grouped
 //                             differently from mv_q8's (no bug: test_dflash2 [4]), so at n = 2 a verify column's logits are
@@ -154,6 +154,10 @@ private:
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
     // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
+    // one column (decode): gl_w4 is faster than mv_q8 for the q / k / v / gate group and the lm head (measured on a V340
+    // die: 300-313 GB/s against 191-201, 181 against 76), slower for the FFN and attn_output (170 against 254-278), so
+    // those stay on mv_q8 / mv_q8_glu (tools/g9-glw4-bench.cpp)
+    bool use_w4_1(const DevMat & W) const { return w4dec_ > 0 && gl_w4_ok(W); }
     void tap(int il, int nt);
     void swa_slide(int p0, int nt);           // before a pass: keep its window in the SWA buffers
     const DevMat & M(int il, const char * n) const;
@@ -222,7 +226,7 @@ private:
     DevBuf lmq8_;                             // lm_head_raw: q8_1 rows of its input
     int lmq8_rows_ = 0;
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
-    int w4min_ = 2, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM
+    int w4min_ = 2, vgemm_ = 0, w4dec_ = 1;   // G9_GL_W4, G9_GL_VERIFY_GEMM, G9_GL_W4_DEC (gl_w4 at one column)
     DevBuf amax_;                             // argmax / top-k scratch
     int * amax_h_ = nullptr;                  // pinned
     // taps

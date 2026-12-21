@@ -394,30 +394,37 @@ static std::vector<int> gl_split_ints(const std::string & s, const char * all, c
 // G9_GL_PROF=1: per-op GPU time (a HIP event pair around each launch group; the pass end syncs and sums them).
 // Events are created per op and destroyed after the pass: only for measurement, never on a normal run.
 namespace {
-struct GlProfItem { const char * nm; hipEvent_t a, b; };
+struct GlProfItem { const char * nm; hipEvent_t a, b; int dev; };
 std::vector<GlProfItem> g_prof;
 std::map<std::string, std::pair<double, long>> g_prof_sum;
 long g_prof_n = 0;
-bool gl_prof_on() {
-    static const bool v = getenv("G9_GL_PROF") && atoi(getenv("G9_GL_PROF")) != 0;
-    return v;
+bool gl_prof_on() {   // 1: per-op events; 2: the pass wall only (no events, the same sync)
+    static const int v = getenv("G9_GL_PROF") ? atoi(getenv("G9_GL_PROF")) : 0;
+    return v != 0;
+}
+bool gl_prof_ev() {
+    static const int v = getenv("G9_GL_PROF") ? atoi(getenv("G9_GL_PROF")) : 0;
+    return v == 1;
 }
 void prof_begin(const char * nm, hipStream_t st, int rank) {
-    if (!gl_prof_on() || rank != 0) return;   // rank 0's stream only: rank 1 runs the same launches in parallel
+    if (!gl_prof_ev() || rank != 0) return;   // rank 0's stream only: rank 1 runs the same launches in parallel
     hipEvent_t a = nullptr, b = nullptr;
+    int dev = 0;
+    (void) hipGetDevice(&dev);
     (void) hipEventCreateWithFlags(&a, 0);
     (void) hipEventCreateWithFlags(&b, 0);
     (void) hipEventRecord(a, st);
-    g_prof.push_back({nm, a, b});
+    g_prof.push_back({nm, a, b, dev});
 }
 void prof_end(hipStream_t st, int rank) {
-    if (!gl_prof_on() || rank != 0 || g_prof.empty()) return;
+    if (!gl_prof_ev() || rank != 0 || g_prof.empty()) return;
     (void) hipEventRecord(g_prof.back().b, st);
 }
 void prof_pass_done(int every, double wall_ms) {
     if (!gl_prof_on()) return;
     for (const auto & it : g_prof) {
         float ms = 0.0f;
+        (void) hipSetDevice(it.dev);   // the events of a layer split live on two devices: elapsed is read on theirs
         if (hipEventElapsedTime(&ms, it.a, it.b) == hipSuccess) {
             auto & e = g_prof_sum[it.nm];
             e.first += ms;
@@ -430,6 +437,11 @@ void prof_pass_done(int every, double wall_ms) {
     if (++g_prof_n % every) return;
     double tot = 0;
     long ops = 0;
+    if (!gl_prof_ev()) {   // G9_GL_PROF=2: the wall only
+        fprintf(stderr, "[prof] %ld passes, %.2f ms a pass\n", g_prof_n, wall_ms);
+        fflush(stderr);
+        return;
+    }
     for (const auto & kv : g_prof_sum) { tot += kv.second.first; ops += kv.second.second; }
     fprintf(stderr, "[prof] %ld passes, %.2f ms a pass (kernels %.2f ms a pass, gaps %.2f ms):\n", g_prof_n, wall_ms, tot / g_prof_n,
             wall_ms - tot / g_prof_n);
@@ -449,7 +461,8 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     // fp16 GEMM products for every K (gemm.hip's gfx900 default stops at K 4096: Glimmer's 6656 / 9984 matmuls ran in fp32 at half
     // rate; pp1024 133 -> 254 tok/s, mean KLD 0.000848, 100 % same top-1 with G9_GEMM_F16=1). Before rank 1's thread starts (setenv).
     if (!peer_of && env_int("G9_GL_GEMM_F16", 1) != 0 && !getenv("G9_GEMM_F16")) setenv("G9_GEMM_F16", "1", 0);
-    w4min_ = env_int("G9_GL_W4", 1);   // 1: decode on k_gl_w4 too (measured on gfx900: the lm head 10 -> 4 ms a token, 12 % decode)
+    w4min_ = env_int("G9_GL_W4", 2);
+    w4dec_ = env_int("G9_GL_W4_DEC", 1);   // gl_w4 at one column for the q/k/v/gate group and the lm head
     vgemm_ = env_int("G9_GL_VERIFY_GEMM", 0);
     const char * tse = getenv("G9_TSPLIT");
     int b = -1;
@@ -511,7 +524,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         G9_CK(hipSetDevice(a));
         fprintf(stderr, "g9: glimmer tensor split: half of every layer on card %d and half on card %d\n", a, b);
         if (const char * e = getenv("G9_GL_W4"); e || getenv("G9_GL_VERIFY_GEMM"))
-            fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 1), env_int("G9_GL_VERIFY_GEMM", 0));
+            fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 2), env_int("G9_GL_VERIFY_GEMM", 0));
     } else if (!sides.empty()) {
         const bool hybrid = sides[0].size() == 2;   // a tensor split inside every side
         if (hybrid) {
@@ -960,7 +973,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm) {
         const DevMat * W[4] = {&Wq, &Wk, &Wv, &Wg};
         float * out[4] = {q_.as<float>(), k_.as<float>(), v_.as<float>(), g_.as<float>()};
         gemm_->run_multi(W, 4, xn_.as<float>(), E, out, nt);
-    } else if (use_w4(Wq, nt) && gl_w4_ok(Wk) && gl_w4_ok(Wv) && gl_w4_ok(Wg) && Wk.L.K == Wq.L.K && Wv.L.K == Wq.L.K && Wg.L.K == Wq.L.K) {
+    } else if ((nt == 1 ? use_w4_1(Wq) : use_w4(Wq, nt)) && gl_w4_ok(Wk) && gl_w4_ok(Wv) && gl_w4_ok(Wg) && Wk.L.K == Wq.L.K &&
+               Wv.L.K == Wq.L.K && Wg.L.K == Wq.L.K) {
         const DevMat * W[4] = {&Wq, &Wk, &Wv, &Wg};   // one launch: the four read the same activations
         float * out[4] = {q_.as<float>(), k_.as<float>(), v_.as<float>(), g_.as<float>()};
         const int64_t os[4] = {Wq.L.N, Wk.L.N, Wv.L.N, Wg.L.N};
@@ -1248,7 +1262,7 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         quantize_q8_1(d_h, lmq8_.p, E, n, st);
         hq8 = lmq8_.p;
     }
-    if (use_w4(*lm_, n)) {   // the head read once for up to 16 rows (mv_q8: 4 ROW columns a pass)
+    if (use_w4(*lm_, n) || (n == 1 && use_w4_1(*lm_))) {   // the head read once for up to 16 rows (mv_q8: 4 ROW columns a pass)
         const DevMat * w1 = lm_;
         gl_w4_mv(&w1, 1, hq8, &d_out, &ld, n, st, lmw4y_);
         return;
