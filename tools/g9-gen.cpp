@@ -91,7 +91,11 @@ int main(int argc, char ** argv) {
         else if (a == "--check-pf") check_pf_ = true;   // decode vs batched prefill logits (KLD), every prompt position
         else if (a == "--depth") depth = std::stoi(next());
         else if (a == "--pp") pp = std::stoi(next());   // bench: prefill of pp random tokens (warm-up + 2 timed runs), then exit
-        else if (a == "--kv") kv_q8 = next() == "q8_0";            // KV cache type: f16 (default) or q8_0   // bench: start at KV depth N (zero rows), tg at depth
+        else if (a == "--kv") {   // KV cache type: f16 (default) or q8_0
+            const std::string v = next();
+            if (v != "f16" && v != "q8_0") { fprintf(stderr, "g9-gen: --kv %s: the KV cache is f16 (default) or q8_0\n", v.c_str()); return 1; }
+            kv_q8 = v == "q8_0";
+        }
         else if (a == "--mtp-file") mtp_file = next();       // MTP head from another GGUF; "none": no auto-pickup (mtp_head.h)            // forward_n / commit vs decode(), logits bit for bit
         else if (a == "--dflash") dflash = next();   // Qwen4, greedy: drafts from a DFlash2 GGUF
         else if (a == "--ctx") n_ctx = std::stoi(next());
@@ -105,6 +109,10 @@ int main(int argc, char ** argv) {
         else if (a == "--min-p") sp.min_p = std::stof(next());
         else if (a == "--seed") sp.seed = (uint32_t) std::stoul(next());
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
+    }
+    if (const char * kv = getenv("G9_KV"); kv && *kv && strcmp(kv, "f16") && strcmp(kv, "q8_0")) {   // as the engine checks it
+        fprintf(stderr, "g9-gen: G9_KV=%s: the KV cache is f16 or q8_0\n", kv);
+        return 1;
     }
     Text tx(argv[1]);
     std::vector<int32_t> toks;

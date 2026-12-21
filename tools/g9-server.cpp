@@ -1,5 +1,5 @@
 // g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
-//                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
+//                 [--kv f16|q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 //                 [--video-fps F] [--video-max-frames N] [--video-dir DIR]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
 // OpenAI-compatible HTTP server on ruby: GET /health, GET /metrics, GET /v1/models, POST /v1/chat/completions (streaming SSE and
@@ -2633,7 +2633,7 @@ int main(int argc, char ** argv) {
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == '-') return g9rag::rag_main(argc, argv);   // no chat model: --embed / --rerank only
     if (argc < 2) {
         fprintf(stderr, "usage: g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D|auto] [--mtp-file F|none] [--alias NAME] [--no-think]\n"
-                        "                 [--kv q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
+                        "                 [--kv f16|q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]\n"
                         "                 [--draft-vocab N] [--mtp-gap G] [--edit-checkpoint] [--sys-checkpoint] [--chat-resume MB]\n"
                         "                 [--video-fps F] [--video-max-frames N] [--video-dir D]\n"
                         "                 [--embed EMB.gguf] [--rerank RERANK.gguf] [--embed-ctx N]\n"
@@ -2689,7 +2689,11 @@ int main(int argc, char ** argv) {
         else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
         else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
         else if (a == "--repeat-last-n") sp_def.pen_last_n = std::stoi(next());
-        else if (a == "--kv") kv_q8 = next() == "q8_0";
+        else if (a == "--kv") {
+            const std::string v = next();
+            if (v != "f16" && v != "q8_0") { fprintf(stderr, "g9-server: --kv %s: the KV cache is f16 (default) or q8_0\n", v.c_str()); return 1; }
+            kv_q8 = v == "q8_0";
+        }
         else if (a == "--slots") n_slots = std::max(1, std::stoi(next()));
         else if (a == "--batch-max") { bmax = std::max(1, std::stoi(next())); bmax_given = true; }
         else if (a == "--mmproj") {
@@ -2703,6 +2707,10 @@ int main(int argc, char ** argv) {
         else if (a == "--video-dir") video_dir = next();
         else if (rag.arg(a, next)) {}
         else { fprintf(stderr, "unknown arg %s\n", a.c_str()); return 1; }
+    }
+    if (const char * kv = getenv("G9_KV"); kv && *kv && strcmp(kv, "f16") && strcmp(kv, "q8_0")) {   // as the engine checks it
+        fprintf(stderr, "g9-server: G9_KV=%s: the KV cache is f16 or q8_0\n", kv);
+        return 1;
     }
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold

@@ -2668,7 +2668,11 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }
     }
     const int hd = c.head_dim;
-    kvq8_ = o.kv_q8 || (getenv("G9_KV") && !strcmp(getenv("G9_KV"), "q8_0"));
+    kvq8_ = o.kv_q8;
+    if (const char * kv = getenv("G9_KV"); kv && *kv) {
+        if (strcmp(kv, "f16") && strcmp(kv, "q8_0")) throw std::runtime_error(std::string("G9_KV=") + kv + ": the KV cache is f16 or q8_0");
+        kvq8_ = kvq8_ || !strcmp(kv, "q8_0");
+    }
     if (kvq8_ && (c.head_dim != 256 || c.n_head / c.n_head_kv > 8)) throw std::runtime_error("qwen35: q8_0 KV needs head_dim 256, gqa <= 8");
     kv_rb_ = kvq8_ ? 16 + c.head_dim : 2 * c.head_dim;
     const int nl = std::max(c.n_layer_all, c.n_layer + (drafter ? 1 : 0));
