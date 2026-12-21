@@ -859,8 +859,10 @@ private:
         const std::vector<int32_t> & T = j.T;
         Qwen35 & m = *m_;
         m.use_slot(s);
-        // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
-        S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
+        // penalties rule out the greedy verify only: it takes an argmax of the raw logits, which a penalty would move.
+        // The sampled verify (mode 2) draws each row with the sampler (Sampler::sample_pen on the whole row when a
+        // penalty is set), so it is the plain decode's own draw and stays exact.
+        S.mode = mtp_d_ > 0 ? (j.r.sp.temp <= 0.f ? (j.r.sp.penalties() ? 0 : 1) : !getenv("G9_NO_SMTP") ? 2 : 0) : 0;
         S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
         if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
         S.bl_ok = mtp_d_ > 0;

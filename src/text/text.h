@@ -132,6 +132,17 @@ private:
     int64_t pos_ = 0;    // the reply's token index
     int att_ = 0;        // draws at this index (a token the grammar refuses is drawn again)
     int32_t draw_ctr(const llama_token_data_array & a);
+    int32_t sample_pen(const float * logits);
+    // the fast penalised path: the penalty and the top_k in one pass over the row on the host, then the chain's
+    // top_p / min_p / temp and the draw on those k (llama's chain builds and sorts the whole n_vocab array per draw:
+    // ~4 ms on a 248k vocab, paid once per row of every sampled-MTP verify)
+    bool pen_fast_ = false;
+    int pen_n_ = 0, pen_top_k_ = 0;
+    float rep_pen_ = 1.0f, freq_pen_ = 0.0f, pres_pen_ = 0.0f;
+    std::vector<int32_t> pen_ring_, pen_cnt_, pen_seen_;
+    size_t pen_at_ = 0, pen_len_ = 0;
+    std::vector<std::pair<float, int32_t>> pen_keep_;   // the k kept so far, ascending (the worst first)
+    llama_sampler * chain_tail_ = nullptr;   // top_k / top_p / min_p / temp, no penalty step (the row has it)
 };
 
 } // namespace g9

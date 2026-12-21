@@ -283,9 +283,28 @@ Sampler::Sampler(const SamplerParams & p, int n_vocab) : n_vocab_(n_vocab) {
     cand_.resize(sizeof(llama_token_data) * n_vocab);
     k_need_ = p.temp <= 0.f ? 1 : p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
     if (getenv("G9_NO_TOPK") || pen_) k_need_ = 0;   // a penalty can drop a top-k token, so the chain needs them all
+    if (pen_ && p.temp > 0.f && p.top_k > 0) {   // sample_pen: the same numbers, without the whole-vocab chain per draw
+        pen_n_ = p.pen_last_n < 0 ? 1 << 16 : p.pen_last_n;
+        rep_pen_ = p.rep_pen; freq_pen_ = p.freq_pen; pres_pen_ = p.pres_pen; pen_top_k_ = p.top_k;
+        pen_fast_ = pen_n_ > 0;
+        if (pen_fast_) {
+            chain_tail_ = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(chain_tail_, llama_sampler_init_top_k(pen_top_k_));
+            if (p.top_p < 1.f) llama_sampler_chain_add(chain_tail_, llama_sampler_init_top_p(p.top_p, 1));
+            if (p.min_p > 0.f) llama_sampler_chain_add(chain_tail_, llama_sampler_init_min_p(p.min_p, 1));
+            llama_sampler_chain_add(chain_tail_, llama_sampler_init_temp(p.temp));
+            pen_cnt_.assign(n_vocab_, 0);
+            pen_ring_.assign(pen_n_, 0);
+            pen_keep_.reserve((size_t) pen_top_k_);
+        }
+    }
 }
 
-Sampler::~Sampler() { if (chain_) llama_sampler_free(chain_); if (gmr_) llama_sampler_free(gmr_); }
+Sampler::~Sampler() {
+    if (chain_) llama_sampler_free(chain_);
+    if (chain_tail_) llama_sampler_free(chain_tail_);
+    if (gmr_) llama_sampler_free(gmr_);
+}
 
 bool Sampler::set_tool_grammar(const Text & tx, const common_chat_params & p) {
     if (p.grammar.empty()) return false;
@@ -343,7 +362,42 @@ int Sampler::topk_allowed(const float * logits, int k, int32_t * ids, float * va
     return n;
 }
 
+// the penalised row: llama's penalties (a token the window holds: its logit scaled by the repeat penalty, then minus
+// freq * count + present), the top_k largest of it, then the chain's top_p / min_p / temp and the counter draw.
+int32_t Sampler::sample_pen(const float * logits) {
+    const int V = n_vocab_, K = std::min(pen_top_k_, V);
+    // one pass over the row: the penalty of a token the window holds (llama's penalties sampler: the logit scaled by the
+    // repeat penalty, then minus freq * count + present) and the k largest of it, kept ascending
+    auto worse = [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
+        return a.first != b.first ? a.first < b.first : a.second > b.second;   // a tie: the lower id is the better one
+    };
+    auto & keep = pen_keep_;
+    keep.clear();
+    for (int i = 0; i < V; ++i) {
+        float v = logits[i];
+        const int32_t n = pen_cnt_[i];
+        if (n > 0) v = (v <= 0.f ? v * rep_pen_ : v / rep_pen_) - ((float) n * freq_pen_ + pres_pen_);
+        const std::pair<float, int32_t> c{v, i};
+        if ((int) keep.size() < K) {
+            keep.insert(std::upper_bound(keep.begin(), keep.end(), c, worse), c);
+        } else if (!worse(c, keep[0])) {   // the worst one leaves, c takes its place in the order
+            auto it = std::upper_bound(keep.begin() + 1, keep.end(), c, worse);
+            std::copy(keep.begin() + 1, it, keep.begin());
+            *(it - 1) = c;
+        }
+    }
+    auto * cs = (llama_token_data *) cand_.data();
+    for (int i = 0; i < (int) keep.size(); ++i) {   // the chain wants them largest first
+        const auto & e = keep[keep.size() - 1 - (size_t) i];
+        cs[i] = {e.second, e.first, 0.f};
+    }
+    llama_token_data_array a{cs, keep.size(), -1, true};
+    llama_sampler_apply(chain_tail_, &a);
+    return ctr_ ? draw_ctr(a) : a.data[a.selected].id;
+}
+
 int32_t Sampler::sample(const float * logits) {
+    if (pen_fast_) return sample_pen(logits);
     auto * c = (llama_token_data *) cand_.data();
     for (int i = 0; i < n_vocab_; ++i) c[i] = {i, logits[i], 0.f};
     llama_token_data_array a{c, (size_t) n_vocab_, -1, false};
@@ -420,6 +474,16 @@ void Sampler::accept(int32_t tok) {
             try { llama_sampler_accept(gmr_, tok); }
             catch (const std::exception & e) { fprintf(stderr, "g9: tool-call grammar dropped: %s\n", e.what()); llama_sampler_free(gmr_); gmr_ = nullptr; }
         }
+    }
+    if (pen_fast_) {   // the window of llama's penalties sampler: the token in, the oldest out
+        if (pen_len_ == (size_t) pen_n_) --pen_cnt_[pen_ring_[pen_at_]];
+        else ++pen_len_;
+        pen_ring_[pen_at_] = tok;
+        pen_at_ = (pen_at_ + 1) % (size_t) pen_n_;
+        if (pen_cnt_[tok]++ == 0) pen_seen_.push_back(tok);
+        if (pen_seen_.size() > (size_t) 2 * pen_n_ + 1024)
+            pen_seen_.erase(std::remove_if(pen_seen_.begin(), pen_seen_.end(), [&](int32_t t) { return pen_cnt_[t] <= 0; }),
+                            pen_seen_.end());
     }
     llama_sampler_accept(chain_, tok);
     ++pos_;
