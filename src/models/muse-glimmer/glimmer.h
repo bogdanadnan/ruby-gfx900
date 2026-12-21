@@ -85,7 +85,8 @@ public:
     int rewind_floor(int want) const { return want <= 0 ? 0 : want >= min_rewind() ? want : 0; }
     int swa_base() const { return sbase_; }
 
-    // multi-card layer split (G9_SPLIT=d0,d1[,d2...]:K0[,K1...]): sides of consecutive layers; empty: one card
+    // multi-card layer split (G9_SPLIT=d0,d1[,d2...]:K0[,K1...], or d0,d1;e0,e1:... for a pair a side - the hybrid);
+    // empty: one card
     bool lsplit() const { return !cuts_.empty(); }
     int nside() const { return (int) cuts_.size() + 1; }
     int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
@@ -133,7 +134,8 @@ public:
     std::function<void(const float * rows, int n, int pos0)> on_tap;
 
 private:
-    struct RankArg { GlTsComm * comm; int rank, dev; };
+    // comm: the side's comm; rank 1's object (peer_of) gets the same sides and cuts, its own cards
+    struct RankArg { GlTsComm * comm; int rank, dev; const std::vector<std::unique_ptr<GlTsComm>> * comms; };
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o, const RankArg * peer_of);
     template <class F> auto ts_run(F f);
     bool ts_fan() const;
@@ -194,6 +196,8 @@ private:
     std::vector<int> cuts_, sdev_;
     int side_ = 0;
     std::vector<Weights> wsides_;             // sides 0 .. nside() - 2 (the home side's weights are w_)
+    const std::vector<std::unique_ptr<GlTsComm>> * comms_all_ = nullptr;   // the side comms (the hybrid: one a side)
+    std::vector<int> sdev_peer_;              // the other rank's card of each side (a plain tensor split: empty)
     std::vector<DevBuf *> reg_;               // the scratch buffers that go_side() exchanges
     std::vector<GlSide> sides_;
     float * xfer_ = nullptr;                  // pinned: the residual rows of a hop

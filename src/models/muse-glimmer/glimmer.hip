@@ -403,8 +403,47 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     vgemm_ = env_int("G9_GL_VERIFY_GEMM", 0);
     const char * tse = getenv("G9_TSPLIT");
     int b = -1;
+    // G9_SPLIT's sides: one card each, or a pair each (the hybrid: a tensor split inside the side). Both ranks parse it:
+    // rank 1's object (peer_of) takes the pair's other card of every side.
+    std::vector<std::vector<int>> sides;
+    if (const char * sp = getenv("G9_SPLIT"); sp && *sp) {
+        int nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        const std::string s(sp);
+        const size_t colon = s.find(':');
+        const std::string ds = colon == std::string::npos ? s : s.substr(0, colon);
+        for (size_t p0 = 0;;) {
+            const size_t q0 = ds.find(';', p0);
+            sides.push_back(gl_split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
+            if (q0 == std::string::npos) break;
+            p0 = q0 + 1;
+        }
+        const size_t w = sides[0].size();
+        if (w < 1 || w > 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a side is one card (d) or a pair (d0,d1)");
+        for (const auto & d : sides)
+            if (d.size() != w) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": every side must have the same number of cards");
+        if (sides.size() < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two sides");
+        std::vector<int> seen;
+        for (const auto & d : sides)
+            for (int v : d) {
+                if (v < 0 || v >= nd)
+                    throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(v) + " (" + std::to_string(nd) + " visible)");
+                for (int u : seen)
+                    if (u == v) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(v) + " twice");
+                seen.push_back(v);
+            }
+        if (colon != std::string::npos && colon + 1 < s.size()) cuts_ = gl_split_ints(s.substr(colon + 1), sp, "cuts");
+        if (cuts_.size() != sides.size() - 1)
+            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(sides.size()) + " sides need " +
+                                     std::to_string(sides.size() - 1) + " cut(s): G9_SPLIT=d0,d1[,d2...]:K0[,K1...]");
+        for (size_t i = 0; i < cuts_.size(); ++i)
+            if (cuts_[i] < 1 || cuts_[i] >= c0.n_layer || (i && cuts_[i] <= cuts_[i - 1]))
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": the cuts must rise within 1 .. " + std::to_string(c0.n_layer - 1));
+        if (tse && *tse) throw std::runtime_error("G9_TSPLIT and G9_SPLIT exclude each other");
+        if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) throw std::runtime_error("glimmer: no row split (G9_RSPLIT); use G9_TSPLIT or G9_SPLIT pairs");
+    }
     if (peer_of) {
-        comm_ = peer_of->comm; rank_ = peer_of->rank; dev_ = peer_of->dev;
+        comm_ = peer_of->comm; rank_ = peer_of->rank; dev_ = peer_of->dev; comms_all_ = peer_of->comms;
         G9_CK(hipSetDevice(dev_));
     } else if (tse && *tse) {
         int a = -1, nd = 0;
@@ -413,53 +452,56 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             throw std::runtime_error("G9_TSPLIT=a,b (two visible cards; a,a: both halves on one card, for testing)");
         if (const char * sp = getenv("G9_SPLIT"); sp && *sp) throw std::runtime_error("G9_TSPLIT and G9_SPLIT exclude each other");
         if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) throw std::runtime_error("glimmer: no row split (G9_RSPLIT); use G9_TSPLIT");
-        ts_ = std::make_unique<GlTsGroup>(a, b);
-        comm_ = &ts_->comm; rank_ = 0; dev_ = a;
+        ts_ = std::make_unique<GlTsGroup>(std::vector<std::pair<int, int>>{{a, b}});
+        comms_all_ = &ts_->comms;
+        comm_ = comms_all_->at(0).get(); rank_ = 0; dev_ = a;
         G9_CK(hipSetDevice(a));
         fprintf(stderr, "g9: glimmer tensor split: half of every layer on card %d and half on card %d\n", a, b);
         if (const char * e = getenv("G9_GL_W4"); e || getenv("G9_GL_VERIFY_GEMM"))
             fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 2), env_int("G9_GL_VERIFY_GEMM", 0));
-    } else if (const char * sp = getenv("G9_SPLIT"); sp && *sp) {
-        // layer split: a side is one card (the hybrid's pairs are not wired yet); the cuts come from fit_glimmer_ctx
-        int nd = 0;
-        G9_CK(hipGetDeviceCount(&nd));
-        const std::string s(sp);
-        const size_t colon = s.find(':');
-        if (s.find(';') != std::string::npos)
-            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": Muse Glimmer: one card a side (a pair of cards is not supported yet)");
-        sdev_ = gl_split_ints(colon == std::string::npos ? s : s.substr(0, colon), sp, "cards");
-        if (colon != std::string::npos && colon + 1 < s.size()) cuts_ = gl_split_ints(s.substr(colon + 1), sp, "cuts");
-        if (sdev_.size() < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two sides");
-        for (size_t i = 0; i < sdev_.size(); ++i) {
-            if (sdev_[i] < 0 || sdev_[i] >= nd)
-                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(sdev_[i]) + " (" + std::to_string(nd) + " visible)");
-            for (size_t j = 0; j < i; ++j)
-                if (sdev_[j] == sdev_[i]) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(sdev_[i]) + " twice");
+    } else if (!sides.empty()) {
+        const bool hybrid = sides[0].size() == 2;   // a tensor split inside every side
+        if (hybrid) {
+            std::vector<std::pair<int, int>> pr;
+            for (const auto & d : sides) pr.push_back({d[0], d[1]});
+            ts_ = std::make_unique<GlTsGroup>(pr);
+            comms_all_ = &ts_->comms;
+            comm_ = comms_all_->at(0).get();
         }
-        if (cuts_.size() != sdev_.size() - 1)
-            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(sdev_.size()) + " sides need " +
-                                     std::to_string(sdev_.size() - 1) + " cut(s): G9_SPLIT=d0,d1[,d2...]:K0[,K1...]");
-        for (size_t i = 0; i < cuts_.size(); ++i)
-            if (cuts_[i] < 1 || cuts_[i] >= c0.n_layer || (i && cuts_[i] <= cuts_[i - 1]))
-                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": the cuts must rise within 1 .. " + std::to_string(c0.n_layer - 1));
-        dev_ = sdev_[home_side()];
+        rank_ = 0;
+        dev_ = sides[home_side()][0];
         G9_CK(hipSetDevice(dev_));
-        fprintf(stderr, "g9: glimmer layer split:");
-        for (int i = 0; i < nside(); ++i)
-            fprintf(stderr, " layers %d-%d on card %d%s", i ? cuts_[i - 1] : 0, (i < nside() - 1 ? cuts_[i] : c0.n_layer) - 1, sdev_[i],
-                    i == home_side() ? " (the head)" : "");
+    }
+    if (!sides.empty()) {   // each side's card (this rank's) and the other rank's
+        sdev_.resize(sides.size());
+        sdev_peer_.resize(sides.size());
+        for (size_t i = 0; i < sides.size(); ++i) {
+            sdev_[i] = sides[i][rank_];
+            sdev_peer_[i] = sides[i].size() == 2 ? sides[i][1 - rank_] : -1;
+        }
+        side_ = home_side();   // the members are the home side's
+        if (peer_of) dev_ = sdev_[home_side()];
+        fprintf(stderr, "g9: glimmer %s:", comms_all_ ? "hybrid" : "layer split");
+        for (int i = 0; i < nside(); ++i) {
+            fprintf(stderr, " layers %d-%d on card %d", i ? cuts_[i - 1] : 0, (i < nside() - 1 ? cuts_[i] : c0.n_layer) - 1, sdev_[i]);
+            if (sdev_peer_[i] >= 0) fprintf(stderr, " + %d", sdev_peer_[i]);
+            if (i == home_side() && !sdev_peer_.empty()) fprintf(stderr, " (the head)");
+        }
         fprintf(stderr, "\n");
-    } else
+    } else if (!peer_of && !ts_) {
         G9_CK(hipGetDevice(&dev_));
+    }
+    if (comms_all_) comm_ = comms_all_->at(side_).get();
     if (comm_) c_ = glimmer_ts_config(c0);
     const GlimmerConfig & c = c_;
     if (o_.n_ctx < 1 || o_.n_ctx > c.n_ctx_train) throw std::runtime_error("glimmer: n_ctx " + std::to_string(o_.n_ctx) + " (1 .. " +
                                                                            std::to_string(c.n_ctx_train) + ")");
     // rank 1's half loads on the worker thread while rank 0 loads here
     if (ts_) {
-        ts_->worker = std::make_unique<GlTsWorker>(b);
+        const int pdev = sides.empty() ? b : sides[home_side()][1];
+        ts_->worker = std::make_unique<GlTsWorker>(pdev);
         GlTsGroup * g = ts_.get();
-        const RankArg arg{comm_, 1, b};
+        const RankArg arg{comms_all_->at(home_side()).get(), 1, pdev, comms_all_};
         g->worker->post([g, &f, c0, o, arg] { g->peer.reset(new Glimmer(f, c0, o, &arg)); });
     }
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
@@ -565,9 +607,9 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             G9_CK(hipSetDevice(sdev_[s]));
             size_t fr = 0, tt = 0;
             G9_CK(hipMemGetInfo(&fr, &tt));
-            fprintf(stderr, "g9: glimmer layer split: side %d (card %d, layers %d-%d): weights %.2f GB, free %.2f GB%s\n", s, sdev_[s],
-                    s ? cuts_[s - 1] : 0, (s < ns - 1 ? cuts_[s] : c.n_layer) - 1, (s == home_side() ? w_.bytes() : wsides_[s].bytes()) / 1e9,
-                    fr / 1e9, s == home_side() ? " (the head)" : "");
+            fprintf(stderr, "g9: glimmer %s: side %d (card %d, layers %d-%d): weights %.2f GB, free %.2f GB%s\n", comms_all_ ? "hybrid" : "layer split",
+                    s, sdev_[s], s ? cuts_[s - 1] : 0, (s < ns - 1 ? cuts_[s] : c.n_layer) - 1,
+                    (s == home_side() ? w_.bytes() : wsides_[s].bytes()) / 1e9, fr / 1e9, s == home_side() ? " (the head)" : "");
         }
         G9_CK(hipSetDevice(dev_));
     }
@@ -625,10 +667,10 @@ template <class F> auto Glimmer::ts_run(F f) {
             std::exception_ptr e = g.worker->wait();
             g.inside = false;
             if (e && std::uncaught_exceptions() == uncaught) {   // only rank 1 failed: the ranks differ now
-                try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: glimmer tensor split: card 2: %s\n", x.what()); }
+                try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: glimmer tensor split: rank 1: %s\n", x.what()); }
                 abort();
             }
-            g.comm.check();
+            for (const auto & c : g.comms) c->check();
         }
     } join{g};
     g.inside = true;
@@ -657,6 +699,7 @@ void Glimmer::go_side(int s) {
     std::swap(pin_, in.pin); std::swap(pin_ev_, in.pin_ev);
     for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], in.reg[i]);
     side_ = s;
+    if (comms_all_) comm_ = comms_all_->at(s).get();
     G9_CK(hipSetDevice(sdev_[s]));
 }
 

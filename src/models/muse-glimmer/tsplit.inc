@@ -216,11 +216,15 @@ private:
     std::thread th_;   // last: starts after the members above exist
 };
 
-// what rank 0 owns. Destroyed in reverse: the worker (joined) first, then rank 1, then the comm
+// what rank 0 owns. Destroyed in reverse: the worker (joined) first, then rank 1, then the comms. A plain tensor split
+// has one comm (the two cards); the hybrid (G9_SPLIT with card pairs) one a side: each side its own pair, the layer split
+// runs on both cards of a side alike.
 struct GlTsGroup {
-    GlTsComm comm;
+    std::vector<std::unique_ptr<GlTsComm>> comms;
     std::unique_ptr<Glimmer> peer;
     std::unique_ptr<GlTsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> pass ..) stay local
-    GlTsGroup(int a, int b) : comm(a, b) {}
+    explicit GlTsGroup(const std::vector<std::pair<int, int>> & pairs) {
+        for (const auto & p : pairs) comms.push_back(std::make_unique<GlTsComm>(p.first, p.second));
+    }
 };

@@ -66,6 +66,23 @@ Qwen3.8-27B UD-IQ3_XXS:
 A single chat does not get faster: each token still passes every layer one after the other. The split pays off for
 long prompts, for several chats at once and for models or contexts that do not fit one card.
 
+## Muse Glimmer 1.5
+
+The PR's engine carries its own two-card tensor split (`G9_TSPLIT=a,b`: half the heads and the FFN width a card, the
+lm head on card a), and the layer split and the hybrid work on it the same way as on Qwen4.
+
+- Muse-Glimmer-1.5-30B UD-Q4_K_XL (15.7 GB) does **not** fit two 8.6 GB dies: card a needs 9.7 GB with a minimal
+  context (its half 7.8 GB plus the 0.76 GB lm head) and 8.6 GB is free. Four dies hold 3.5 - 4.0 GB of weights each.
+- Layer split, four V340 dies (`G9_SPLIT=0,1,2,3`, cuts chosen by the fit: 14/27/40): prefill 47-49 tok/s, decode
+  12 tok/s. Replies are byte-identical across cut layouts (12/25/38 against 14/27/40).
+- Hybrid, two pairs (`G9_SPLIT="0,1;2,3"`, a tensor split inside each side, P2P all-reduce): prefill 71 tok/s, decode
+  15 tok/s, and the same text as the plain layer split.
+- The layer split hops the residual stream through pinned host memory at every cut, so decode does not speed up (the
+  cards take turns); the hybrid is where the speed is.
+- The DFlash-2 drafter is refused with a layer split or a hybrid for now: its taps are read on the home card and the
+  tap layers' residuals are on other cards. It wants the `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` drafter; the
+  Q8_0 one published next to the model is not loadable (its matrices are q8_0, the manifest wants Q4_K).
+
 ## The whole model on each card (`--cards`, opt-in)
 
 ```

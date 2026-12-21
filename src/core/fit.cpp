@@ -468,26 +468,39 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
         G9_CK(hipGetDeviceCount(&nd));
         const std::string s(sp);
         const size_t cpos = s.find(':');
-        if (s.find(';') != std::string::npos)
-            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": Muse Glimmer: one card a side (a pair of cards is not supported yet)");
-        const std::vector<int> dev = split_ints(cpos == std::string::npos ? s : s.substr(0, cpos), sp, "cards");
-        std::vector<int> cut = cpos != std::string::npos && cpos + 1 < s.size() ? split_ints(s.substr(cpos + 1), sp, "cuts") : std::vector<int>{};
-        const int ns = (int) dev.size();
-        if (ns < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two sides (G9_SPLIT=d0[,d1][:K0...])");
-        for (int i = 0; i < ns; ++i) {
-            if (dev[i] < 0 || dev[i] >= nd)
-                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(dev[i]) + " (" + std::to_string(nd) + " visible)");
-            for (int j = 0; j < i; ++j)
-                if (dev[j] == dev[i]) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(dev[i]) + " twice");
+        const std::string ds = cpos == std::string::npos ? s : s.substr(0, cpos);
+        std::vector<std::vector<int>> sides;   // a side: one card, or a pair (the hybrid: a tensor split inside the side)
+        for (size_t p0 = 0;;) {
+            const size_t q0 = ds.find(';', p0);
+            sides.push_back(split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
+            if (q0 == std::string::npos) break;
+            p0 = q0 + 1;
         }
+        const size_t ws = sides[0].size();
+        if (ws < 1 || ws > 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a side is one card (d) or a pair (d0,d1)");
+        for (const auto & d : sides)
+            if (d.size() != ws) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": every side must have the same number of cards");
+        const bool hybrid = ws == 2;
+        const int ns = (int) sides.size();
+        if (ns < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two sides (G9_SPLIT=d0[,d1][:K0...])");
+        std::vector<int> seen;
+        for (const auto & d : sides)
+            for (int v : d) {
+                if (v < 0 || v >= nd)
+                    throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(v) + " (" + std::to_string(nd) + " visible)");
+                for (int u : seen)
+                    if (u == v) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(v) + " twice");
+                seen.push_back(v);
+            }
+        std::vector<int> cut = cpos != std::string::npos && cpos + 1 < s.size() ? split_ints(s.substr(cpos + 1), sp, "cuts") : std::vector<int>{};
         if ((int) cut.size() != ns - 1) {
             if (!cut.empty())
                 throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(ns) + " sides need " + std::to_string(ns - 1) + " cut(s)");
-            // a layer's weights plus its KV rows over the context asked for
+            // a layer's weights (a rank's half under a hybrid) plus its KV rows over the context asked for
             const double kvw = ctx_given ? (double) n_ctx : 0.0;
             std::vector<double> cum(c.n_layer + 1, 0.0);
             for (int il = 0; il < c.n_layer; ++il) {
-                const FitPlan p1 = fit_glimmer_part(f, c, chunk, 0, -1, il, il + 1, false);
+                const FitPlan p1 = fit_glimmer_part(f, c, chunk, 0, hybrid ? 0 : -1, il, il + 1, false);
                 cum[il + 1] = cum[il] + (double) p1.weights + kvw * (double) p1.per_token;
             }
             const double total = cum[c.n_layer];
@@ -499,11 +512,14 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
                 cut.push_back(k);
             }
             std::string env;
-            for (int i = 0; i < ns; ++i) env += (i ? "," : "") + std::to_string(dev[i]);
+            for (int i = 0; i < ns; ++i) {
+                if (i) env += ";";
+                for (size_t j = 0; j < sides[i].size(); ++j) env += (j ? "," : "") + std::to_string(sides[i][j]);
+            }
             env += ":";
             for (size_t i = 0; i < cut.size(); ++i) env += (i ? "," : "") + std::to_string(cut[i]);
             setenv("G9_SPLIT", env.c_str(), 1);   // the Glimmer constructor reads it
-            fprintf(stderr, "fit: layer split: cuts chosen (%s)\n", env.c_str());
+            fprintf(stderr, "fit: %s: cuts chosen (%s)\n", hybrid ? "hybrid" : "layer split", env.c_str());
         } else {
             for (size_t i = 0; i < cut.size(); ++i)
                 if (cut[i] < 1 || cut[i] >= c.n_layer || (i && cut[i] <= cut[i - 1]))
@@ -514,21 +530,29 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
         G9_CK(hipGetDevice(&prev));
         for (int si = 0; si < ns; ++si) {
             const int lo = si ? cut[si - 1] : 0, hi = si < (int) cut.size() ? cut[si] : c.n_layer;
-            FitPlan p = fit_glimmer_part(f, c, chunk, n_taps, -1, lo, hi, si == ns - 1);
-            G9_CK(hipSetDevice(dev[si]));
+            FitPlan p = fit_glimmer_part(f, c, chunk, n_taps, hybrid ? 0 : -1, lo, hi, si == ns - 1);
+            G9_CK(hipSetDevice(sides[si][0]));
             p.free = device_free_bytes();
             p.total = device_total_bytes();
+            if (hybrid) {   // the side's other rank: its half, no lm head on its card
+                G9_CK(hipSetDevice(sides[si][1]));
+                p.free = std::min(p.free, device_free_bytes());
+                p.total = std::min(p.total, device_total_bytes());
+            }
             pp.push_back(p);
         }
         G9_CK(hipSetDevice(prev));
         int r = 0;
         for (int si = 1; si < ns; ++si)
             if (pp[si].max_ctx(1) < pp[r].max_ctx(1)) r = si;
-        fprintf(stderr, "fit: layer split:");
-        for (int si = 0; si < ns; ++si)
-            fprintf(stderr, " card %d (layers %d-%d): weights %.1f GB, %.1f GB free, most that fits --ctx %d%s;", dev[si], si ? cut[si - 1] : 0,
+        fprintf(stderr, "fit: %s:", hybrid ? "hybrid" : "layer split");
+        for (int si = 0; si < ns; ++si) {
+            fprintf(stderr, " side %d (card", si);
+            for (size_t j = 0; j < sides[si].size(); ++j) fprintf(stderr, "%s %d", j ? " +" : "", sides[si][j]);
+            fprintf(stderr, ", layers %d-%d): weights %.1f GB, %.1f GB free, most that fits --ctx %d%s;", si ? cut[si - 1] : 0,
                     (si < (int) cut.size() ? cut[si] : c.n_layer) - 1, pp[si].weights / 1e9, pp[si].free / 1e9, pp[si].max_ctx(1),
                     si == ns - 1 ? " (the head)" : "");
+        }
         fprintf(stderr, "\n");
         return fit_ctx(pp[r], std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
     }
