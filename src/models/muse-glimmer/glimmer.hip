@@ -139,10 +139,10 @@ __global__ void __launch_bounds__(HD) k_gl_qk(float * __restrict__ q, const floa
 
 // keys a chunk of a token whose key range has R keys: at least 128, at most nchmax chunks (the chunking depends on the
 // token's own range only, so a forward_n column splits as decode() does: bit-identical)
-__host__ __device__ __forceinline__ int gl_ch(int R, int nchmax) {
+__host__ __device__ __forceinline__ int gl_ch(int R, int nchmax, int floor_k = 128) {
     int ch = (R + nchmax - 1) / nchmax;
     ch = (ch + 31) & ~31;
-    return ch < 128 ? 128 : ch;
+    return ch < floor_k ? floor_k : ch;
 }
 
 // split-K attention for decode / forward_n: block (kv head, chunk, token), 256 threads; the G q heads of the kv head share
@@ -152,18 +152,20 @@ __host__ __device__ __forceinline__ int gl_ch(int R, int nchmax) {
 // (token, q head, chunk); k_gl_comb merges the chunks and applies the sigmoid gate.
 template <int G>
 __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
-        float * __restrict__ part, int p0, int base, int swa, int64_t kvrow, int Hq, int nchmax, float scale) {
+        float * __restrict__ part, int p0, int base, int swa, int64_t kvrow, int Hq, int nchmax, float scale, int ng, int floor_k) {
     static_assert(G % 2 == 0 && G <= 16, "G");
     constexpr int GH = G / 2;
     __shared__ float qs[G][HD];
     __shared__ float sc[G][32], cr[G], ml[G][2];
-    const int kvh = blockIdx.z, ch = blockIdx.y, nch = gridDim.y, tk = blockIdx.x;   // token fastest: a chunk's K / V rows stay in L2 for the next token
+    // blockIdx.z = kv head * ng + head group: the group's G q heads are blockIdx.z * G .. + G
+    const int kvh = blockIdx.z / ng, ch = blockIdx.y, nch = gridDim.y, tk = blockIdx.x;   // token fastest: a chunk's K / V rows stay in L2 for the next token
+    const int h0 = blockIdx.z * G;
     const int t = threadIdx.x, key = t >> 3, part8 = t & 7;
     const int p = p0 + tk;
     const int lo = swa > 0 ? max(0, p - swa + 1) : 0, R = p + 1 - lo;
-    const int CH = gl_ch(R, nchmax);
+    const int CH = gl_ch(R, nchmax, floor_k);
     const int k0 = lo + ch * CH, k1 = min(p + 1, k0 + CH);   // positions [k0, k1); may be empty
-    const float * qb = q + ((int64_t) tk * Hq + kvh * G) * HD;
+    const float * qb = q + ((int64_t) tk * Hq + h0) * HD;
     for (int i = t; i < G * HD; i += 256) qs[i / HD][i % HD] = qb[i];
     if (t < G) { ml[t][0] = -INFINITY; ml[t][1] = 0.0f; }
     const int d = t & (HD - 1), hh = t >> 7;
@@ -228,7 +230,7 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
         }
         __syncthreads();
     }
-    const int64_t row0 = (int64_t) tk * Hq + kvh * G;   // q head index of j = 0
+    const int64_t row0 = (int64_t) tk * Hq + h0;   // q head index of j = 0
 #pragma unroll
     for (int j = 0; j < GH; ++j) part[((row0 + hh * GH + j) * nch + ch) * HD + d] = acc[j];
     float * pm = part + (int64_t) gridDim.x * Hq * nch * HD;
@@ -907,22 +909,35 @@ void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out
 
 void Glimmer::attn_dec(int il, int nt, int p0) {
     const GlimmerConfig & c = c_;
-    const int swa = c.is_swa[il] ? c.n_swa : 0, base = swa ? sbase_ : 0, G = c.n_head / c.n_head_kv;
-    int nch = 1;
+    const int swa = c.is_swa[il] ? c.n_swa : 0, base = swa ? sbase_ : 0, Gf = c.n_head / c.n_head_kv;
+    int Rmax = 0;
     for (int t = 0; t < nt; ++t) {
-        const int p = p0 + t, lo = swa ? std::max(0, p - swa + 1) : 0, R = p + 1 - lo;
-        nch = std::max(nch, (R + gl_ch(R, nchmax_) - 1) / gl_ch(R, nchmax_));
+        const int p = p0 + t, lo = swa ? std::max(0, p - swa + 1) : 0;
+        Rmax = std::max(Rmax, p + 1 - lo);
     }
-    const dim3 grid(nt, nch, c.n_head_kv);
+    // a layer's attention is one block at a short window (16 q heads a block, 81 us a layer with 2 of 56 CUs busy), so
+    // split the q heads over blocks (ng groups, G = Gf / ng) and let the chunks go down to 32 keys to fill the CUs
+    const int nb0 = nt * c.n_head_kv;   // blocks before the split
+    int ng = 1, floor_k = 128, nch = (Rmax + gl_ch(Rmax, nchmax_, floor_k) - 1) / gl_ch(Rmax, nchmax_, floor_k);
+    const int target = 32;   // blocks to aim for (56 CUs)
+    while (nb0 * ng * nch < target) {
+        if (Gf / (ng * 2) >= 2) { ng *= 2; continue; }   // more head groups
+        if (floor_k > 32 && nch < nchmax_) { floor_k = std::max(32, floor_k / 2); nch = (Rmax + gl_ch(Rmax, nchmax_, floor_k) - 1) / gl_ch(Rmax, nchmax_, floor_k); continue; }
+        break;
+    }
+    const int G = Gf / ng;
+    const dim3 grid(nt, nch, c.n_head_kv * ng);
     const __half * K = kc_[il].as<__half>(), * Vv = vc_[il].as<__half>();
     float * part = part_.as<float>();
+#define GL_ATTN(GG) k_gl_attn<GG><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale, ng, floor_k)
     switch (G) {
-        case 16: k_gl_attn<16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-        case 8:  k_gl_attn<8><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-        case 4:  k_gl_attn<4><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-        case 2:  k_gl_attn<2><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
+        case 16: GL_ATTN(16); break;
+        case 8:  GL_ATTN(8); break;
+        case 4:  GL_ATTN(4); break;
+        case 2:  GL_ATTN(2); break;
         default: throw std::runtime_error("glimmer: " + std::to_string(G) + " q heads a kv head (2, 4, 8 or 16)");
     }
+#undef GL_ATTN
     k_gl_comb<<<dim3(c.n_head, nt), HD, 0, st_>>>(part, g_.as<float>(), ao_.as<float>(), nch, c.n_head, nt, (gl_q8_1 *) q8_.p);
 }
 
