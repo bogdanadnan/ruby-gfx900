@@ -2913,12 +2913,13 @@ void Qwen35::go_side(int s) {
 // an image chunk's per-row positions (4 ints a row) into posb_; on a layer split into both cards' posb_ (swap_side
 // re-points img_pos_ at the active card's copy)
 void Qwen35::set_img_pos(const void * host, size_t bytes) {
+    const int keep = side_;   // back to the caller's side: the pass may start at side 0
     for (int sd = 0; sd < nside(); ++sd) {
         go_side(sd);
         if (!posb_.p) posb_.alloc((size_t) 16 * std::max(NMAX, pm_));
         G9_CK(hipMemcpyAsync(posb_.p, host, bytes, hipMemcpyHostToDevice, st_));
     }
-    go_home();
+    go_side(keep);
     img_pos_ = (const int *) posb_.p;
 }
 
@@ -4094,10 +4095,10 @@ const float * Qwen35::prefill_embd(const float * embd, int nx, int ny, bool mtp_
     try {
     for (int s = 0, ci = 0; s < n; s += P, ++ci) {
         P = (n - s + nch - ci - 1) / (nch - ci);
+        set_img_pos(&pos[(size_t) 4 * s], (size_t) P * 16);   // every side's copy; ends on the home side
         go_far();   // layer split: the first layers' card (no-op on one card)
         gemm_->begin();
         G9_CK(hipMemcpyAsync(xres_[cur_].p, embd + (size_t) s * E, (size_t) P * E * 4, hipMemcpyHostToDevice, st_));
-        set_img_pos(&pos[(size_t) 4 * s], (size_t) P * 16);
         int pos4[4] = {0, 0, 0, 0};   // unused: img_pos_ gives every row's positions
         const float * pend = nullptr;
         for (int il = 0; il < c.n_layer; ++il) {

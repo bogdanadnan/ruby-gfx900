@@ -3,6 +3,7 @@ void Qwen35::q4_record_pool_positions(int pbase, int nt) {
     const int pool = c_.idx_pool;
     const int first = (pbase + pool - 1) / pool;
     const int count = (pbase + nt + pool - 1) / pool - first;
+    const int keep = side_;   // back to the caller's side: q4_body calls this before its pass (side 0)
     if (count > 0)
         for (int sd = 0; sd < nside(); ++sd) {   // layer split: every side's table (img_pos_ follows the card)
             go_side(sd);
@@ -10,7 +11,7 @@ void Qwen35::q4_record_pool_positions(int pbase, int nt) {
                 q4_pool_pos_.as<int4>(), first, count, pool, pbase, pos_off_,
                 reinterpret_cast<const int4 *>(img_pos_));
         }
-        go_home();
+    go_side(keep);
 }
 
 const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool mtp_pairs) {
@@ -39,9 +40,9 @@ const float * Qwen35::q4_prefill_image(const float * embd, int nx, int ny, bool 
         for (int i = 0; i < chunks; ++i) {
             const int left = chunks - i, nt = (n - start + left - 1) / left;
             const float * rows = embd + (size_t) start * E;
+            set_img_pos(positions.data() + start, (size_t) nt * sizeof(int4));   // every side's copy; ends on the home side
             go_far();   // layer split: the first layers' card (no-op on one card)
             if (pm_ > 0) gemm_->begin();
-            set_img_pos(positions.data() + start, (size_t) nt * sizeof(int4));
             q4_embed(rows, nt);
             if (c_.ple_layer >= 0) ple_prep(nullptr, nt);
             q4_body(nt, base, n_past_, pm_ > 0 ? 2 : 0);
