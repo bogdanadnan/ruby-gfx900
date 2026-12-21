@@ -415,42 +415,123 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
     return p;
 }
 
-FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank) {
+// one side of a layer split: the layers [lo, hi), and (head) the globals (output.weight, output_norm); the KV rows are
+// that side's layers' only
+static FitPlan fit_glimmer_part(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int lo, int hi, bool head) {
     FitPlan p;
     p.ink = true;   // one sequence, no MTP head, no q8_0 KV: the hints that fit
     const bool tied = f.find("output.weight") == nullptr;
     const GlimmerConfig c = rank >= 0 ? glimmer_ts_config(c0) : c0;
-    size_t lm = 0, big = 0;   // the lm head (rank 0 / one card); the largest prefill GEMM group (int8 weights + scales)
+    size_t big = 0;   // the largest prefill GEMM group (int8 weights + scales)
     for (auto & t0 : f.tensors()) {
         if (glimmer_skip(t0, rank, tied)) continue;
+        const int il = t0.name.rfind("blk.", 0) == 0 ? std::stoi(t0.name.substr(4)) : -1;
+        if (il >= 0 ? (il < lo || il >= hi) : !head) continue;   // another side's layer, or a global of the home side
         TensorInfo t = t0;
         if (rank >= 0) {
             const TensorSlice s = glimmer_ts_slice(c0, t0);
             if (s.dim >= 0) t.ne[s.dim] /= 2;
         }
-        const size_t b = mat_bytes(t);
-        p.weights += b;
-        if (t.name == "output.weight" || t.name == "token_embd.weight") lm = b;
+        p.weights += mat_bytes(t);
     }
     const size_t E = c.n_embd, F = c.n_ff, HQ = (size_t) c.n_head * c.head_dim, HK = (size_t) c.n_head_kv * c.head_dim;
     big = std::max({2 * F * E, (2 * HQ + 2 * HK) * E, F * E});
-    (void) lm;
     const size_t T = (size_t) std::max(chunk, 24), NMAX = 24;
     const size_t row = HK * 2 * 2;   // K + V of a position, f16
-    p.per_token = (size_t) c.n_global() * row;
+    int nglob = 0, nswa = 0;
+    for (int il = lo; il < hi; ++il) (c.is_swa[il] ? nswa : nglob)++;
+    p.per_token = (size_t) nglob * row;
     // SWA layers: a window of n_swa - 1 rows plus a pass (chunk) and the shift scratch (glimmer.hip swa_slide)
-    p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
-    // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
+    p.per_slot = (size_t) nswa * (c.n_swa + T) * row + (nswa ? (size_t) c.n_swa * row : 0);
+    // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, home); taps;
     // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales)
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
-    p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + (rank == 1 ? 0 : NMAX * (size_t) c.n_vocab * 4) +
+    p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + (head ? NMAX * (size_t) c.n_vocab * 4 : 0) +
               T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
-    if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
+    if (head && rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
     return p;
+}
+
+FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank) {
+    return fit_glimmer_part(f, c0, chunk, n_taps, rank, 0, c0.n_layer, true);
 }
 
 int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path) {
     const char * tse = getenv("G9_TSPLIT");
+    if (const char * sp = getenv("G9_SPLIT"); sp && *sp) {
+        // layer split: sides of consecutive layers (G9_SPLIT=d0,d1[,d2...][:K0,K1...]), the last side (home) with the head.
+        // No cuts: chosen to hold the most context (ties: the most even weights), as the qwen layer split does.
+        if (tse && *tse) throw std::runtime_error("G9_SPLIT and G9_TSPLIT exclude each other");
+        if (n_taps > 0 || fit_extra > 0)
+            throw std::runtime_error("Muse Glimmer: the DFlash-2 drafter (--dflash-file / --mtp-file) is not supported with the layer split G9_SPLIT yet");
+        int nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        const std::string s(sp);
+        const size_t cpos = s.find(':');
+        if (s.find(';') != std::string::npos)
+            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": Muse Glimmer: one card a side (a pair of cards is not supported yet)");
+        const std::vector<int> dev = split_ints(cpos == std::string::npos ? s : s.substr(0, cpos), sp, "cards");
+        std::vector<int> cut = cpos != std::string::npos && cpos + 1 < s.size() ? split_ints(s.substr(cpos + 1), sp, "cuts") : std::vector<int>{};
+        const int ns = (int) dev.size();
+        if (ns < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two sides (G9_SPLIT=d0[,d1][:K0...])");
+        for (int i = 0; i < ns; ++i) {
+            if (dev[i] < 0 || dev[i] >= nd)
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(dev[i]) + " (" + std::to_string(nd) + " visible)");
+            for (int j = 0; j < i; ++j)
+                if (dev[j] == dev[i]) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(dev[i]) + " twice");
+        }
+        if ((int) cut.size() != ns - 1) {
+            if (!cut.empty())
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(ns) + " sides need " + std::to_string(ns - 1) + " cut(s)");
+            // a layer's weights plus its KV rows over the context asked for
+            const double kvw = ctx_given ? (double) n_ctx : 0.0;
+            std::vector<double> cum(c.n_layer + 1, 0.0);
+            for (int il = 0; il < c.n_layer; ++il) {
+                const FitPlan p1 = fit_glimmer_part(f, c, chunk, 0, -1, il, il + 1, false);
+                cum[il + 1] = cum[il] + (double) p1.weights + kvw * (double) p1.per_token;
+            }
+            const double total = cum[c.n_layer];
+            for (int si = 1; si < ns; ++si) {
+                int k = cut.empty() ? 1 : cut.back() + 1;
+                while (k < c.n_layer - 1 && cum[k] * ns < total * si) ++k;
+                k = std::min(k, c.n_layer - 1 - (ns - 1 - si));   // room for the cuts after it
+                k = std::max(k, cut.empty() ? 1 : cut.back() + 1);
+                cut.push_back(k);
+            }
+            std::string env;
+            for (int i = 0; i < ns; ++i) env += (i ? "," : "") + std::to_string(dev[i]);
+            env += ":";
+            for (size_t i = 0; i < cut.size(); ++i) env += (i ? "," : "") + std::to_string(cut[i]);
+            setenv("G9_SPLIT", env.c_str(), 1);   // the Glimmer constructor reads it
+            fprintf(stderr, "fit: layer split: cuts chosen (%s)\n", env.c_str());
+        } else {
+            for (size_t i = 0; i < cut.size(); ++i)
+                if (cut[i] < 1 || cut[i] >= c.n_layer || (i && cut[i] <= cut[i - 1]))
+                    throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": the cuts must rise within 1 .. " + std::to_string(c.n_layer - 1));
+        }
+        std::vector<FitPlan> pp;
+        int prev = 0;
+        G9_CK(hipGetDevice(&prev));
+        for (int si = 0; si < ns; ++si) {
+            const int lo = si ? cut[si - 1] : 0, hi = si < (int) cut.size() ? cut[si] : c.n_layer;
+            FitPlan p = fit_glimmer_part(f, c, chunk, n_taps, -1, lo, hi, si == ns - 1);
+            G9_CK(hipSetDevice(dev[si]));
+            p.free = device_free_bytes();
+            p.total = device_total_bytes();
+            pp.push_back(p);
+        }
+        G9_CK(hipSetDevice(prev));
+        int r = 0;
+        for (int si = 1; si < ns; ++si)
+            if (pp[si].max_ctx(1) < pp[r].max_ctx(1)) r = si;
+        fprintf(stderr, "fit: layer split:");
+        for (int si = 0; si < ns; ++si)
+            fprintf(stderr, " card %d (layers %d-%d): weights %.1f GB, %.1f GB free, most that fits --ctx %d%s;", dev[si], si ? cut[si - 1] : 0,
+                    (si < (int) cut.size() ? cut[si] : c.n_layer) - 1, pp[si].weights / 1e9, pp[si].free / 1e9, pp[si].max_ctx(1),
+                    si == ns - 1 ? " (the head)" : "");
+        fprintf(stderr, "\n");
+        return fit_ctx(pp[r], std::min(n_ctx, c.n_ctx_train), ctx_given, 1, model_path);
+    }
     if (!(tse && *tse)) {
         FitPlan p = fit_glimmer_est(f, c, chunk, n_taps, -1);
         p.free = device_free_bytes();

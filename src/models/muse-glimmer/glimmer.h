@@ -85,6 +85,13 @@ public:
     int rewind_floor(int want) const { return want <= 0 ? 0 : want >= min_rewind() ? want : 0; }
     int swa_base() const { return sbase_; }
 
+    // multi-card layer split (G9_SPLIT=d0,d1[,d2...]:K0[,K1...]): sides of consecutive layers; empty: one card
+    bool lsplit() const { return !cuts_.empty(); }
+    int nside() const { return (int) cuts_.size() + 1; }
+    int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
+    int home_side() const { return (int) cuts_.size(); }
+    int owner(int il) const { return cuts_.empty() ? dev_ : sdev_[side_of_layer(il)]; }
+
     // ---- decode: one token at n_past; returns its device logits (home card; n_vocab floats), n_past + 1
     const float * decode(int32_t token);
     const float * step_embd(const float * embd);   // one input row (host, n_embd floats) instead of a token
@@ -149,6 +156,24 @@ private:
     const DevMat & M(int il, const char * n) const;
     const float * V(int il, const char * n) const;
 
+    // ---- multi-card layer split (G9_SPLIT). Weights, KV and the per-layer state live on the card that runs the layer;
+    // every scratch buffer in reg_ has a copy on each side and go_side() exchanges them (with the stream, the GEMM, the
+    // rocBLAS handle and the pinned input rows); the residual crosses the cuts through pinned host memory (hop). The last
+    // side (home) is the current one between calls: the logits, the lm head and the taps live there.
+    Weights & Wof(int il) { const int s = side_of_layer(il); return s == home_side() ? w_ : wsides_[s]; }
+    const Weights & Wof(int il) const { const int s = side_of_layer(il); return s == home_side() ? w_ : wsides_[s]; }
+    struct GlSide {                           // a side's resources; the active side's are the members
+        std::vector<DevBuf> reg;              // the copies of reg_
+        hipStream_t st = nullptr;
+        std::unique_ptr<Gemm> gemm;
+        void * blas = nullptr;
+        float * pin = nullptr;
+        hipEvent_t pin_ev = nullptr;
+    };
+    void go_side(int s);
+    void hop(DevBuf & b, size_t bytes);       // b (nt rows of the residual) to the next side's b, that side becomes current
+    void sync_sides();                        // every side's stream
+
     const GGUFFile & f_;
     GlimmerConfig c0_, c_;
     GlimmerOptions o_;
@@ -163,6 +188,16 @@ private:
     std::unique_ptr<GlTsGroup> ts_;
     GlTsComm * comm_ = nullptr;
     int rank_ = 0, dev_ = 0;
+
+    // layer split (G9_SPLIT): cuts_[s] the first layer of side s + 1; sdev_ the card of each side; side_ the side whose
+    // buffers are swapped in (home_side() between calls)
+    std::vector<int> cuts_, sdev_;
+    int side_ = 0;
+    std::vector<Weights> wsides_;             // sides 0 .. nside() - 2 (the home side's weights are w_)
+    std::vector<DevBuf *> reg_;               // the scratch buffers that go_side() exchanges
+    std::vector<GlSide> sides_;
+    float * xfer_ = nullptr;                  // pinned: the residual rows of a hop
+    std::vector<hipEvent_t> ev_out_, ev_in_;
 
     // KV: per layer K, V; SWA layers W_ rows from sbase_
     std::vector<DevBuf> kc_, vc_;
