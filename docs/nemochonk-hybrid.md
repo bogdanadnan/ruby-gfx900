@@ -51,6 +51,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | id | status | Qwen4 | Nemochonk | plan |
 |----|--------|-------|-----------|------|
 | G15 | [x] | `gbar` with a deadline + `A.err`, grid size from the card's **CU count** (`rgn[]`, an MI25 has 64, a V340 die 56), `__builtin_amdgcn_buffer_wbinvl1()` after the barrier | same now: `nm_grid_barrier` deadline 2 s, `__builtin_amdgcn_buffer_wbinvl1()` after it, G = min(64, the card's CU count) (V340 die: 56, was 48); barrier word + error per slot, zeroed at construction and in `reset()` | done (G9_NM_FUSED_G still overrides) |
+| G20 | [x] | the sum is inside `k_ffn` | `k_nm_experts` has a third phase now (a barrier, then `lat[j] = sum_z w[z] dn[z][j]`): the `k_nm_moe_sum` launch is gone | done: a MoE block is 9 launches / 3 reduces |
 | G19 | [x] | the same read is one cheap kernel in its fused block | `k_nm_read` / `k_nm_read2` vectorised: float4 loads (4 values a lane), q8 via `nm_q8_store4` (a width-8 shfl group a block); the strided scalar loop cost 25 us a call, 68 calls a token | done (-0.9 ms) |
 | G18 | [x] | shared expert inside `k_ffn` | shared expert up + relu^2 + down in **one** launch now (`k_nm_shexp<GGML_TYPE_Q8_0>`: up rows -> relu^2 + q8 -> grid barrier -> down columns), same skeleton as `k_nm_experts`; `G9_NM_NOFUSE=1` keeps the 3-launch path | done: a MoE block is 10 launches (was 12) |
 | G17 | [x] | the kernels are block-fused, so there is no such pair | 5 launches a token group removed: the two hyper-connection reads of a MoE block in one launch (`k_nm_read2`, grid 2), the two `l2norm` in one (`k_nm_l2norm`, q then the steps of k), alpha+beta in one (`k_nm_dot_rows`), the per-head norm now writes its q8 (`k_nm_gdn_norm`), the router now quantises the latent (`k_nm_route`) | done; KLD unchanged |
@@ -66,7 +67,8 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + `k_nm_experts` (fused up/relu^2/down) + merged reduces + split-K | 41.8 | 0.0987 | 96.47 % |
 | + G15 (L1 invalidate, G = CU count) + G17 (5 launch pairs fused) | 43.2 | 0.0987 | 96.47 % |
 | + G18 (shared expert fused: up+relu^2+down one launch) | 43.1 | 0.0995 | 96.47 % |
-| + G19 (float4 reads, group-of-8 q8 store) | **44.9** | 0.0996 | 96.08 % |
+| + G19 (float4 reads, group-of-8 q8 store) | 44.9 | 0.0996 | 96.08 % |
+| + G20 (`moe_sum` folded into `k_nm_experts`, a third phase) | **45.1** | 0.0996 | 96.08 % |
 
 ## 7. Progress log
 
@@ -89,6 +91,8 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   the write, and the three exchanges.
 * G19 closed: the hyper-connection read is vectorised (float4 loads, `nm_q8_store4`); 43.1 -> 44.9 tok/s, KLD
   unchanged in character (sum order of the rms moved, 0.0995 -> 0.0996).
+* G20 closed: the experts weighted sum moved into `k_nm_experts` (phase 3 after a barrier); bit-identical KLD to
+  the separate kernel, 44.9 -> 45.1 tok/s. Committed with the engine as 3256b42.
 * open, in order: G1/G2 (a `k_nm_ffn` with the exchanges inside: the 12 remaining launches and 3 reduces a MoE
   block), G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps the one
   set of live buffers, so the enqueue cannot be split), G4 (BF16 router copy), G3 (mirror the router), G8
