@@ -470,12 +470,15 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
         const size_t cpos = s.find(':');
         const std::string ds = cpos == std::string::npos ? s : s.substr(0, cpos);
         std::vector<std::vector<int>> sides;   // a side: one card, or a pair (the hybrid: a tensor split inside the side)
-        for (size_t p0 = 0;;) {
-            const size_t q0 = ds.find(';', p0);
-            sides.push_back(split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
-            if (q0 == std::string::npos) break;
-            p0 = q0 + 1;
-        }
+        if (ds.find(';') == std::string::npos)   // d0,d1[,d2...]: a card a side
+            for (int v : split_ints(ds, sp, "cards")) sides.push_back({v});
+        else
+            for (size_t p0 = 0;;) {
+                const size_t q0 = ds.find(';', p0);
+                sides.push_back(split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
+                if (q0 == std::string::npos) break;
+                p0 = q0 + 1;
+            }
         const size_t ws = sides[0].size();
         if (ws < 1 || ws > 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a side is one card (d) or a pair (d0,d1)");
         for (const auto & d : sides)

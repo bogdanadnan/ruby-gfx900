@@ -399,7 +399,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     // fp16 GEMM products for every K (gemm.hip's gfx900 default stops at K 4096: Glimmer's 6656 / 9984 matmuls ran in fp32 at half
     // rate; pp1024 133 -> 254 tok/s, mean KLD 0.000848, 100 % same top-1 with G9_GEMM_F16=1). Before rank 1's thread starts (setenv).
     if (!peer_of && env_int("G9_GL_GEMM_F16", 1) != 0 && !getenv("G9_GEMM_F16")) setenv("G9_GEMM_F16", "1", 0);
-    w4min_ = env_int("G9_GL_W4", 2);
+    w4min_ = env_int("G9_GL_W4", 1);   // 1: decode on k_gl_w4 too (measured on gfx900: the lm head 10 -> 4 ms a token, 12 % decode)
     vgemm_ = env_int("G9_GL_VERIFY_GEMM", 0);
     const char * tse = getenv("G9_TSPLIT");
     int b = -1;
@@ -412,12 +412,15 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         const std::string s(sp);
         const size_t colon = s.find(':');
         const std::string ds = colon == std::string::npos ? s : s.substr(0, colon);
-        for (size_t p0 = 0;;) {
-            const size_t q0 = ds.find(';', p0);
-            sides.push_back(gl_split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
-            if (q0 == std::string::npos) break;
-            p0 = q0 + 1;
-        }
+        if (ds.find(';') == std::string::npos)   // d0,d1[,d2...]: a card a side
+            for (int v : gl_split_ints(ds, sp, "cards")) sides.push_back({v});
+        else   // d0,d1;e0,e1:...: a pair a side (the hybrid)
+            for (size_t p0 = 0;;) {
+                const size_t q0 = ds.find(';', p0);
+                sides.push_back(gl_split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
+                if (q0 == std::string::npos) break;
+                p0 = q0 + 1;
+            }
         const size_t w = sides[0].size();
         if (w < 1 || w > 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a side is one card (d) or a pair (d0,d1)");
         for (const auto & d : sides)
@@ -458,7 +461,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         G9_CK(hipSetDevice(a));
         fprintf(stderr, "g9: glimmer tensor split: half of every layer on card %d and half on card %d\n", a, b);
         if (const char * e = getenv("G9_GL_W4"); e || getenv("G9_GL_VERIFY_GEMM"))
-            fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 2), env_int("G9_GL_VERIFY_GEMM", 0));
+            fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 1), env_int("G9_GL_VERIFY_GEMM", 0));
     } else if (!sides.empty()) {
         const bool hybrid = sides[0].size() == 2;   // a tensor split inside every side
         if (hybrid) {
