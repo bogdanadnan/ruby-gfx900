@@ -132,6 +132,12 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
                 cu < rs::RS_G ? "the barrier needs them all resident" : "the full grid");
     }
     const int rblocks = ts_dev_ < 16 ? rgn[ts_dev_] : rs::RS_G;
+    {   // the item rounds a block takes must fit k_ffn's LDS (rs::MR), or the kernel's arrays would overlap
+        const int nit = (nt * rs::KX + nt) * (rs::FF / 128);   // gate + up items, two cards
+        if ((nit + rblocks - 1) / rblocks > rs::MR)
+            throw std::runtime_error("row split: " + std::to_string(nit) + " items over " + std::to_string(rblocks) +
+                                     " blocks needs more than " + std::to_string(rs::MR) + " rounds (card compute units too few)");
+    }
     // G9_RS_FFM=N: from N columns k_ffm (an expert several columns picked is read once), 0: k_ffn always. Same numbers.
     // k_ffm pairs its blocks over the 32 row groups (2 a group), so it wants the 64 blocks of a 64-CU card resident;
     // below that k_ffn runs instead: it is grid-independent, and at 56 blocks faster (64.9 vs 89.7 us a layer, both

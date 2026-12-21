@@ -62,7 +62,10 @@ __device__ __forceinline__ void xswap(const FfnArgs & A, int * src, int n, int c
     __syncthreads();
 }
 constexpr int CM = 24;   // most columns (Qwen35::NMAX)
-constexpr int MR = 14;   // most rounds (items a block) of a phase
+// most rounds (items a block) of a phase: the gate + up phase has (CM * KX + CM) * (FF / 128) = 864 items, which over
+// 56 blocks (a V340 die) is 16 rounds. 14 was too few from 22 columns on: lh[MR * 18] ran into the next shared arrays
+// (zo, sid), whose entries zof() then read back as item indices -> a wild A.hq / A.shq write (the short-prompt crash)
+constexpr int MR = 16;
 
 // v4_words, or with tl plain loads that stay in L2 (more than one column: the items of an expert that several columns
 // picked run side by side, so the later reads of its words hit L2 instead of HBM)

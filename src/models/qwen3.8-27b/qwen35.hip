@@ -2926,7 +2926,9 @@ void Qwen35::set_img_pos(const void * host, size_t bytes) {
 void Qwen35::hop(DevBuf & b, size_t bytes) {
     const int next = side_ + 1;
     if (next >= nside()) throw std::runtime_error("qwen35: hop past the last side (" + std::to_string(nside()) + ")");
-    G9_CK(hipStreamWaitEvent(st_, ev_in_[side_], 0));   // the last hop's upload into this side has read xfer_
+    // the last hop's upload from xfer_ (the hop before this one in program order: from side_ - 1, or the last side for
+    // side 0, whose own ev_in_ is never recorded) must have read xfer_ before this download overwrites it
+    G9_CK(hipStreamWaitEvent(st_, ev_in_[side_ ? side_ : nside() - 1], 0));
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_out_[side_], st_));
     go_side(next);
