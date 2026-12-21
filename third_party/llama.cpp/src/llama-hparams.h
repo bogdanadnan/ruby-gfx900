@@ -205,6 +205,10 @@ struct llama_hparams {
 
     // for hybrid state space models
     std::array<uint32_t, LLAMA_MAX_LAYERS> is_recr_impl;
+    bool  router_bias_on_logits = false;
+    float relu_clamp = 0.0f;
+    uint32_t ssm_householder_count = 0;
+    float ssm_decay_min = 0.0f;
 
     // for State Space Models
     uint32_t ssm_d_conv  = 0;

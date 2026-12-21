@@ -238,6 +238,158 @@ std::vector<int> InklingConfig::eval_block() const {
     return r;
 }
 
+int NemochonkConfig::n_attn_layers() const {
+    int n = 0;
+    for (int i = 0; i < n_layer; ++i) n += is_recr[i] ? 0 : 1;
+    return n;
+}
+int NemochonkConfig::n_gdp_layers() const {
+    int n = 0;
+    for (int i = 0; i < n_layer; ++i) n += is_recr[i] ? 1 : 0;
+    return n;
+}
+int NemochonkConfig::n_moe_layers() const {
+    int n = 0;
+    for (int i = 0; i < n_layer; ++i) n += n_ff_exp[i] > 0 ? 1 : 0;
+    return n;
+}
+int NemochonkConfig::n_noffn_layers() const {
+    int n = 0;
+    for (int i = 0; i < n_layer; ++i) n += (!n_ff[i] && !n_ff_exp[i]) ? 1 : 0;
+    return n;
+}
+size_t NemochonkConfig::gdp_state_bytes() const {
+    const size_t ssm = (size_t) ssm_groups * ssm_state * ssm_state * 4;
+    const size_t conv = (size_t) (ssm_conv - 1) * conv_dim() * 4;
+    return (size_t) n_gdp_layers() * (ssm + conv);
+}
+size_t NemochonkConfig::kv_bytes_per_token(int kx2, int vx2) const {
+    return (size_t) n_attn_layers() * head_dim * (kx2 + vx2) / 2;   // one kv head a layer
+}
+
+static NemochonkConfig load_nemochonk(const GGUFFile & f) {
+    NemochonkConfig c;
+    c.n_layer = (int) f.get_int(".block_count");
+    c.n_embd = (int) f.get_int(".embedding_length");
+    c.n_ctx_train = (int) f.get_int(".context_length");
+    need2(c.n_layer >= 1 && c.n_layer <= 4096, "nemochonk: block_count");
+    need2(c.n_embd > 0 && c.n_embd % 32 == 0, "nemochonk: embedding_length");
+    c.n_head = (int) f.get_int(".attention.head_count");
+    c.head_dim = (int) f.get_int(".attention.key_length", c.n_embd / c.n_head);
+    need((int) f.get_int(".attention.value_length", c.head_dim) == c.head_dim, "nemochonk: key_length != value_length");
+    need(c.n_head > 0 && c.head_dim > 0, "nemochonk: attention head counts");
+    c.eps = (float) f.get_f(".attention.layer_norm_rms_epsilon");
+    c.ln_eps = (float) f.get_f(".attention.layer_norm_epsilon", 1e-6);
+    const double sc = f.get_f(".attention.scale", 0.0);
+    c.attn_scale = sc != 0.0 ? (float) sc : 1.0f / sqrtf((float) c.head_dim);
+    c.hc = (int) f.get_int(".hyper_connection.count", 3);
+    need(c.hc == 3, "nemochonk: hyper_connection.count (the mixer kernels are 3 streams)");
+    c.ssm_conv = (int) f.get_int(".ssm.conv_kernel");
+    c.ssm_inner = (int) f.get_int(".ssm.inner_size");
+    c.ssm_state = (int) f.get_int(".ssm.state_size");
+    c.ssm_groups = (int) f.get_int(".ssm.group_count");
+    need(c.ssm_groups > 0 && c.ssm_inner % c.ssm_groups == 0, "nemochonk: ssm group / inner");
+    need(c.ssm_inner / c.ssm_groups == 64 && c.ssm_state == 128 && c.ssm_conv == 4, "nemochonk: ssm shapes (v 64 a head, d 128, conv 4)");
+    c.ssm_r = 3;
+    c.decay_min = (float) f.get_f(".ssm.decay_min", 0.0);
+    auto hkv = f.get_int_arr(".attention.head_count_kv", c.n_layer);
+    auto ffn = f.get_int_arr(".feed_forward_length", c.n_layer);
+    auto exf = f.get_int_arr(".expert_feed_forward_length", c.n_layer);
+    need((int) hkv.size() == c.n_layer && (int) ffn.size() == c.n_layer && (int) exf.size() == c.n_layer, "nemochonk: per-block arrays");
+    c.is_recr.assign(c.n_layer, false);
+    c.n_ff.assign(c.n_layer, 0);
+    c.n_ff_exp.assign(c.n_layer, 0);
+    for (int i = 0; i < c.n_layer; ++i) {
+        c.is_recr[i] = hkv[i] == 0;
+        c.n_ff[i] = (int) ffn[i];
+        c.n_ff_exp[i] = (int) exf[i];
+        if (!c.is_recr[i]) need(hkv[i] == 1, "nemochonk: attention layers have one kv head");
+    }
+    c.idx_heads = (int) f.get_int(".attention.indexer.head_count");
+    c.idx_dim = (int) f.get_int(".attention.indexer.key_length");
+    c.idx_topk = (int) f.get_int(".attention.indexer.top_k");
+    need(c.idx_heads > 0 && c.idx_heads <= 8 && c.idx_dim == 128 && c.idx_topk > 0, "nemochonk: indexer (head dim 128, <= 8 heads)");
+    c.n_expert = (int) f.get_int(".expert_count", 0);
+    if (c.n_expert) {
+        c.n_expert_used = (int) f.get_int(".expert_used_count");
+        c.moe_latent = (int) f.get_int(".moe_latent_size");
+        const double ws = f.get_f(".expert_weights_scale", 0.0);
+        c.weights_scale = ws != 0.0 ? (float) ws : 1.0f;
+        c.weights_norm = f.get_int(".expert_weights_norm", 0) != 0;
+        need((int) f.get_int(".expert_gating_func") == 2, "nemochonk: expert gating (sigmoid)");
+        need((int) f.get_int(".expert_shared_count", 1) == 1, "nemochonk: one shared expert");
+        const std::string bias = f.get_str(".router_bias_space", "score");
+        need(bias == "score" || bias == "logit", "nemochonk: router_bias_space");
+        c.bias_on_logits = bias == "logit";
+        need(c.n_expert_used >= 1 && c.n_expert_used <= 32 && c.n_expert_used <= c.n_expert && c.moe_latent > 0, "nemochonk: expert counts / latent");
+    }
+    const TensorInfo & emb = f.at("token_embd.weight");
+    need(emb.ne[0] == c.n_embd, "nemochonk: token_embd width");
+    c.n_vocab = (int) emb.ne[1];
+    if (const TensorInfo * o = f.find("output.weight"))
+        need2(o->ne[0] == c.n_embd && o->ne[1] == c.n_vocab && o->ne[2] == 1, "nemochonk: output.weight shape vs token_embd");
+    if (const TensorInfo * on = f.find("output_norm.weight")) need(on->ne[0] == c.n_embd, "nemochonk: output_norm");
+    need(f.at("hc_head_read.weight").ne[0] == c.hc, "nemochonk: hc_head_read shape");
+    need(c.n_expert <= 512, "nemochonk: more than 512 experts (the router kernel)");
+    const int64_t d = c.ssm_state, h = c.ssm_groups, v = c.v_head(), r = c.ssm_r;
+    for (int il = 0; il < c.n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        need(f.at(p + "attn_norm.weight").ne[0] == c.n_embd, p + "attn_norm");
+        for (const char * n : {"hc_attn_read.weight", "hc_attn_write.weight"}) need(f.at(p + n).ne[0] == c.hc, p + n);
+        const TensorInfo & mx = f.at(p + "hc_attn_mix.weight");
+        need(mx.ne[0] == c.hc && mx.ne[1] == c.hc, p + "hc_attn_mix");
+        if (c.is_recr[il]) {
+            need(f.at(p + "attn_q.weight").ne[0] == c.n_embd && f.at(p + "attn_q.weight").ne[1] == d * h, p + "attn_q (q)");
+            need(f.at(p + "attn_k.weight").ne[0] == c.n_embd && f.at(p + "attn_k.weight").ne[1] == d * h * r, p + "attn_k (k)");
+            need(f.at(p + "attn_v.weight").ne[0] == c.n_embd && f.at(p + "attn_v.weight").ne[1] == v * h * r, p + "attn_v (v)");
+            need(f.at(p + "attn_output.weight").ne[0] == v * h && f.at(p + "attn_output.weight").ne[1] == c.n_embd, p + "attn_output");
+            need(f.at(p + "attn_gate.weight").ne[0] == c.n_embd && f.at(p + "attn_gate.weight").ne[1] == v * h, p + "attn_gate");
+            const TensorInfo & cv = f.at(p + "ssm_conv1d.weight");
+            need(cv.ne[0] == c.ssm_conv && cv.ne[1] == c.conv_dim(), p + "ssm_conv1d");
+            need(f.at(p + "ssm_alpha.weight").ne[0] == c.n_embd && f.at(p + "ssm_alpha.weight").ne[1] == h, p + "ssm_alpha");
+            need(f.at(p + "ssm_beta.weight").ne[0] == c.n_embd && f.at(p + "ssm_beta.weight").ne[1] == h * r, p + "ssm_beta");
+            need(f.at(p + "ssm_a.weight").ne[0] == h && f.at(p + "ssm_dt.bias").ne[0] == h, p + "ssm_a / ssm_dt");
+            need(f.at(p + "ssm_norm.weight").ne[0] == v * h, p + "ssm_norm");
+        } else {
+            need(f.at(p + "attn_q.weight").ne[0] == c.n_embd && f.at(p + "attn_q.weight").ne[1] == c.n_head * c.head_dim, p + "attn_q");
+            need(f.at(p + "attn_k.weight").ne[0] == c.n_embd && f.at(p + "attn_k.weight").ne[1] == c.head_dim, p + "attn_k");
+            need(f.at(p + "attn_v.weight").ne[0] == c.n_embd && f.at(p + "attn_v.weight").ne[1] == c.head_dim, p + "attn_v");
+            need(f.at(p + "attn_output.weight").ne[0] == c.n_head * c.head_dim && f.at(p + "attn_output.weight").ne[1] == c.n_embd, p + "attn_output");
+            need(f.at(p + "indexer.attn_k.weight").ne[0] == c.n_embd && f.at(p + "indexer.attn_k.weight").ne[1] == c.idx_dim, p + "indexer.attn_k");
+            need(f.at(p + "indexer.attn_q_b.weight").ne[0] == c.n_embd && f.at(p + "indexer.attn_q_b.weight").ne[1] == c.idx_heads * c.idx_dim, p + "indexer.attn_q_b");
+            need(f.at(p + "indexer.proj.weight").ne[0] == c.n_embd && f.at(p + "indexer.proj.weight").ne[1] == c.idx_heads, p + "indexer.proj");
+            need(f.at(p + "indexer.q_norm.weight").ne[0] == c.n_embd && f.at(p + "indexer.q_norm.bias").ne[0] == c.n_embd, p + "indexer.q_norm");
+            need(f.at(p + "indexer.k_norm.weight").ne[0] == c.idx_dim && f.at(p + "indexer.k_norm.bias").ne[0] == c.idx_dim, p + "indexer.k_norm");
+        }
+        if (!c.n_ff[il] && !c.n_ff_exp[il]) {   // a block with no FFN (no ffn_norm / hc_ffn_*)
+            need(!f.find(p + "ffn_norm.weight"), p + "ffn_norm in a block with no FFN");
+            continue;
+        }
+        need(f.at(p + "ffn_norm.weight").ne[0] == c.n_embd, p + "ffn_norm");
+        for (const char * n : {"hc_ffn_read.weight", "hc_ffn_write.weight"}) need(f.at(p + n).ne[0] == c.hc, p + n);
+        const TensorInfo & mf = f.at(p + "hc_ffn_mix.weight");
+        need(mf.ne[0] == c.hc && mf.ne[1] == c.hc, p + "hc_ffn_mix");
+        if (!c.n_ff_exp[il]) {
+            need(f.at(p + "ffn_up.weight").ne[0] == c.n_embd && f.at(p + "ffn_up.weight").ne[1] == c.n_ff[il], p + "ffn_up");
+            need(f.at(p + "ffn_down.weight").ne[0] == c.n_ff[il] && f.at(p + "ffn_down.weight").ne[1] == c.n_embd, p + "ffn_down");
+        } else {
+            const int64_t dl = c.moe_latent, fe = c.n_ff_exp[il];
+            need(f.at(p + "hc_moe_read.weight").ne[0] == c.hc, p + "hc_moe_read");
+            need(f.at(p + "ffn_pre_exp_norm.weight").ne[0] == c.n_embd, p + "ffn_pre_exp_norm");
+            need(f.at(p + "ffn_gate_inp.weight").ne[0] == c.n_embd && f.at(p + "ffn_gate_inp.weight").ne[1] == c.n_expert, p + "ffn_gate_inp");
+            need(f.at(p + "exp_probs_b.bias").ne[0] == c.n_expert, p + "exp_probs_b");
+            need(f.at(p + "ffn_latent_down.weight").ne[0] == c.n_embd && f.at(p + "ffn_latent_down.weight").ne[1] == dl, p + "ffn_latent_down");
+            need(f.at(p + "ffn_latent_up.weight").ne[0] == dl && f.at(p + "ffn_latent_up.weight").ne[1] == c.n_embd, p + "ffn_latent_up");
+            need(f.at(p + "ffn_routed_norm.weight").ne[0] == dl, p + "ffn_routed_norm");
+            need(f.at(p + "ffn_up_exps.weight").ne[0] == dl && f.at(p + "ffn_up_exps.weight").ne[1] == fe && f.at(p + "ffn_up_exps.weight").ne[2] == c.n_expert, p + "ffn_up_exps");
+            need(f.at(p + "ffn_down_exps.weight").ne[0] == fe && f.at(p + "ffn_down_exps.weight").ne[1] == dl && f.at(p + "ffn_down_exps.weight").ne[2] == c.n_expert, p + "ffn_down_exps");
+            need(f.at(p + "ffn_up_shexp.weight").ne[0] == c.n_embd && f.at(p + "ffn_up_shexp.weight").ne[1] == fe, p + "ffn_up_shexp");
+            need(f.at(p + "ffn_down_shexp.weight").ne[0] == fe && f.at(p + "ffn_down_shexp.weight").ne[1] == c.n_embd, p + "ffn_down_shexp");
+        }
+    }
+    return c;
+}
+
 static InklingConfig load_inkling(const GGUFFile & f) {
     InklingConfig c;
     c.arch_key = f.arch();
@@ -382,6 +534,9 @@ ModelConfig load_config(const GGUFFile & f) {
     } else if (f.arch() == "inkling2" || f.arch() == "inkling2_loop") {
         m.arch = Arch::INKLING;
         m.ink = load_inkling(f);
+    } else if (f.arch() == "nemochonk") {
+        m.arch = Arch::NEMOCHONK;
+        m.nmc = load_nemochonk(f);
     } else {
         throw std::runtime_error("config: unsupported architecture " + f.arch() +
                                  (f.arch() == "qwen3" ? " for chat (an embedding or reranker model? give it to --embed / --rerank)" : ""));
@@ -418,6 +573,21 @@ std::string ModelConfig::summary() const {
           << c.attn_scale << "\n  logits: x " << c.logit_scale << ", softcap " << c.softcap << "; eps " << c.eps << ", post-norm eps " << c.post_eps
           << "; f16 KV " << (double) c.n_global() * 2 * c.n_head_kv * c.head_dim * 2 / 1024.0 << " KiB/token (global layers)\n  global layers:";
         for (int i = 0; i < c.n_layer; ++i) if (!c.is_swa[i]) o << " " << i;
+    } else if (arch == Arch::NEMOCHONK) {
+        const auto & c = nmc;
+        o << "nemochonk: " << c.n_layer << " layers (" << c.n_attn_layers() << " attention, " << c.n_gdp_layers()
+          << " GDP, " << c.n_moe_layers() << " MoE, " << c.n_noffn_layers() << " without FFN), embd " << c.n_embd
+          << ", vocab " << c.n_vocab << ", ctx " << c.n_ctx_train << "\n"
+          << "  hyper-connections: " << c.hc << " streams\n"
+          << "  attention (NoPE): " << c.n_head << " q / 1 kv head x " << c.head_dim << ", scale " << c.attn_scale
+          << ", indexer " << c.idx_heads << " x " << c.idx_dim << " top " << c.idx_topk << "\n"
+          << "  gdp: " << c.ssm_groups << " heads x " << c.v_head() << " (state " << c.ssm_state << "), " << c.ssm_r
+          << " householder steps, conv " << c.ssm_conv << " x " << c.conv_dim() << ", decay_min " << c.decay_min << "\n"
+          << "  moe: " << c.n_expert << " experts, top " << c.n_expert_used << ", latent " << c.moe_latent << ", scale "
+          << c.weights_scale << (c.bias_on_logits ? " (bias on logits)" : " (bias in score)") << ", relu^2 clamp " << c.relu_clamp << "\n"
+          << "  state per sequence " << c.gdp_state_bytes() / 1e6 << " MB, f16 KV " << c.kv_bytes_per_token(4, 4) / 1024.0
+          << " KiB/token, eps " << c.eps << " / ln " << c.ln_eps << "\n  attention blocks:";
+        for (int i = 0; i < c.n_layer; ++i) if (!c.is_recr[i]) o << " " << i;
     } else {
         const auto & c = ink;
         o << c.arch_key << ": " << c.n_block << " blocks, " << c.n_eval << " evaluations (blocks " << c.loop_start << "-" << c.loop_end - 1

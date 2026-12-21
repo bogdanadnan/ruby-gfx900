@@ -8,6 +8,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "nemochonk.h"
 #include <memory>
 #include "device.h"
 #include <cstdio>
@@ -36,6 +37,7 @@ int main(int argc, char ** argv) {
     in.read((char *) tokens.data(), tokens.size() * 4);
     int32_t first = (int32_t) n_ctx / 2;
     if (tail) in.read((char *) &first, 4);
+    if (const char * e = getenv("G9_KLD_FIRST")) first = atoi(e);   // a base written with the fork's G9_KLD_FIRST
     if (!in || first < 1 || first >= (int) n_ctx - 1) { fprintf(stderr, "bad kldbase header\n"); return 1; }
     const int nscore = n_ctx - 1 - first, nv = 2 * ((n_vocab + 1) / 2) + 4;
     const int off = tail ? first : 0;   // --prefill host logits start at this position
@@ -47,15 +49,20 @@ int main(int argc, char ** argv) {
     const int bos = (int) f.get_int("tokenizer.ggml.bos_token_id", -1);
     std::unique_ptr<Qwen35> qm;
     std::unique_ptr<Inkling> im;
+    std::unique_ptr<Nemochonk> nm;
     if (mc.arch == Arch::QWEN35) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
         qm.reset(new Qwen35(f, mc.qwen, o));
+    } else if (mc.arch == Arch::NEMOCHONK) {
+        if (pf) { fprintf(stderr, "g9-kld: nemochonk is decode only (no --prefill)\n"); return 1; }
+        NemochonkOptions o; o.n_ctx = (int) n_ctx;
+        nm.reset(new Nemochonk(f, mc.nmc, o));
     } else {
         InkOptions o; o.n_ctx = (int) n_ctx; o.all_logits = true;   // --prefill: chunks of G9_INK_UB (1024) tokens through Inkling::forward
         if (getenv("G9_INK_UB")) o.n_ubatch = atoi(getenv("G9_INK_UB"));
         im.reset(new Inkling(f, mc.ink, o));
     }
-    const int m_vocab = qm ? qm->n_vocab() : im->n_vocab();
+    const int m_vocab = qm ? qm->n_vocab() : im ? im->n_vocab() : nm->n_vocab();
     if (m_vocab != n_vocab) { fprintf(stderr, "vocab %d vs base %d\n", m_vocab, n_vocab); return 1; }
     printf("kld: %s vs %s\n  n_ctx %u, %d chunks (running %d), vocab %d, add_bos %d, scored %d per chunk (from position %d)\n", argv[1], argv[2],
            n_ctx, n_chunk, std::min(n_chunk, max_chunks), n_vocab, add_bos, nscore, first);
@@ -69,7 +76,7 @@ int main(int argc, char ** argv) {
     for (int ch = 0; ch < std::min(n_chunk, max_chunks); ++ch) {
         in.read((char *) base.data(), base.size() * 2);
         if (!in) { fprintf(stderr, "short read at chunk %d\n", ch); return 1; }
-        if (qm) qm->reset(); else im->reset();
+        if (qm) qm->reset(); else if (im) im->reset(); else nm->reset();
         const int32_t * tk = tokens.data() + (size_t) ch * n_ctx;
         double c_kld = 0; long c_same = 0;
         if (pf) {
@@ -86,12 +93,13 @@ int main(int argc, char ** argv) {
                         if (j0 + t >= off) im->logits_to_host(all.data() + (size_t) (j0 + t - off) * n_vocab, t);
                 }
         }
-        for (int j = 0; j < (int) n_ctx - 1; ++j) {
+        const int maxpos = getenv("G9_KLD_MAXPOS") ? atoi(getenv("G9_KLD_MAXPOS")) : (int) n_ctx - 1;
+        for (int j = 0; j < maxpos; ++j) {
             const int tok = (j == 0 && add_bos) ? bos : tk[j];
-            if (!pf) { if (qm) qm->decode(tok); else im->decode(tok); }
+            if (!pf) { if (qm) qm->decode(tok); else if (im) im->decode(tok); else nm->decode(tok); }
             if (j < first) continue;
             if (pf) memcpy(lg.data(), all.data() + (size_t) (j - off) * n_vocab, (size_t) n_vocab * 4);
-            else if (qm) qm->logits_to_host(lg.data()); else im->logits_to_host(lg.data());
+            else if (qm) qm->logits_to_host(lg.data()); else if (im) im->logits_to_host(lg.data()); else nm->logits_to_host(lg.data());
             const uint16_t * bp = base.data() + (size_t) (j - first) * nv;
             float scale, minlp;
             memcpy(&scale, bp, 4); memcpy(&minlp, bp + 2, 4);
@@ -111,6 +119,32 @@ int main(int argc, char ** argv) {
                 if (lpb > -16.f) kld += expf(lpb) * (lpb - lg[i] + mx + lse);
             }
             klds.push_back(kld);
+            if (const char * dpos = getenv("G9_NM_DELTA")) {
+                if (atoi(dpos) == j) {
+                    printf("  delta at pos %d: base_lp / our_lp / diff for the top 12 base tokens\n", j);
+                    std::vector<int> idx(n_vocab);
+                    for (int i = 0; i < n_vocab; ++i) idx[i] = i;
+                    std::partial_sort(idx.begin(), idx.begin() + 12, idx.end(), [&](int a, int b) { return bp[a] > bp[b]; });
+                    double dsum = 0, d2 = 0; int dn = 0; float dmin = 1e9f, dmax = -1e9f; int imin = 0, imax = 0;
+                    for (int i = 0; i < n_vocab; ++i) {
+                        const float bl = scale * bp[i] + minlp;
+                        if (bl < -9.0f) continue;
+                        const float d = (lg[i] - mx - lse) - bl;
+                        dsum += d; d2 += (double) d * d; ++dn;
+                        if (d < dmin) { dmin = d; imin = i; }
+                        if (d > dmax) { dmax = d; imax = i; }
+                    }
+                    for (int k = 0; k < 12; ++k) {
+                        const int i = idx[k];
+                        const float bl = scale * bp[i] + minlp;
+                        printf("    %6d: base %8.3f ours %8.3f diff %+7.3f\n", i, bl, lg[i] - mx - lse, (lg[i] - mx - lse) - bl);
+                    }
+                    printf("    tokens with base_lp > -9: %d, diff mean %+.4f rms %.4f, min %+.3f (%d), max %+.3f (%d)\n", dn, dsum / dn,
+                           sqrt(d2 / dn), dmin, imin, dmax, imax);
+                }
+            }
+            if (getenv("G9_NM_DUMP") && kld > atof(getenv("G9_NM_DUMP")))
+                printf("  pos %d (token %d): kld %.5f ours %d (%.3f) base %d (%.3f)\n", j, nt, kld, imax, mx, imax_b, pmax);
             c_kld += kld; c_same += imax == imax_b;
             s_nll += nll; s_nll_base += nll_base;
             const double pd = exp(-nll) - exp(-nll_base);

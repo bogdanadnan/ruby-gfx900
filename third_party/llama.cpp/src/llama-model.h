@@ -659,6 +659,7 @@ struct llama_layer {
     struct ggml_tensor * hc_ffn_mix          = nullptr;
     struct ggml_tensor * hc_ffn_read         = nullptr;
     struct ggml_tensor * hc_ffn_write        = nullptr;
+    struct ggml_tensor * hc_moe_read         = nullptr;
     struct ggml_tensor * attn_pass_lora_down = nullptr;
     struct ggml_tensor * attn_pass_lora_up   = nullptr;
     struct ggml_tensor * attn_pass_gate      = nullptr;
@@ -814,6 +815,7 @@ struct llama_model {
     struct ggml_tensor * tok_norm_b = nullptr;
 
     struct ggml_tensor * output_norm     = nullptr;
+    struct ggml_tensor * hc_head_read    = nullptr;
     struct ggml_tensor * output_res_score = nullptr; // kimi-k3: final cross-layer residual mix
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;

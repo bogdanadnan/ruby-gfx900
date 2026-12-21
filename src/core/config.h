@@ -7,7 +7,7 @@
 
 namespace g9 {
 
-enum class Arch { QWEN35, INKLING, GLIMMER };
+enum class Arch { QWEN35, INKLING, GLIMMER, NEMOCHONK };
 
 // Qwen3.8 dense hybrid (arch "qwen35"): gated-delta-net layers + full attention every N, optional MTP (nextn) blocks.
 // Its MoE variant (arch "qwen35moe", Qwen3.6-35B-A3B): the same blocks, every FFN a routed MoE plus a shared expert.
@@ -112,11 +112,53 @@ struct GlimmerConfig {
     int n_swa_layers() const { return n_layer - n_global(); }
 };
 
+// NemoChonk Nano 95B-A7B (arch "nemochonk"; llama.cpp src/models/nemochonk.cpp): hyper-connected hybrid.
+//   streams: hc = 3 residual streams of n_embd; a sub-block's input is rms(sum_s r_s * stream_s) * norm; its output is
+//   mixed back: stream' = mix (3 x 3) * streams + w_s * out (the mixer carries the residual, nothing is added)
+//   attention blocks (head_count_kv 1): MQA NoPE, 16 q heads x 256, plus a lightning indexer (k layer-normed into a
+//   per-layer cache, q layer-normed -> idx_heads x idx_dim, per-head weights, top idx_topk keys: attention over those)
+//   GDP blocks (head_count_kv 0): gated delta product, ssm_r = 3 Householder steps a token, l2 norm 1e-6, the decay g
+//   (softplus(alpha + dt_b) * ssm_a) on the first step only, the read on the last, v 64 -> 128 padded, silu gate,
+//   per-head rms norm (eps) * ssm_norm, then attn_output
+//   FFN blocks: dense relu^2 (clamp relu_clamp) of n_ff, or a latent MoE: two reads of the streams (ffn_norm for the
+//   shared expert, ffn_pre_exp_norm for the router / latent), router logits + latent_down (moe_latent) -> the top
+//   n_expert_used of n_expert (sigmoid scores, bias in the score space, renormalised, x weights_scale) run relu^2 on
+//   moe_latent -> n_ff_exp -> latent, latent rms norm (ffn_routed_norm), latent_up; plus a shared relu^2 expert
+//   (n_ff_exp) on the full width. Blocks with neither n_ff nor n_ff_exp have no FFN at all.
+struct NemochonkConfig {
+    int n_layer = 0, n_embd = 0, n_vocab = 0, n_ctx_train = 0;
+    int n_head = 0, head_dim = 0;
+    float eps = 0;                 // rms norms (attention.layer_norm_rms_epsilon)
+    float ln_eps = 0;              // indexer layer norms (attention.layer_norm_epsilon)
+    float attn_scale = 0;
+    std::vector<bool> is_recr;     // per layer: a GDP block (head_count_kv 0)
+    std::vector<int> n_ff;         // per layer: dense FFN width (0: none)
+    std::vector<int> n_ff_exp;     // per layer: expert FFN width (0: no MoE)
+    int hc = 3;                    // hyper-connection streams
+    int n_expert = 0, n_expert_used = 0, moe_latent = 0;
+    bool weights_norm = true, bias_on_logits = false;   // expert_weights_norm; router_bias_space = logit
+    float weights_scale = 1.0f;
+    int idx_heads = 0, idx_dim = 0, idx_topk = 0;
+    int ssm_conv = 0, ssm_inner = 0, ssm_state = 0, ssm_groups = 0, ssm_r = 3;
+    float decay_min = 0.0f;        // ssm.decay_min when negative: clamp g below it
+    float relu_clamp = 16.0f;
+
+    int v_head() const { return ssm_groups ? ssm_inner / ssm_groups : 0; }
+    int conv_dim() const { return ssm_groups * (ssm_state + ssm_r * (ssm_state + v_head())); }
+    int n_attn_layers() const;
+    int n_gdp_layers() const;
+    int n_moe_layers() const;
+    int n_noffn_layers() const;
+    size_t gdp_state_bytes() const;   // one sequence: ssm (fp32) + conv
+    size_t kv_bytes_per_token(int kx2, int vx2) const;
+};
+
 struct ModelConfig {
     Arch arch;
     QwenConfig qwen;
     InklingConfig ink;
     GlimmerConfig glim;
+    NemochonkConfig nmc;
     std::string summary() const;
 };
 

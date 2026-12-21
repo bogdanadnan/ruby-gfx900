@@ -1,0 +1,117 @@
+// NemoChonk Nano 95B-A7B (arch "nemochonk") forward pass: decode only, one token at a time.
+//   G9_SPLIT=d0,d1[,d2...]:K0[,K1...]        the layer split: a card a side (as glimmer)
+//   G9_SPLIT=d0,d1;e0,e1[;...]:K0[,K1...]    the hybrid: a pair of cards a side. Every block's row matrices are split by
+//       rows (a head, or half the rows) and their column matrices by the same half of the hidden dim, so each card holds
+//       half the weights of its side's blocks; the block's output vector is one all-reduce over the pair's P2P link.
+// The arithmetic is llama.cpp src/models/nemochonk.cpp (the KLD reference); NemochonkConfig (config.h) has the block.
+// Attention is dense here (n_kv <= idx_topk keys: llama.cpp's own threshold), so the lightning indexer is not run and a
+// token past idx_topk positions is refused.
+#pragma once
+#include <memory>
+#include <string>
+#include <vector>
+#include "config.h"
+#include "gguf_file.h"
+#include "model.h"
+#include "mv.h"
+
+namespace g9 {
+
+struct NemochonkOptions {
+    int n_ctx = 4096;
+};
+
+bool nemochonk_is_mat(const TensorInfo & t);   // the tensors Nemochonk uploads as matrices (Weights::load is_mat)
+
+struct NmComm;
+
+// one card: its share of the weights, its stream, its scratch and its state
+struct NmSlot {
+    int dev = 0, side = 0, rank = 0;
+    hipStream_t st = nullptr;
+    Weights w;
+    std::vector<DevBuf> reg;                    // its scratch (the current slot's live in the engine's members)
+    std::vector<DevBuf> gv;                     // its GDP vectors: a layer's conv, alpha, beta, dt, a, norm (6 a layer)
+    std::vector<DevBuf> kvk, kvv, ssm, convs;   // per layer of its side
+    NmComm * comm = nullptr;                    // the pair's all-reduce (nullptr: a one card side)
+    float * pin = nullptr;
+    hipEvent_t pin_ev = nullptr;
+};
+
+class Nemochonk {
+public:
+    Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const NemochonkOptions & o);
+    ~Nemochonk();
+    const NemochonkConfig & cfg() const { return c_; }
+    int n_vocab() const { return c_.n_vocab; }
+    int n_ctx() const { return o_.n_ctx; }
+    int n_past() const { return n_past_; }
+    hipStream_t stream() const { return st_; }
+    void reset();                            // empty sequence: zero the recurrent state, n_past 0
+    // one token at n_past; returns device logits (a pair's head splits the vocabulary: use logits_to_host), n_past + 1
+    const float * decode(int32_t token);
+    void logits_to_host(float * out) const;  // n_vocab floats, synchronous
+
+private:
+    void pass(int32_t token);
+    void layer(int il);
+    void run_attn(int il);
+    void run_gdp(int il);
+    void run_ffn(int il);
+    void run_moe(int il);
+    void mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true);
+    void read_hc(int il, const char * hc, const char * norm, float * out, void * outq);
+    void write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2 = nullptr);
+    void go_slot(int si);
+    int slot_of(int side, int rank) const { return side * NG_ + rank; }
+    int cur_slot() const { return slot_of(side_, rank_); }
+    NmSlot & S() { return slots_[cur_slot()]; }
+    const NmSlot & S() const { return slots_[cur_slot()]; }
+    int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
+    int home_side() const { return nside_ - 1; }
+    const Weights & Wof(int il) const { return slots_[slot_of(side_of_layer(il), rank_)].w; }
+    const DevMat & M(int il, const char * n) const { return Wof(il).mat("blk." + std::to_string(il) + "." + n); }
+    const float * V(int il, const char * n) const { return Wof(il).vec("blk." + std::to_string(il) + "." + n); }
+    const float * GV(int il, int k) const { return slots_[cur_slot()].gv[(size_t) il * 6 + k].as<float>(); }
+    const DevMat & lm() const { return slots_[cur_slot()].w.mat("output.weight"); }
+    const float * Gl(const char * n) const { return slots_[cur_slot()].w.vec(n); }   // a global vector (the head's)
+    int conv_dim_r() const { return HR_ * DL_ * (1 + SR_) + SR_ * HR_ * VG_; }      // the conv channels a rank runs
+
+    const GGUFFile & f_;
+    NemochonkConfig c_;
+    NemochonkOptions o_;
+    const TensorInfo * emb_ = nullptr;
+    hipStream_t st_ = nullptr;
+    int dev_ = 0, side_ = 0, rank_ = 0;
+    int n_past_ = 0;
+    int E_ = 0, Hq_ = 0, HD_ = 0, G_ = 0, VG_ = 0, SR_ = 0, DL_ = 0, FD_ = 0;   // embd, q heads, head dim, groups, v head, steps, state, ff
+    int HQR_ = 0, HR_ = 0;                  // the q heads / ssm groups one rank runs
+    int NG_ = 1, nside_ = 0;                // cards a side, sides
+    bool paired_ = false;                   // a side is a pair: the row split
+    std::vector<int> cuts_;
+    std::vector<NmSlot> slots_;
+    std::vector<std::unique_ptr<NmComm>> comms_;
+    std::vector<unsigned> bar_next_;        // the fused expert kernel's barrier target, one a slot
+    std::vector<DevBuf *> reg_;             // the current scratch, in NmSlot::reg's order
+    float * xfer_ = nullptr;                // the hop's pinned stage: (nside - 1) x 3 x E floats
+    float * lpin_ = nullptr;                // the logits' pinned stage (n_vocab floats)
+
+    // scratch on the current slot (copies per slot in NmSlot::reg)
+    DevBuf streams_;                         // [3][E]
+    DevBuf xa_, xb_, aq8_, bq8_;             // read results (E floats) and their q8_1
+    DevBuf out_;                             // a sub-block's output (E floats)
+    DevBuf qk_, kd_, vd_, ao_, ao8_;         // attention: q [heads * HD], k / v [HD], out [heads * HD] + q8
+    DevBuf qkv_;                             // gdp: conv input / mixed [conv channels]
+    DevBuf galpha_, gbeta_, gg_, gdp_, gdp8_;   // gdp: alpha [G], beta [steps * G], decay [G], out [G * VG] + q8
+    DevBuf mid_, mid8_, sh_;                 // dense / shared expert up [ff] + q8, shared out [E]
+    DevBuf part_;                            // a split-K matvec's partial rows
+    DevBuf ou2_;                             // a MoE block's two partial outputs: routed [E], shared [E]
+    DevBuf lat_, lat8_, up10_, up10_8_, dn10_, glat_;   // routed experts; glat_: the router logits then the latent
+    DevBuf moe_logits_, moe_ids_, moe_w_, bar_;
+    DevBuf embd_d_;
+    DevBuf xf_, xf8_, logits_;
+    float * pin_ = nullptr;
+    hipEvent_t pin_ev_ = nullptr;
+};
+
+} // namespace g9

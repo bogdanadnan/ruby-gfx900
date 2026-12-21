@@ -20,6 +20,7 @@
 #include "qwen35.h"
 #include "inkling.h"
 #include "glimmer.h"
+#include "nemochonk.h"
 #include "fit.h"
 #include "mtp_head.h"
 #include <cstdio>
@@ -39,6 +40,7 @@ static int block_of(const std::string & n) {   // blk.<i>. -> i, else -1
 static bool engine_mat(const ModelConfig & mc, const TensorInfo & t) {
     if (mc.arch == Arch::QWEN35) return qwen35_is_mat(t, mc.qwen.qwen4);
     if (mc.arch == Arch::GLIMMER) return glimmer_is_mat(t);
+    if (mc.arch == Arch::NEMOCHONK) return nemochonk_is_mat(t);
     return inkling_is_mat(t);
 }
 
@@ -48,7 +50,7 @@ static void layouts(const GGUFFile & f, const ModelConfig & mc) {
     if (!qwen) for (int b : mc.ink.eval_block()) visits[b]++;
     const bool tied = f.find("output.weight") == nullptr;
     const int used = qwen ? (mc.qwen.moe ? mc.qwen.n_expert_used : 1) : mc.ink.n_expert_used;
-    printf("# arch %s tied %d n_expert_used %d\n", mc.arch == Arch::GLIMMER ? "muse-glimmer" : qwen ? (mc.qwen.qwen4 ? "qwen4" : "qwen35") : "inkling",
+    printf("# arch %s tied %d n_expert_used %d\n", mc.arch == Arch::GLIMMER ? "muse-glimmer" : mc.arch == Arch::NEMOCHONK ? "nemochonk" : qwen ? (mc.qwen.qwen4 ? "qwen4" : "qwen35") : "inkling",
            tied ? 1 : 0, used);
     std::map<std::string, V4Layout> L;
     std::vector<const TensorInfo *> mats;
