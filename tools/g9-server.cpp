@@ -125,6 +125,11 @@ struct GenOut {
     double t_prompt = 0, t_gen = 0;
 };
 
+// the two rates of a request's log line: prompt tokens a second (the ones it actually read; the reused prefix is not read)
+// and reply tokens a second
+static double prefill_tps(const GenOut & o) { return o.t_prompt > 0 ? (double) (o.n_prompt - o.n_reused) / o.t_prompt : 0.0; }
+static double decode_tps(const GenOut & o) { return o.t_gen > 0 ? (double) o.n_gen / o.t_gen : 0.0; }
+
 // length of the valid UTF-8 prefix of s (a piece may end inside a multi-byte character)
 static size_t utf8_ok(const std::string & s) {
     size_t i = s.size(), back = 0;
@@ -646,8 +651,9 @@ private:
         j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
         const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt);
-        fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
-                s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
+        fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), prefill %.0f tok/s, "
+                "%d generated (%s), decode %.1f tok/s, %s%s",
+                s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, prefill_tps(o), o.n_gen, o.finish.c_str(), decode_tps(o),
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
         if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
         if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
@@ -2115,8 +2121,8 @@ public:
             m.reset(); cur_.clear(); cur_imgs_.clear();   // the state is unknown after an error: the next request restores or starts over
             throw;
         }
-        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
-                out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, prefill %.0f tok/s, %d generated (%s), decode %.1f tok/s\n", out.n_prompt,
+                out.n_reused, out.t_prompt, prefill_tps(out), out.n_gen, out.finish.c_str(), decode_tps(out));
         if (!r.imgs.empty())
             fprintf(stderr, "g9-server: images %zu, rows %d: encoder cache hits %d, decoder prefix reused %d of %d image rows (%d of %d tokens)\n",
                     r.imgs.size(), out.img_rows, out.enc_hits, out.img_rows_reused, out.img_rows, out.n_reused, out.n_prompt);
@@ -2211,8 +2217,8 @@ public:
             if (!j->cancel && !on_text(t, false)) j->cancel = true;
         }
         if (!j->err.empty()) throw std::runtime_error(j->err);
-        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", j->out.n_prompt, j->out.n_reused,
-                j->out.t_prompt, j->out.n_gen, j->out.finish.c_str(), j->out.t_gen > 0 ? j->out.n_gen / j->out.t_gen : 0.0);
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, prefill %.0f tok/s, %d generated (%s), decode %.1f tok/s\n", j->out.n_prompt,
+                j->out.n_reused, j->out.t_prompt, prefill_tps(j->out), j->out.n_gen, j->out.finish.c_str(), decode_tps(j->out));
         on_text(j->out.text, true);
         return j->out;
     }
