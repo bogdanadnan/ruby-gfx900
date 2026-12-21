@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -389,6 +390,55 @@ static std::vector<int> gl_split_ints(const std::string & s, const char * all, c
     }
     return v;
 }
+
+// G9_GL_PROF=1: per-op GPU time (a HIP event pair around each launch group; the pass end syncs and sums them).
+// Events are created per op and destroyed after the pass: only for measurement, never on a normal run.
+namespace {
+struct GlProfItem { const char * nm; hipEvent_t a, b; };
+std::vector<GlProfItem> g_prof;
+std::map<std::string, std::pair<double, long>> g_prof_sum;
+long g_prof_n = 0;
+bool gl_prof_on() {
+    static const bool v = getenv("G9_GL_PROF") && atoi(getenv("G9_GL_PROF")) != 0;
+    return v;
+}
+void prof_begin(const char * nm, hipStream_t st, int rank) {
+    if (!gl_prof_on() || rank != 0) return;   // rank 0's stream only: rank 1 runs the same launches in parallel
+    hipEvent_t a = nullptr, b = nullptr;
+    (void) hipEventCreateWithFlags(&a, 0);
+    (void) hipEventCreateWithFlags(&b, 0);
+    (void) hipEventRecord(a, st);
+    g_prof.push_back({nm, a, b});
+}
+void prof_end(hipStream_t st, int rank) {
+    if (!gl_prof_on() || rank != 0 || g_prof.empty()) return;
+    (void) hipEventRecord(g_prof.back().b, st);
+}
+void prof_pass_done(int every, double wall_ms) {
+    if (!gl_prof_on()) return;
+    for (const auto & it : g_prof) {
+        float ms = 0.0f;
+        if (hipEventElapsedTime(&ms, it.a, it.b) == hipSuccess) {
+            auto & e = g_prof_sum[it.nm];
+            e.first += ms;
+            e.second++;
+        }
+        (void) hipEventDestroy(it.a);
+        (void) hipEventDestroy(it.b);
+    }
+    g_prof.clear();
+    if (++g_prof_n % every) return;
+    double tot = 0;
+    long ops = 0;
+    for (const auto & kv : g_prof_sum) { tot += kv.second.first; ops += kv.second.second; }
+    fprintf(stderr, "[prof] %ld passes, %.2f ms a pass (kernels %.2f ms a pass, gaps %.2f ms):\n", g_prof_n, wall_ms, tot / g_prof_n,
+            wall_ms - tot / g_prof_n);
+    for (const auto & kv : g_prof_sum)
+        fprintf(stderr, "[prof]   %-10s %7.3f ms/pass  %5.1f %%  %4ld ops/pass  %6.1f us an op\n", kv.first.c_str(), kv.second.first / g_prof_n,
+                100.0 * kv.second.first / (tot > 0 ? tot : 1), kv.second.second / g_prof_n, kv.second.first / kv.second.second * 1000.0);
+    fflush(stderr);
+}
+}  // namespace
 
 // ------------------------------------------------------------------ construction
 
@@ -903,6 +953,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm) {
     const GlimmerConfig & c = c_;
     const int E = c.n_embd, F = c.n_ff, Hq = c.n_head, Hkv = c.n_head_kv;
     tap(il, nt);
+    prof_begin("attn.qkvg", st_, rank_);
     // ---- attention on xn_ (= rms(x) * attn_norm, q8_ its q8_1)
     const DevMat & Wq = M(il, "attn_q.weight"), & Wk = M(il, "attn_k.weight"), & Wv = M(il, "attn_v.weight"), & Wg = M(il, "attn_gate.weight");
     if (gemm) {
@@ -923,6 +974,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm) {
         mv(Wk, nullptr, q8_.p, k_.as<float>(), nt);
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
     }
+    prof_end(st_, rank_);
+    prof_begin("attn.core", st_, rank_);
     const bool swa = c.is_swa[il];
     const float ts = powf(swa ? c.rope_base_swa : c.rope_base, -2.0f / HD);
     k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
@@ -930,30 +983,37 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm) {
     const bool pf = nt > NMAX;
     if (pf) attn_pf(il, nt, p0);
     else attn_dec(il, nt, p0);   // also the q8_1 of ao_ into q8_
+    prof_end(st_, rank_);
+    prof_begin("attn.out", st_, rank_);
     const DevMat & Wo = M(il, "attn_output.weight");
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
     else mv(Wo, ao_.as<float>(), Wo.quant() ? q8_.p : nullptr, t_.as<float>(), nt);
+    prof_end(st_, rank_);
+    prof_begin("ts.sum", st_, rank_);
     ts_sum(t_.as<float>(), (size_t) nt * E);
+    prof_end(st_, rank_);
+    prof_begin("mix", st_, rank_);
     const dim3 mg((E + NBS - 1) / NBS, nt);
     k_gl_mix<1><<<mg, NBS, 0, st_>>>(xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_attention_norm.weight"), c.post_eps,
         xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.as<float>(), (gl_q8_1 *) q8_.p, E);
+    prof_end(st_, rank_);
     cur_ ^= 1;
+    prof_begin("ffn.gu", st_, rank_);
     // ---- FFN: down(silu(gate . xn) * (up . xn))
     const DevMat & Wfg = M(il, "ffn_gate.weight"), & Wfu = M(il, "ffn_up.weight"), & Wfd = M(il, "ffn_down.weight");
     static const bool glu_on = env_int("G9_NO_GLU", 0) == 0;
     const bool glu = glu_on && mv_q8_glu_ok(Wfu, Wfg);
     const int n = nt * F;
+    bool fused = false, q8in = false;   // fused: mv_q8_glu wrote silu(g) * u into fg_; q8in: the product's q8_1 is in q8_
     if (gemm) {
         const DevMat * W[2] = {&Wfg, &Wfu};
         float * out[2] = {fg_.as<float>(), fu_.as<float>()};
         gemm_->run_multi(W, 2, xn_.as<float>(), E, out, nt);
         k_gl_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
-        gemm_->run(Wfd, fg_.as<float>(), F, t_.as<float>(), E, nt);
     } else {
         const bool w4gu = use_w4(Wfg, nt) && gl_w4_ok(Wfu) && Wfu.L.K == Wfg.L.K;
-        if (nt == 1 && glu && !w4gu && mv_q8_glu(Wfu, Wfg, q8_.p, fg_.as<float>(), st_)) {   // decode: gate + up + SwiGLU in one kernel
-            mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
-        } else {
+        if (nt == 1 && glu && !w4gu && mv_q8_glu(Wfu, Wfg, q8_.p, fg_.as<float>(), st_)) fused = true;   // decode: gate + up + SwiGLU in one kernel
+        else {
             if (w4gu) {
                 const DevMat * W[2] = {&Wfg, &Wfu};
                 float * out[2] = {fg_.as<float>(), fu_.as<float>()};
@@ -966,15 +1026,24 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm) {
             if (Wfd.quant() && n % 256 == 0) {   // the product straight to q8_1 (k_quantize_q8_1's numbers, one launch less)
                 if (glu) k_gl_silu_q8<true><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n);
                 else k_gl_silu_q8<false><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n);
-                mv(Wfd, nullptr, q8_.p, t_.as<float>(), nt);
+                q8in = true;
             } else {
                 if (glu) k_gl_silu_mul_glu<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
                 else k_gl_silu_mul<<<(n + 255) / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), fg_.as<float>(), n);
-                mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
             }
         }
     }
+    prof_end(st_, rank_);
+    prof_begin("ffn.dn", st_, rank_);
+    if (gemm) gemm_->run(Wfd, fg_.as<float>(), F, t_.as<float>(), E, nt);
+    else if (fused) mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
+    else if (q8in) mv(Wfd, nullptr, q8_.p, t_.as<float>(), nt);
+    else mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
+    prof_end(st_, rank_);
+    prof_begin("ts.sum", st_, rank_);
     ts_sum(t_.as<float>(), (size_t) nt * E);
+    prof_end(st_, rank_);
+    prof_begin("mix", st_, rank_);
     const bool last = il + 1 == c.n_layer;
     // a layer split's cut: the next layer is another card's, so its attn_norm is a separate launch after the hop (pass())
     const bool cut_after = !cuts_.empty() && !last && side_of_layer(il + 1) != side_of_layer(il);
@@ -985,6 +1054,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm) {
         k_gl_mix<1><<<mg, NBS, 0, st_>>>(xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_ffw_norm.weight"), c.post_eps,
             xres_[cur_ ^ 1].as<float>(), last ? w_.vec("output_norm.weight") : V(il + 1, "attn_norm.weight"), c.eps, xn_.as<float>(),
             (gl_q8_1 *) q8_.p, E);
+    prof_end(st_, rank_);
     cur_ ^= 1;
 }
 
@@ -1019,28 +1089,46 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     const int p0 = n_past_;
     if (p0 + nt > o_.n_ctx) throw std::runtime_error("glimmer: context full (" + std::to_string(o_.n_ctx) + " tokens)");
     const bool gemm = nt > NMAX || (vgemm_ > 0 && nt >= vgemm_);   // prefill chunks; G9_GL_VERIFY_GEMM: verify too (attention stays attn_dec)
+    const bool prof = gl_prof_on();
+    const auto tp0 = std::chrono::steady_clock::now();
     if (!cuts_.empty()) go_side(0);   // the pass starts at side 0 (between calls the home side is current)
     if (gemm) gemm_->begin();
+    prof_begin("entry", st_, rank_);
     swa_slide(p0, nt);
     upload_rows(rows, nt);
     // x = rms(embd) (no weight); xn = rms(x) * attn_norm of layer 0
     k_gl_mix<0><<<dim3((c.n_embd + NBS - 1) / NBS, nt), NBS, 0, st_>>>(t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
         V(0, "attn_norm.weight"), c.eps, xn_.as<float>(), (gl_q8_1 *) q8_.p, c.n_embd);
+    prof_end(st_, rank_);
     for (int il = 0; il < c.n_layer; ++il) {
         if (!cuts_.empty() && side_of_layer(il) != side_) {   // a cut: the residual to the next side's card
+            prof_begin("hop", st_, rank_);
             hop(xres_[cur_], (size_t) nt * c.n_embd * 4);
+            prof_end(st_, rank_);
             if (gemm) gemm_->begin();
         }
-        if (!cuts_.empty() && il > 0 && side_of_layer(il) != side_of_layer(il - 1))   // the cut layer's attn_norm (k_gl_mix MODE 3)
+        if (!cuts_.empty() && il > 0 && side_of_layer(il) != side_of_layer(il - 1)) {   // the cut layer's attn_norm (k_gl_mix MODE 3)
+            prof_begin("mix", st_, rank_);
             k_gl_mix<3><<<dim3((c.n_embd + NBS - 1) / NBS, nt), NBS, 0, st_>>>(xres_[cur_].as<float>(), nullptr, nullptr, 0.0f, nullptr,
                 V(il, "attn_norm.weight"), c.eps, xn_.as<float>(), (gl_q8_1 *) q8_.p, c.n_embd);
+            prof_end(st_, rank_);
+        }
         layer(il, nt, p0, gemm);
     }
     if (!taps_.empty() && rank_ == 0) {
         tap_n_ = nt; tap_p0_ = p0;
         if (on_tap) on_tap(tapb_.as<float>(), nt, p0);
     }
-    return pass_head(nt, lm, host);
+    prof_begin("head", st_, rank_);
+    const float * lg = pass_head(nt, lm, host);
+    prof_end(st_, rank_);
+    if (prof && rank_ == 0) {
+        if (!cuts_.empty()) sync_sides();
+        G9_CK(hipStreamSynchronize(st_));
+        const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        prof_pass_done(nt > NMAX ? 1 : 4, wall);
+    }
+    return lg;
 }
 
 // ------------------------------------------------------------------ public passes
