@@ -89,7 +89,7 @@ static int run(int argc,char ** argv) {
     std::mutex mutex;
     auto handle=[&](const std::string & line) {
         std::lock_guard<std::mutex> lock(mutex);
-        auto req=Json::parse(line);
+        auto req = parse_request(line);
         Record media{};
         try { media=media_rows(req,vision.get(),ctx); }
         catch(const std::runtime_error & e) { throw std::invalid_argument(e.what()); }

@@ -14,6 +14,8 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 ## Matvec layout and kernels (decode, MTP verify)
 
+**Comparing Qwen tune tables.** Leaving `G9_TUNE` unset lets `g9-gen` look for `<model-stem>.tune` in `../tune/` and then `../../tune/` relative to the executable. Both runs can pick up the same table. Set `G9_TUNE=` (empty) for the built-in choices and `G9_TUNE=/path/to/model.tune` for the tuned run. Check the startup log for the table path and entry count. An empty setting skips the lookup silently. Thanks to [glock2how](https://github.com/G0ldd1/ruby-gfx906/discussions/2#discussioncomment-20602957) for flagging this.
+
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
 | `G9_LAYOUT` | unset (per type and shape table in `pick_layout`) | `v4` forces the v4 (lane = row) layout for every matrix. `row` forces the fork's ROW layout wherever it applies. | A/B a layout against the measured table. | debug |
@@ -44,6 +46,21 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_OUT_YF` | 1 | gfx900, 3 or more columns (`mv9`): the kernels that make the rows `ssm_out` and `attn_output` read also write them unpacked, so `mv9` skips its unpacking launch. UD-Q4_K_XL on two MI25s: 8 columns 18.30 -> 18.20 ms a pass, 16 27.79 -> 27.67. Same numbers. `0`: off. | A/B only. | default |
 | `G9_LM9_P2` | 9 | gfx900: from this many columns the Q6_K lm head runs two blocks a row group. Same numbers. | A/B only. | default |
 | `G9_MV9_P2` | 99 (off) | gfx900: from this many columns `mv9` also cuts matrices of 32 to 63 row groups in two. No gain measured at 4 to 16 columns. Same numbers. | Kernel tuning. | debug |
+
+## Optional Qwen4 kernels
+
+These settings from [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53) default to 0. Leave them unset for normal use. If you test a setting, restart the server and check the reply hashes from [bench6.py](../bench/bench6.py) alongside the decode rate. The benchmark uses the second pass over six prompts and excludes prompt processing.
+
+| Setting | What it changes |
+|---|---|
+| `G9_R3_MOE=3` | Tiles the expert down projection for short batches. Use 2 for paired gate/up only or 1 for both. |
+| `G9_R5_ROUTER=1` | Selects the top eight experts in parallel. |
+| `G9_R6_HC=1` | Splits the hyper-connection mixer work on one card. |
+| `G9_R8_FUSE=1` | Combines small attention operations. |
+| `G9_R9_VER=1` | Changes the gate/up layout for 2–5 verification columns. |
+| `G9_R11_PACK=1` | Repacks supported K-quant experts at load. Packed experts take precedence over R3 and R9. |
+
+Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K gate/up stays on the existing path even if you set `G9_Q6_FUSE=1`, because the fused version changed greedy output.
 
 ## Attention and KV cache
 
@@ -192,14 +209,15 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_INK_GONE` | 1 | g9-server, Inkling (one slot and `--slots`): stop a prompt read between chunks when the client has left, keep what was read (text prompts), end the request as cancelled. `0`: read to the end. | A/B. | default |
 | `G9_RD_SKIP` | 1 | g9-server: the long-read log in the scheduler skips the slot lent to the overlap reader (its tokens may be reassigned meanwhile). `0`: reads it. | A/B. | debug |
 | `G9_VRAM_LIMIT_GB` | unset | g9-gen / g9-server: set the rest of the card aside first, so it behaves like an N GB card (GiB, like a card's nominal size); the fit check and every allocation then see only N GB. | Testing 16 GB cards on a 32 GB one. | test |
-| `G9_PROMPT_WHOLE` | 1 | Tokenize rendered chat history together. Special-token text supplied by the user stays separate. | Set to 0 for per-part tokenization. | on |
+| `G9_PROMPT_WHOLE` | 1 | Tokenize rendered chat history together. Special-token text supplied by the user stays separate. | Set to 0 for per-part tokenization in both text and vision requests. | on |
 | `G9_PARALLEL_DEFAULT` | 1 | Use the template default when the client omits `parallel_tool_calls`. | Set to 0 to default to one call. | on |
 | `G9_ARGS_SET_MAX` | 8 | For Qwen Coder tool grammar, track the argument names used and enforce required names. Above the limit only the required set is tracked if it fits. | Set to 0 for the earlier grammar. | on |
 | `G9_THINK_ROOM` | unset | Reserve space for the answer on Qwen. Set to 1 to enable, 0 to disable. When unset, enabled only for 4B structured JSON with thinking. The automatic reserve starts at 128 available output tokens. | [Thinking budgets](clients.md#thinking-budgets) | model dependent |
 | `G9_THINK_WRAP` | unset | Default sentence to end reasoning when the budget is reached. A request can override it with `reasoning_budget_message`. | With the thinking reserve enabled | optional |
 | `G9_TOOL_GRAMMAR` | 1 | g9-server, requests with tools (`tool_choice` auto): the template's tool-call grammar on the sampler, so a call can only name one of the request's tools and is well formed. `0`: off. | A/B, or if a client relies on free-form calls. | on |
 | `G9_CUT_CALL` | 1 | g9-server: a reply that reaches `max_tokens` inside a tool call ends as `length` (Anthropic `max_tokens`, Ollama `done_reason` length) and the half-written call is not given as a call. `0`: as 2.1.2 (the call went out with `finish_reason` `tool_calls` / `stop_reason` `tool_use` and cut arguments). | A/B. | on |
-| `G9_CTX_400` | 1 | g9-server: a prompt longer than the context is refused with a 400 in each API's own format (OpenAI `context_length_exceeded`, Anthropic `prompt is too long`), before a stream starts. On `/v1/messages` the maximum also keeps room for the reply, min(`max_tokens`, 20000, n_ctx / 4) tokens, so Claude Code's compaction summary fits. `0`: as 2.1.2 (a 500, or an error event inside a stream). | A/B. | on |
+| `G9_CTX_400` | 1 | g9-server: a prompt longer than the context is refused with a 400 in each API's own format (OpenAI `context_length_exceeded`, Anthropic `prompt is too long`), before a stream starts. On `/v1/messages` when `G9_CTX_ROOM` is unset/0, the maximum keeps min(`max_tokens`, 20000, n_ctx / 4) tokens of reply room so Claude Code's compaction summary fits. `0`: as 2.1.2 (a 500, or an error event inside a stream). | A/B. | on |
+| `G9_CTX_ROOM` | 0 | g9-server, with `G9_CTX_400`: a prompt that leaves fewer than N tokens for the reply (or fewer than its `max_tokens`, when that is smaller) gets the same 400, so an agent compacts its chat instead of getting replies cut by the context inside their thinking. Held to half the context. Overrides the `/v1/messages` default room when > 0. | Agents with long chats (Claude Code, Codex): 4096 to 8192. | opt-in |
 | `G9_PEN_ONCE` | 1 | Sampler: the penalties count each reply token once. `0`: as 2.1.2, which counted it twice (`frequency_penalty` twice as strong, `repeat_last_n` half as long). | A/B. | on |
 | `G9_VISION_GPU` | unset (CPU) | g9-server with `--mmproj` (Qwen4, Qwen3.8): where the image and video encoder runs. Unset or `0`: the CPU (the 2.0 default). `1`: always the GPU (needs a build with `-DGGML_HIP=ON`, as the Docker image is; 2-9x faster per image, but its replies are worded differently from the CPU encoder's and it is not yet checked numerically). `auto`: the GPU when, after the model is loaded, the free VRAM holds the projector file plus about 2 GB, else the CPU with a note in the log. See [qwen4-vision.md](qwen4-vision.md). | GPU: time to first token on an image 4 to 15 times shorter (MI50, 512² to 1080p). | default |
 | `G9_VISION_MAX_TOKENS` | unset (the projector's own limit, 4096 for Qwen4) | g9-server with `--mmproj`: at most this many image tokens an image; mtmd downscales a larger one first. Bounds the encoder's VRAM and time, and the prompt rows, on large images. | A 4K screenshot that would take thousands of rows of context. | opt-in |
@@ -226,7 +244,8 @@ See [multi-gpu.md](multi-gpu.md). With Docker, pass them with `-e`.
 |---|---|---|---|---|
 | `G9_SPLIT` | unset | Layer split: `far,home` or `far,home:K`. Card `far` holds layers 0 to K-1, card `home` the rest and the output head; without `K` Ruby picks it from the free memory of both cards. Replies are identical to one card. Qwen3.8 and Qwen4. | Two cards: a model or context that does not fit one, long prompts, several chats at once. Two 16 GB cards. | opt-in |
 | `G9_TSPLIT` | unset | Tensor split: `a,b`, half of every layer on each card, the halves added after each layer. Qwen3.8-27B only (refused on Qwen4 in 2.0: replies under several slots differed from solo ones, and one slot was slower than one card). No separate MTP head file; at most 4 slots. Excludes `G9_SPLIT`. | Faster single-chat decode on Qwen3.8-27B with two cards. | opt-in |
-| `G9_RSPLIT` | unset | Row split, Qwen4 only: `a,b`, half of the attention and GDN heads, of every expert's rows and of the output head on each card, the halves exchanged whole. Replies are identical to one card with `G9_RS_KO=0` (the MoE default cuts `attn_output` / `ssm_out` by columns: another sum order). Works with `--mtp-file` and several slots. Not with `G9_SPLIT`, `G9_TSPLIT`, `--cards` or the DFlash2 drafter. | One chat on two cards (docs/multi-gpu.md has the measured figures). | opt-in |
+| `G9_RSPLIT` | unset | Row split, Qwen4 only: `a,b`, half of the attention and GDN heads, of every expert's rows and of the output head on each card, the halves exchanged whole. Replies are identical to one card with `G9_RS_KO=0` (the MoE default cuts `attn_output` / `ssm_out` by columns: another sum order). Works with `--mtp-file`, multiple slots and the DFlash2 drafter (`--dflash` with MTP enabled). Incompatible with `G9_SPLIT`, `G9_TSPLIT` and `--cards`. | One chat on two cards (docs/multi-gpu.md has the measured figures). | opt-in |
+| `G9_RS_BAL` | 1 | Row split: the two cards' host threads wait for each other spinning on the CPU instead of yielding it, so the second card's work does not wait for a free core. Same numbers. `0`: yield. | A/B only. | default |
 | `G9_RS_DMA` | 128 | Row split: exchanges from this many KiB go through the copy engine, smaller ones through a kernel. `0`: always a kernel. Same numbers. | A/B only. | default |
 | `G9_RS_P2P` | 2 row split, 0 tensor split | Row and tensor split: each exchange's writer stores its half and its flags straight into the reader's VRAM over PCIe P2P; the reader polls and reads its own memory instead of host memory. `2`: symmetric, both cards' halves (when each card reaches the other's VRAM: two MI25s with 16 GiB BARs), else as `1`. `1`: one way, only the card that reaches the other's (upstream's, for a card with a small BAR). Same bytes, same sums. Neither card reaching the other: host memory (a line when the switch is set). Two MI25s, Qwen4 row split: a decode pass 0.17 - 1.07 ms faster (1 - 24 columns), MTP decode +3.3 %, the same bits (check-n, graph check, KLD); prefill even. `0`: host memory (Wave 9). The tensor split (`G9_TSPLIT`) keeps 0 until measured. | A/B only. | default |
 | `G9_RS_P2P_LONG` | 1 symmetric, 0 one way | With `G9_RS_P2P`: the long sums' buffers (`k_ts_suml`, prefill) go P2P too. One way they are slower than host memory on PCIe 3 (64 KiB and up: +25 - 35 %). | A/B only. | experimental |

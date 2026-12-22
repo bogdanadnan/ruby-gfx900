@@ -208,5 +208,63 @@ int main(int argc, char ** argv) {
               "prompt tokens: <|im_end|> typed in a message stays text, not the control token");
     }
     printf("%s\n", fails ? "FAILED" : "ALL PASS");
+    {   // Feed the requested values through the real tool and structured-response samplers.
+        struct NumericCase { const char * value; bool integer; };
+        const NumericCase cases[] = {
+            {"1e-05", false}, {"2.5e-07", false}, {"123456789012345678", true}, {"1766358000123456789", true},
+        };
+        auto walk = [&](Sampler & q, const std::string & t) {
+            for (int32_t k : ids(t)) { if (!q.allowed(k)) return false; q.accept(k); }
+            return true;
+        };
+        for (const auto & c : cases) {
+            const std::string v = c.value;
+            const std::string type = c.integer ? "integer" : "number";
+            const auto schema = common_json::parse("{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"" +
+                                                   type + "\"}},\"required\":[\"n\"]}");
+            common_chat_params jp;
+            jp.grammar = json_schema_to_grammar(schema);
+            jp.generation_prompt = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            Sampler response(sp, tx.n_vocab());
+            const std::string body = "{\"n\":" + v + "}";
+            const auto want = common_json::parse(v);
+            CHECK(response.set_tool_grammar(tx, jp) && walk(response, body) &&
+                  response.allowed(ids("<|im_end|>")[0]) && common_json::parse(body).at("n") == want,
+                  ("response_format preserves " + v).c_str());
+
+            auto tool_input = in;
+            const auto declarations = common_json::array({{{"type", "function"},
+                {"function", {{"name", "record"}, {"description", "Record a numeric value."}, {"parameters", schema}}}}});
+            tool_input.tools = common_chat_tools_parse_oaicompat(declarations);
+            const auto tool_params = common_chat_templates_apply(tx.templates(), tool_input);
+            Sampler tool(sp, tx.n_vocab());
+            const std::string call = "</think>\n\n<tool_call>\n<function=record>\n<parameter=n>\n" +
+                                     v + "\n</parameter>\n</function>\n</tool_call>";
+            bool roundtrip = false;
+            if (tool.set_tool_grammar(tx, tool_params) && walk(tool, call)) {
+                common_chat_parser_params pp(tool_params);
+                pp.parser = tool_params.parser;
+                const auto parsed = common_chat_parse(common_chat_input(call), false, pp);
+                roundtrip = parsed.tool_calls.size() == 1 &&
+                            common_json::parse(parsed.tool_calls[0].arguments).at("n") == want;
+            }
+            CHECK(roundtrip, ("tool preserves " + v).c_str());
+        }
+    }
+    {   // Reject over-budget schema patterns at conversion, before the sampler sees them.
+        const auto string_pattern = [](const char * pattern) {
+            return common_json{{"type", "string"}, {"pattern", pattern}};
+        };
+        bool bounded = false;
+        try { (void) json_schema_to_grammar(string_pattern("^a{257}$")); }
+        catch (const std::invalid_argument &) { bounded = true; }
+        CHECK(bounded, "schema rejects a pattern exceeding the repetition budget");
+        bool ambiguous = false;
+        try { (void) json_schema_to_grammar(string_pattern("^(ab?){2}$")); }
+        catch (const std::invalid_argument &) { ambiguous = true; }
+        CHECK(ambiguous, "schema rejects nested repetition");
+        CHECK(!json_schema_to_grammar(string_pattern("^[0-9]{2,6}$")).empty(),
+              "schema accepts a normal bounded pattern");
+    }
     return fails != 0;
 }

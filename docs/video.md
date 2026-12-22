@@ -1,5 +1,9 @@
 # Video input
 
+From 2.2.1, use `video_url` for videos. A video passed as `image_url` returns HTTP 400. Send the video as a data URL or use a file under the configured `--video-dir`. Remote URLs and playlists are unsupported. Common containers include MP4, WebM, Matroska and AVI. See the [security notice](security-2.2.1.md).
+
+When adding or removing images in a chat, keep the shared text unchanged so Ruby can reuse that prefix.
+
 Qwen4-35B-A3B, Qwen3.8-27B and [Qwen3.5 9B and 4B](../models/qwen3.5/README.md) read videos in g9-server. Use `--mmproj` with the projector for that model and size.
 
 ```json

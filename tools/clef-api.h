@@ -11,6 +11,17 @@ using Json = nlohmann::ordered_json;
 inline void require(bool ok, const char * why) {
     if (!ok) throw std::invalid_argument(why);
 }
+inline Json parse_request(const std::string & body) {
+    constexpr int max_depth = 128;
+    return Json::parse(body, [max_depth](int depth, Json::parse_event_t event, Json &) {
+        if ((event == Json::parse_event_t::array_start || event == Json::parse_event_t::object_start) &&
+            depth >= max_depth) {
+            throw std::invalid_argument("SystemOne request is too deeply nested");
+        }
+        return true;
+    });
+}
+
 inline std::string render(const Json & v) {
     return v.is_string() ? v.get<std::string>() : nlohmann::json(v).dump();
 }

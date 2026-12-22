@@ -154,43 +154,47 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
         // Opt in on layer splits, keeping shared streams on the existing path.
         static const bool layer_hc = getenv("G9_LAYER_HC") && atoi(getenv("G9_LAYER_HC")) != 0;
+        static const bool r6 = getenv("G9_R6_HC") && atoi(getenv("G9_R6_HC")) == 1;   // one card only (G9_R6_HC)
         if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
-            if (hcw >= 1 && inject && Wd.L.n_rg == 5) {
+            if (r6 && split_ == 0 && !comm_ && !rs_ && !o_.reader && Wd.L.n_rg == (inject ? 5 : 4)) {
+                q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+            } else if (hcw >= 1 && inject && Wd.L.n_rg == 5) {
                 run_w(1, 0, HcCs{});
                 hinj_p_ ^= 1;
                 q8_src_ = xn_.as<float>();
                 return;
-            }
-            // G9_HCF_TS (debug): per-block phase times, printed every 8000 calls a card
-            static const bool hts_on = getenv("G9_HCF_TS") != nullptr;
-            static unsigned long long * htb[16] = {};
-            static long htn[16] = {};
-            unsigned long long * hts = nullptr;
-            if (hts_on && ts_dev_ < 16) {
-                if (!htb[ts_dev_]) { G9_CK(hipMalloc((void **) &htb[ts_dev_], 64 * 8 * 8)); G9_CK(hipMemsetAsync(htb[ts_dev_], 0, 64 * 8 * 8, st_)); }
-                hts = htb[ts_dev_];
-            }
-            k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
-                R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, hts);
-            if (hts && ++htn[ts_dev_] % 8000 == 0) {
-                unsigned long long h[64 * 8];
-                G9_CK(hipStreamSynchronize(st_));
-                G9_CK(hipMemcpy(h, hts, sizeof h, hipMemcpyDeviceToHost));
-                G9_CK(hipMemsetAsync(hts, 0, sizeof h, st_));
-                int khz = 0; G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ts_dev_));
-                const double us = 1e3 / khz;
-                static const char * nm[5] = {"norm", "down", "bar", "uprd", "up"};
-                std::string l;
-                const int G = (int) Wd.L.n_rg * 12;
-                for (int k = 0; k < 5; ++k) {
-                    double mx = 0, sm = 0, mn = 1e30; int nb = 0;
-                    for (int bb = 0; bb < G; ++bb) {
-                        if (!h[bb * 8 + 7] || (k >= 3 && bb >= Q4_E / 64)) continue;
-                        const double v = h[bb * 8 + k] * us / h[bb * 8 + 7]; mx = std::max(mx, v); mn = std::min(mn, v); sm += v; ++nb;
-                    }
-                    char cb[96]; snprintf(cb, 96, " %s %.1f/%.1f/%.1f", nm[k], nb ? mn : 0, nb ? sm / nb : 0, mx); l += cb;
+            } else {
+                // G9_HCF_TS (debug): per-block phase times, printed every 8000 calls a card
+                static const bool hts_on = getenv("G9_HCF_TS") != nullptr;
+                static unsigned long long * htb[16] = {};
+                static long htn[16] = {};
+                unsigned long long * hts = nullptr;
+                if (hts_on && ts_dev_ < 16) {
+                    if (!htb[ts_dev_]) { G9_CK(hipMalloc((void **) &htb[ts_dev_], 64 * 8 * 8)); G9_CK(hipMemsetAsync(htb[ts_dev_], 0, 64 * 8 * 8, st_)); }
+                    hts = htb[ts_dev_];
                 }
-                fprintf(stderr, "hcf-ts dev %d, %llu calls (us: min/mean/max over blocks):%s\n", ts_dev_, h[7], l.c_str());
+                k_q4_hcf<3><<<dim3((unsigned) Wd.L.n_rg * 12), 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, (int) Wd.L.n_rg,
+                    R, bo, io, inn, nw, hl, ps, NL, sc, c.eps, xo, qo, hts);
+                if (hts && ++htn[ts_dev_] % 8000 == 0) {
+                    unsigned long long h[64 * 8];
+                    G9_CK(hipStreamSynchronize(st_));
+                    G9_CK(hipMemcpy(h, hts, sizeof h, hipMemcpyDeviceToHost));
+                    G9_CK(hipMemsetAsync(hts, 0, sizeof h, st_));
+                    int khz = 0; G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, ts_dev_));
+                    const double us = 1e3 / khz;
+                    static const char * nm[5] = {"norm", "down", "bar", "uprd", "up"};
+                    std::string l;
+                    const int G = (int) Wd.L.n_rg * 12;
+                    for (int k = 0; k < 5; ++k) {
+                        double mx = 0, sm = 0, mn = 1e30; int nb = 0;
+                        for (int bb = 0; bb < G; ++bb) {
+                            if (!h[bb * 8 + 7] || (k >= 3 && bb >= Q4_E / 64)) continue;
+                            const double v = h[bb * 8 + k] * us / h[bb * 8 + 7]; mx = std::max(mx, v); mn = std::min(mn, v); sm += v; ++nb;
+                        }
+                        char cb[96]; snprintf(cb, 96, " %s %.1f/%.1f/%.1f", nm[k], nb ? mn : 0, nb ? sm / nb : 0, mx); l += cb;
+                    }
+                    fprintf(stderr, "hcf-ts dev %d, %llu calls (us: min/mean/max over blocks):%s\n", ts_dev_, h[7], l.c_str());
+                }
             }
         } else if (const bool fnk = nt <= q4_hc_fn() && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5;
                    q4_cols() && nt > 1 && m == 3 && q4_hc_b() && (nt <= 8 || (nt <= 16 && fnk) || (nt <= NMAX && fnk && q4_hc_x() && q4_hc_cs() >= 4 && nt >= q4_hc_cs() && rs_ && comm_))) {
@@ -198,6 +202,12 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             // (2 .. 8 columns; 9 .. NMAX: k_hcfn only, else the C-column launches below)
             block_q8_1 * yqd = (block_q8_1 *) hgate_.p;   // [nt][hc][E / 32] q8_1 (hgate_ is the unfused path's; not used here)
             if (fnk) {
+                if (r6 && !comm_ && !rs_ && !o_.reader && nt <= 3) {
+                    q4_r6_hc(nt, Wd.mat(0), Wd.L.rg_bytes, Wu.mat(0), Wu.L.rg_bytes, R, bo, io, inn, nw, hl, sc, c.eps, xo, qo, st_);
+                    hinj_p_ ^= 1;
+                    q8_src_ = xn_.as<float>();
+                    return;
+                }
                 // row split, from cs columns: each card mixes half of the columns (card 0 the first ceil(nt / 2)), applies the
                 // other half's inject to its copy of R, and k_hcfn swaps xo and the new injects (HcCs). Same sums in the same
                 // order, bit-identical. Two MI25s, UD-Q4_K_XL: G9_HC_CS=N switches it on from N columns (N >= 4), 0: off;
@@ -517,10 +527,11 @@ void Qwen35::ple_commit(const int32_t * toks, int a, int col) {
 
 // indexer cache of attention layer il (phase 2 groundwork, G9_QSA_IDX=1): raw keys of the nt tokens at rows pbase ..,
 // then the pooled key of every block whose last row is among them (j from pbase / P to (pbase + nt) / P - 1)
-void Qwen35::qsa_index(int il, int nt, int pbase) {
+void Qwen35::qsa_index(int il, int nt, int pbase, bool defer) {
     const QwenConfig & c = c_;
     const int DI = c.idx_dim, P = c.idx_pool;
     if (!(m9_att_ & 1)) mv(L(il, "indexer.k_proj.weight"), xn_.as<float>(), c.n_embd, kidx_.as<float>(), nt);   // BF16: mv_f32, q8_ untouched
+    if (defer) return;   // k_q4_r8_prep consumes kidx_ after the independent Q/K/V projections
     k_idx_raw<<<nt, DI, 0, st_>>>(kidx_.as<float>(), ik_[il].as<__half>(), q4g_v<&Q4Step::past>(0, pbase), DI, qsa_W_);
     const int j0 = pbase / P, j1 = (pbase + nt) / P;
     if (j1 > j0) {   // a decode graph's pass: the same test is in its key
@@ -585,7 +596,6 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
             if (mode == 0) layer_gdn(il); else if (mode == 1) layer_gdn_n(il, nt); else layer_gdn_pf(il, nt);
         } else {
             attn_mv9(il, nt, pbase);
-            if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
             m9_att_ = 0;
         }
@@ -806,7 +816,6 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     hc_pre(L(il, "hc_attn_"), hres_.as<float>(), n, true);
     q4_record_pool_positions(pos0, n);
     attn_mv9(il, n, pos0);
-    if (idx_on_) qsa_index(il, n, pos0);
     layer_attn(il, pos4, n, pos0);
     m9_att_ = 0;
     ts_sum(t_.as<float>(), (size_t) n * E);
@@ -865,6 +874,16 @@ bool Qwen35::q4_moe(int il, int nt) {
         return !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.K == K_ && W.L.N == N_ && W.L.rem == 0 && W.L.nsb_full == K_ / 64 && W.L.n_rg == N_ / 64;
     };
     const bool e8 = tg == GGML_TYPE_Q8_0 && td == GGML_TYPE_Q8_0;   // an all-Q8_0 MTP head file
+    if (tg == GGML_TYPE_Q6_K) {
+        // The fused expert path changes greedy output for Q5_K_XL's all-Q6_K layers.
+        // Keep these layers on layer_moe until their fused arithmetic passes identity.
+        static const bool requested = getenv("G9_Q6_FUSE") && atoi(getenv("G9_Q6_FUSE")) != 0;
+        if (requested) {
+            static const int logged = fprintf(stderr, "qwen4: G9_Q6_FUSE requested; Q6_K gate/up use the stock expert path (greedy identity)\n");
+            (void) logged;
+        }
+        return false;
+    }
     if (e8) { if (!q8e(Wg, E, F) || !q8e(Wu, E, F) || !q8e(Wd, F, E) || Wg.L.mat_bytes != Wu.L.mat_bytes || Wg.L.rg_bytes != Wu.L.rg_bytes) return false; }
     else {
     if (!(tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) || !(td == GGML_TYPE_Q5_K || td == GGML_TYPE_Q6_K)) return false;
@@ -886,7 +905,18 @@ bool Qwen35::q4_moe(int il, int nt) {
         // decode_batch B > 1: k_q4_router_b reads the router weights once for all columns (G9_ROUTER_B=0: k_q4_router)
         static const bool rb = !getenv("G9_ROUTER_B") || atoi(getenv("G9_ROUTER_B")) != 0;
         const int nrb = (NE + (ws ? 1 : 0) + 3) / 4;
-        if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
+        static const bool r5 = getenv("G9_R5_ROUTER") && atoi(getenv("G9_R5_ROUTER")) == 1;
+        if (r5 && NE == 256 && ws && !o_.reader && !split_ && !comm_ && !g_q4_slots &&
+                (nt == 1 || (nt > 1 && nt <= 8 && rb && q4_cols()))) {
+            static const bool check = getenv("G9_R5_CHECK") && atoi(getenv("G9_R5_CHECK")) == 1;
+            static const int logged = fprintf(stderr, "qwen4: G9_R5_ROUTER=1 active (first layer %d, nt=%d, bit check=%d)\n",
+                                              il, nt, (int) check);
+            (void) logged;
+            const float * W = Vv(L(il, "ffn_gate_inp.weight"));
+            k_q4_router_r5<<<64 + nt, 256, 0, st_>>>(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, nt);
+            if (check) q4_r5_check(W, x, mlog_.as<float>(), c.expert_weights_scale, ws, ids, wts, sg, msh_.as<int>(), il, nt, st_);
+        }
+        else if (rb && !o_.reader && q4_cols() && nt > 1 && nt <= 8)
             k_q4_router_b<<<nrb + nt, 256, 0, st_>>>(Vv(L(il, "ffn_gate_inp.weight")), x, NE, mlog_.as<float>(), K, c.expert_weights_scale, ws,
                                                      ids, wts, sg, nrb, nt);
         else
@@ -914,6 +944,15 @@ bool Qwen35::q4_moe(int il, int nt) {
     block_q8_1 * hq = (block_q8_1 *) mhq_.p, * shq = (block_q8_1 *) q8b_.p;
     const block_q8_1 * y8 = (const block_q8_1 *) q8_.p;
     float * out = t_.as<float>();
+    // The layout belongs to the weights (also for readers sharing them).
+    // Cover every fused width before any v4-only grouped, paired or test path.
+    if (Wg.L.r11 || Wu.L.r11 || Wd.L.r11) {
+        if (!Wg.L.r11 || !Wu.L.r11 || !Wd.L.r11 || e8 || ts != GGML_TYPE_Q8_0)
+            throw std::runtime_error("qwen4: incompatible R11 expert layouts");
+        auto * run = nt == 1 ? q4_r11_moe<false> : q4_r11_moe<true>;
+        run(nt, Wg, Wu, Wd, Sg, Su, Sd, ids, wts, sg, y8, hq, shq, out, st_);
+        return true;
+    }
 #define Q4_GU(TG_, TS_) k_q4_gu<TG_, TS_><<<dim3(F / 64, nz + nt), 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K,         y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq)
 #define Q4_DN(TD_, TS_) k_q4_down<TD_, TS_><<<dim3(E / 64, nt), 64 * (K + 1), 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg,         K, F, hq, Sd.mat(0), Sd.L.rg_bytes, shq, out)
     const bool s8 = ts == GGML_TYPE_Q8_0;
@@ -921,12 +960,45 @@ bool Qwen35::q4_moe(int il, int nt) {
     // G9_GU_G = shared-expert tokens a block (default 2), 0: k_q4_gu
     static const int gug = getenv("G9_GU_G") ? atoi(getenv("G9_GU_G")) : 2;
     static const int gmin = getenv("G9_GU_GMIN") ? atoi(getenv("G9_GU_GMIN")) : 8;   // from B = gmin (B = 2 / 4 lose 4 / 1 %)
-    if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)
+    // G9_R3_MOE: 1 both, 2 paired GU only, 3 tiled down only. Keep explicit
+    // grouped GU choices. The Q8_0 draft layer is excluded.
+    static const int r3 = getenv("G9_R3_MOE") ? atoi(getenv("G9_R3_MOE")) : 0;
+    const bool small = r3 >= 1 && r3 <= 3 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 &&
+                       !split_ && !comm_ && !o_.reader && !g_q4_slots && q4_cols();
+    const bool pair_gu = small && r3 != 3 && (tg == GGML_TYPE_Q4_K || tg == GGML_TYPE_Q5_K) &&
+                         !(gug > 0 && nt >= std::max(2, gmin));
+    const bool tile_dn = small && r3 != 2;
+    if (pair_gu || tile_dn) {
+        static const int logged = fprintf(stderr, "qwen4: G9_R3_MOE=%d active (first layer %d, nt=%d, paired GU=%d, tiled down=%d)\n",
+                                          r3, il, nt, (int) pair_gu, (int) tile_dn);
+        (void) logged;
+    }
+    static const bool r9 = getenv("G9_R9_VER") && atoi(getenv("G9_R9_VER")) == 1;
+    if (r9 && nt >= 2 && nt <= 5 && il < c.n_layer && s8 && !e8 && !split_ && !comm_ && !rs_ &&
+            !o_.reader && !g_q4_slots && q4_cols() && !pair_gu && !(gug > 0 && nt >= std::max(2, gmin)))
+        q4_r9_gu(nt, Wg, Wu, ids, y8, Sg, Su, hq, shq, st_);
+    else if (gug > 0 && q4_cols() && nt >= std::max(2, gmin) && nt <= 8 && !e8)
         q4_gu_g(tg, s8, Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, K, y8, Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, F, hq, shq, nt, std::min(gug, 8), st_);
+    else if (pair_gu) {
+        const dim3 grid(F / 64, nz + (nt + 1) / 2);
+#define Q4_PAIR(T_) k_q4_gu_pair<T_><<<grid, 512, 0, st_>>>(Wg.d, Wu.d, Wg.L.mat_bytes, Wg.L.rg_bytes, ids, nz, y8, \
+                                                           Sg.mat(0), Su.mat(0), Sg.L.rg_bytes, hq, shq)
+        if (tg == GGML_TYPE_Q4_K) Q4_PAIR(GGML_TYPE_Q4_K);
+        else Q4_PAIR(GGML_TYPE_Q5_K);
+#undef Q4_PAIR
+    }
     else if (e8) Q4_GU(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
     else if (tg == GGML_TYPE_Q4_K) { if (s8) Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q4_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_GU(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
-    if (e8) Q4_DN(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
+    if (tile_dn) {
+        const dim3 grid(nt, E / 64);
+#define Q4_TILE(T_) k_q4_down_tile<T_><<<grid, 576, 0, st_>>>(Wd.d, Wd.L.mat_bytes, Wd.L.rg_bytes, ids, wts, sg, hq, \
+                                                             Sd.mat(0), Sd.L.rg_bytes, shq, out)
+        if (td == GGML_TYPE_Q5_K) Q4_TILE(GGML_TYPE_Q5_K);
+        else Q4_TILE(GGML_TYPE_Q6_K);
+#undef Q4_TILE
+    }
+    else if (e8) Q4_DN(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
     else if (td == GGML_TYPE_Q5_K) { if (s8) Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q5_K, GGML_TYPE_Q5_K); }
     else { if (s8) Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q8_0); else Q4_DN(GGML_TYPE_Q6_K, GGML_TYPE_Q5_K); }
 #undef Q4_GU
