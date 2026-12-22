@@ -18,9 +18,9 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 |----|--------|-------|-----------|------|
 | G1 | [x] | **1 launch a block**: `k_ffn` = router + routed experts + shared expert + their sum, both exchanges inside (`xswap`); `k_ffm` variant (an expert picked by several columns is read once), `dcol` (column-cut down), `ord` | **1 launch a MoE block** now (`k_nm_ffn`, 8 phases, 7 grid barriers, 3 exchanges inside): reads -> shared up | router | latent down -> route + shared down -> expert up -> expert down -> weighted sum -> routed rmsnorm -> latent up + hc write. `G9_NM_NOFUSE=1` keeps the old 12-launch path | done (49.0 tok/s, KLD 0.097767) |
 | G2 | [x] | exchange lives **inside** the fused kernels: `xswap(A, src, n, cap, seq)` - per block symmetric swap into `TsComm`'s P2P slots, `__hip_atomic_store/load(... SCOPE_SYSTEM)` with RELEASE/ACQUIRE, `__threadfence_system`, deadline | `k_nm_ffn`'s `nm_xchg` / phase 5 / phase 7: the same swap on `NmComm`'s xswap planes (uncached P2P, `__hip_atomic_store/load` with RELEASE/ACQUIRE at system scope, `__threadfence_system`, 2 s deadline on `bar_ + 1`), 3 kinds x 2 sequence slots; a layer takes 3 numbers (kind 0/1/2 at `+0/+1/+2` of a stride-3 base), so a plane alternates between layers | done |
-| G3 | [ ] | - | router is **column-split + reduced** (qwen4 mirrors it); the reduce is merged with `latent_down`'s (one 1280-float message) | mirror it (needs a BF16/one-time copy to be a win, as qwen4's `k_bf16_pack`) or keep it split |
+| G3 | [x] | - | router is **column-split + reduced** (qwen4 mirrors it); the reduce is merged with `latent_down`'s (one 1280-float message) | **keep the split**: mirroring doubles the router's bytes (a rank reads 196 KB of BF16 rows a layer, 393 KB mirrored = the biggest unit of phase 1, whose critical path is the 32 shared-up blocks at 221 KB), and the exchange it would remove is hidden behind them (the phase-1 barrier waits 1.2 us). Measured reasoning, not a run |
 | G4 | [x] | fp32 router rows copied to **BF16 once per (device, layer)** (`k_bf16_pack`), half the bytes read | `k_nm_rbf16` packs each layer's fp32 router rows into a BF16 v4 copy once at construction (`NmSlot::rt`; both layouts are W=32 dwords / 8192 B a superblock, so the quads map 2:1); `k_nm_ffn` phase 1 reads it through `nm_rg_mvf<BF16>` | done (49.0 -> 49.4 tok/s, KLD 0.0978 -> 0.1003: a rounding copy, `G9_NM_RB16=0` keeps the fp32 rows) |
-| G5 | [~] | column counts up to `CM` (`k_ffm`, `k_q4_router`, `mv_wide`, `mv_q8_ids2`) | decode only, one column | - (prefill is out of scope here) |
+| G5 | [~] | column counts up to `CM` (`k_ffm`, `k_q4_router`, `mv_wide`, `mv_q8_ids2`) | decode only, one column | out of scope (no prefill in Nemochonk) |
 
 ## 2. Exchange mechanism
 
@@ -28,7 +28,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 |----|--------|-------|-----------|------|
 | G6 | [x] | `TsComm::sum` / `sum_own` (a card's own columns) / `join` (gather of two halves) / `TsComm::f16` (halves cross as fp16) / `G9_RS_DMA` (copy engine for >= 128 KiB) | `NmComm::sum` (in place, fp32, uncached P2P), 2 slots, own sequence counter, 30 s watchdog + `check()` a pass | `join` / fp16 / DMA are not needed: reduces are <= 24 KiB and fp32 |
 | G7 | [x] | flags per **block**, 2 sequence slots; the sequence counter is `TsComm::seq`, shared with the other users of the same buffers | `NmComm`'s xswap flags: a flag a block for kind 0 (`NMX_FS = 16` ints apart), one flag a rank for kinds 1 and 2 (block 0's, the 48-55 per-block pollers flooded the P2P link), in each of the 3 kinds x 2 sequence slots, its own counter (`xseq_next`); the host hands both ranks the same number | done |
-| G8 | [ ] | split-K partials (`mv_splits`) summed by the **same** `ts_sum` that does the cross-card sum (`T*E` rows) | `mv_splits` + a **separate** `k_nm_combine` launch (only hit by matrices with < 30 row groups) | let `NmComm::sum` take a partial count, or keep the combine (small: only `latent_down` hits both) |
+| G8 | [x] | split-K partials (`mv_splits`) summed by the **same** `ts_sum` that does the cross-card sum (`T*E` rows) | `k_nm_ts_sum` takes the partials (`const float * part, int ks`): `NmComm::sum(r, x, n, s, part, ks)` combines them into `x` and the peer's plane at once, so a column-cut matrix with few row groups (`latent_down`, 12) is one launch, not `k_nm_combine` then the sum; row-cut ones (attention `attn_q`, 24) still use `k_nm_combine` | done |
 
 ## 3. What is split
 
@@ -82,7 +82,8 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + the GDP mixer's six small kernels in one launch (`k_nm_gdp_mix`: conv + dot rows | l2norm + gates | delta steps | head norm + q8) | **56.9** | 0.1002 | 96.08 % |
 | + `k_nm_wo_hc` behind `G9_NM_WOHC=1` (output projection + pair sum + hc write in one launch): faster, less accurate | 57.6 | 0.1196 | 95.29 % |
 | + G13 (per-rank live state, rank 1 enqueued by a worker thread) | 57.1 | 0.1002 | 96.08 % |
-| + G14 (a recorded decode graph a card, the step's values read on the card) | **61.0** | 0.1001 | 96.47 % |
+| + G14 (a recorded decode graph a card, the step's values read on the card) | 61.0 | 0.1001 | 96.47 % |
+| + the fused attention kernel (`k_nm_attn`: cache row + attention + the head's q8_1), G8 (split-K partials inside the pair sum), `k_nm_ffn` phase 4's tail split in half over K | **61.5** | 0.1001 | 96.47 % |
 
 ## 7. Progress log
 
@@ -240,5 +241,26 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   system-scope `__hip_atomic_store/load` with RELEASE/ACQUIRE (as qwen4's `xswap`, were volatile) and the exchange
   number advances per kind (`3 * il + 0/1/2`, the mixer after `3 * n_layer`) so a plane alternates between layers
   instead of being reused by the next one.
-* open, in order: the attention layers' three small kernels (kv_store, attn, quantize - 8 layers), k_nm_ffn's phase 4 tail (the 8 blocks with a third unit need a cross-block partial), G3 (mirror the
-  router), G8 (split-K partials summed by the same kernel as the cross-card sum), G5 (prefill columns).
+* three of the open items closed (KLD 0.100106, same top 96.47 %, 61.5 tok/s):
+  - the attention layers' three kernels are one launch: `k_nm_attn` writes the token's row into the f16 cache (every
+    block the same bytes, so only a block barrier), runs the dense causal attention and quantises the head's output
+    (a q8_1 block a warp, `nm_q8_store`'s math); `k_nm_kv_store` and the `quantize_q8_1` launch are gone (8 layers x 2).
+  - G8: `k_nm_ts_sum` takes `part`/`ks` and combines the split-K partials into `x` and the peer's plane in the same
+    launch (`NmComm::sum(r, x, n, s, part, ks)`), so `latent_down` (28 layers) loses `k_nm_combine`.
+  - `k_nm_ffn` phase 4's tail: `n = NZ * drg = 120` row groups over 56 blocks left 8 blocks with a third unit; units past
+    the last full round are split in half over K (the first half a block, the second the next block, meeting in block 0's
+    phase 5 through `glat`, free after phase 2), so every block does 2 units and 16 blocks a half (2.5 vs 3). The K split
+    changes the summation order: mean KLD 0.100098 -> 0.100106.
+  - the phase profile of `k_nm_ffn` after these (layer 20, 168 us): p0 6.2 | p1 33.9 | p2 19.3 | p3 27.6 + barrier 11.3 |
+    p4 40.1 | p56 13.0 | p7 12.7.
+* noted, not done: `k_nm_wo_hc` (opt-in) has **no gain now**: G14 removed the launch it saved (60.3 vs 60.4 tok/s
+  measured); its numbers also differ from the default path because `nm_rg_mv`'s Q8_0 rounding is `block_dot`'s (2
+  roundings a block) and not `Fast<Q8_0>::block`'s (4) - making it match measured no change in KLD and no clear speed
+  change, so the experiment was reverted and the path stays opt-in (or can be dropped).
+* open, in order:
+  1. `k_nm_ffn` phase 3's wave utilisation: 320 row groups over 448 wave slots (56 blocks x 8 waves) leaves 71 % of the
+     waves busy and the barrier waiting 11.3 us a layer (10 % of the kernel). A 4-way K split of each row group would
+     give 1280 units over 448 slots (95 %), but the partial sums must meet before the relu^2 + q8_1: a scratch of 320 x
+     64 floats and one more pass (a phase), ~6 us a layer to gain.
+  2. G3 mirroring the router, only if the phase-1 critical path ever moves off the shared-up blocks.
+  3. G5 (prefill columns) stays out of scope.
