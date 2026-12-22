@@ -47,12 +47,11 @@ int main(int argc, char ** argv) {
     hipStream_t st; G9_CK(hipStreamCreate(&st));
     DevBuf dw(L.bytes); G9_CK(hipMemcpy(dw.p, pk.data(), L.bytes, hipMemcpyHostToDevice));
     DevMat M{L, dw.as<uint8_t>()};
-    // rows: EXT tokens a expert, grouped into items of W rows
-    const int EXT = ((T + W - 1) / W) * W;   // rows an expert's items occupy (padded to the item width)
-    const int nt_rows = ex * EXT;
-    std::vector<int> items;    // (expert, first y row)
+    // rows: T tokens an expert, packed (no padding): items of up to W rows carry their row count (G5)
+    const int nt_rows = ex * T;
+    std::vector<int> items;    // (expert | rows << 16, first y row)
     for (int e = 0; e < ex; ++e)
-        for (int r = 0; r < EXT; r += W) { items.push_back(e); items.push_back(e * EXT + r); }
+        for (int r = 0; r < T; r += W) { items.push_back(e | std::min(W, T - r) << 16); items.push_back(e * T + r); }
     const int n_it = (int) items.size() / 2;
     std::vector<float> x((size_t) nt_rows * K, 0.0f);
     std::mt19937 rng(3); std::normal_distribution<float> nd(0.f, 1.f);
@@ -61,7 +60,7 @@ int main(int argc, char ** argv) {
     G9_CK(hipMemcpy(dx.p, x.data(), x.size() * 4, hipMemcpyHostToDevice));
     quantize_q8_1(dx.as<float>(), dq.p, K, nt_rows, st);
     DevBuf dit((items.size() + 2) * 4), dids((size_t) nt_rows * 4);
-    { std::vector<int> ids; for (int e = 0; e < ex; ++e) for (int r = 0; r < EXT; ++r) ids.push_back(e);
+    { std::vector<int> ids; for (int e = 0; e < ex; ++e) for (int r = 0; r < T; ++r) ids.push_back(e);
       G9_CK(hipMemcpy(dids.p, ids.data(), ids.size() * 4, hipMemcpyHostToDevice)); }
     G9_CK(hipMemcpy(dit.p, items.data(), items.size() * 4, hipMemcpyHostToDevice));
     hipEvent_t e0, e1; G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1));
@@ -78,7 +77,20 @@ int main(int argc, char ** argv) {
         printf("  %-22s %8.1f us   %6.1f GB/s  %6.1f GMAC/s\n", name, best, bytes / (best * 1e-6) / 1e9, macs / (best * 1e-6) / 1e9);
     };
     const double ysb = (double) q8_bytes(K);
-    printf("items %d x %d rows (W %d), tokens a expert %d, padded rows %d, useful %d\n", n_it, W, W, T, nt_rows, ex * T);
+    printf("items %d (W %d), tokens a expert %d, rows %d\n", n_it, W, T, nt_rows);
+    if (getenv("G9_IB_CHECK")) {   // the item kernel against mv_q8_ids row for row
+        DevBuf da((size_t) nt_rows * N * 4), db((size_t) nt_rows * N * 4);
+        mv_q8_items(M, dit.as<int>(), n_it, dq.p, K / 32, da.as<float>(), N, st);
+        mv_q8_ids(M, dids.as<int>(), nt_rows, dq.p, K / 32, db.as<float>(), N, st);
+        std::vector<float> a((size_t) nt_rows * N), b(a.size());
+        G9_CK(hipMemcpyAsync(a.data(), da.p, a.size() * 4, hipMemcpyDeviceToHost, st));
+        G9_CK(hipMemcpyAsync(b.data(), db.p, b.size() * 4, hipMemcpyDeviceToHost, st));
+        G9_CK(hipStreamSynchronize(st));
+        double md = 0, mr = 0;
+        int bad = 0;
+        for (size_t i = 0; i < a.size(); ++i) { const double d = std::fabs((double) a[i] - b[i]); if (d > md) md = d; if (std::fabs((double) b[i]) > mr) mr = std::fabs((double) b[i]); if (d > 1e-3 * (mr + 1)) ++bad; }
+        printf("  check items vs ids: max diff %g (max |v| %g), %d bad of %zu\n", md, mr, bad, a.size());
+    }
     timeit("mv_q8_items", (double) n_it * (double) (K * N) * (((double) L.bytes / (double) ex / (double) (K * N))), (double) n_it * W * K * N,
            [&] { mv_q8_items(M, dit.as<int>(), n_it, dq.p, K / 32, dout.as<float>(), N, st); });
     timeit("mv_q8_ids", (double) nt_rows * (double) (K * N) * (((double) L.bytes / (double) ex / (double) (K * N))), (double) nt_rows * K * N,

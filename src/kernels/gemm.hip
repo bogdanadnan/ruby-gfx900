@@ -8,6 +8,7 @@
 #include "mv.h"
 #include <rocblas/rocblas.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -1366,6 +1367,9 @@ void Gemm::dq_group(const Grp & g, void * dst, bool trans, hipStream_t s) {
     }
 }
 
+// G9_GEMM_HSTAT: the calls whose host time passed 1 ms (a new shape's rocBLAS lookup, a slot alloc) with their shape
+static bool gemm_hstat() { static const bool v = getenv("G9_GEMM_HSTAT") != nullptr; return v; }
+
 // slot i & 1 <- group i of the schedule, on the dequant stream, once GEMM i - 2 (the slot's last reader) is done
 void Gemm::prefetch(int i) {
     if (!pipe_ || i >= (int) sched_.size()) return;
@@ -1373,13 +1377,28 @@ void Gemm::prefetch(int i) {
     const Grp & g = sched_[i];
     if (g.q8v) return;   // read in place: nothing to dequantise; run_i8 prefetches i + 1 when it runs
     const size_t bytes = g.bytes();
+    const bool hs = gemm_hstat();
+    auto t0 = std::chrono::steady_clock::now();
+    double g_sy = 0, g_al = 0, g_we = 0, g_dq = 0;
+    const size_t have0 = slot_[s].n;
     if (slot_[s].n < bytes) {   // grow: both streams idle first
         G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(sdq_));
+        auto t1 = std::chrono::steady_clock::now();
+        g_sy = std::chrono::duration<double, std::milli>(t1 - t0).count();
         slot_[s].alloc(bytes);
+        g_al = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     }
+    auto t2 = std::chrono::steady_clock::now();
     G9_CK(hipStreamWaitEvent(sdq_, ev_mm_[s], 0));
+    auto t3 = std::chrono::steady_clock::now();
     dq_group(g, slot_[s].p, true, sdq_);
+    auto t4 = std::chrono::steady_clock::now();
     G9_CK(hipEventRecord(ev_dq_[s], sdq_));
+    g_we = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    g_dq = std::chrono::duration<double, std::milli>(t4 - t3).count();
+    if (hs && std::chrono::duration<double, std::milli>(t4 - t0).count() > 1.0)
+        fprintf(stderr, "gemmh prefetch i %d slot %d bytes %zu (have %zu -> %zu, p %p, this %p, &sl %p, sl0 %zu sl1 %zu): sync %.2f alloc %.2f wait %.2f dq %.2f ms\n", i, s,
+                bytes, have0, slot_[s].n, slot_[s].p, (void *) this, (void *) &slot_[s], slot_[0].n, slot_[1].n, g_sy, g_al, g_we, g_dq);
     slot_mat_[s] = g; slot_pos_[s] = i;
 }
 
@@ -1389,8 +1408,13 @@ const void * Gemm::take(const Grp & g, bool trans, int & slot) {
     slot = -1;
     if (pipe_ && trans && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {   // prefetched
         slot = i & 1;
+        auto tw = std::chrono::steady_clock::now();
         G9_CK(hipStreamWaitEvent(st_, ev_dq_[slot], 0));
+        const double wel = gemm_hstat() ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count() : 0.0;
+        auto tp = std::chrono::steady_clock::now();
         prefetch(i + 1);
+        const double pfm = gemm_hstat() ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count() : 0.0;
+        if (gemm_hstat() && wel + pfm > 1.0) fprintf(stderr, "gemmh take i %d slot %d: wait %.2f prefetch %.2f ms\n", i, slot, wel, pfm);
         return slot_[slot].p;
     }
     // off the schedule (first chunk, or a different order): dequantise here into slot 0, no more prefetch this chunk
@@ -1403,7 +1427,9 @@ const void * Gemm::take(const Grp & g, bool trans, int & slot) {
 void Gemm::begin() {
     if (!cur_.empty()) sched_ = cur_;   // the order the last chunk ran its matmuls in
     cur_.clear(); pos_ = 0; off_ = false;
+    held_ = nullptr; held_slot_ = -1;
     slot_mat_[0] = slot_mat_[1] = Grp(); slot_pos_[0] = slot_pos_[1] = -1;
+    reserve();
     prefetch(0);
 }
 
@@ -1454,6 +1480,8 @@ static bool gemm_hk(int64_t N, int64_t kc) {
 bool Gemm::int8_path(const DevMat & W) { return gemm_i8on() && W.L.K % 128 == 0 && dq8_supported(W.L.type); }
 
 void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt) {
+    const bool hst = gemm_hstat();
+    const auto th0 = std::chrono::steady_clock::now();
     if (nw < 1 || nw > 4) throw std::runtime_error("gemm: 1 .. 4 matrices");
     Grp g; g.n = nw;
     g.i8 = gemm_i8on() && W[0]->L.K % 128 == 0;
@@ -1483,16 +1511,40 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     if (f32out && nw > 1) throw std::runtime_error("gemm: G9_GEMM_OUT=f32 with a group");
     if (g.i8) { run_i8(g, x, ldx, out, nt); return; }
     if (xjoin) throw std::runtime_error("gemm: a split input needs the int8 path");
-    grow(xh_, (size_t) nt * K * 2, st_);
-    if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);
     hipEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     if (prof_) { G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1)); G9_CK(hipEventCreate(&e2)); G9_CK(hipEventRecord(e0, st_)); }
+    int slot = -1;
+    const void * wp = take(g, !notrans, slot);
+    const double h_take = hst ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count() : 0.0;
+    held_ = nw == 1 ? g.w[0] : nullptr; held_slot_ = slot >= 0 ? slot : 0;
+    if (prof_) G9_CK(hipEventRecord(e1, st_));
+    mm_f16(g, wp, x, ldx, out, nt, slot);
+    const double h_mm = hst ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count() : 0.0;
+    if (prof_) {
+        G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
+        float t1, t2; G9_CK(hipEventElapsedTime(&t1, e0, e1)); G9_CK(hipEventElapsedTime(&t2, e1, e2));
+        dq_ms += t1; mm_ms += t2;
+        if (prof_verbose) fprintf(stderr, "gemmp N %lld K %lld nt %d slot %d: dq %.3f mm %.3f ms\n", (long long) N, (long long) K, nt, slot,
+                                  t1, t2);
+        (void) hipEventDestroy(e0); (void) hipEventDestroy(e1); (void) hipEventDestroy(e2);
+    }
+    if (hst) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
+        if (ms > 1.0) fprintf(stderr, "gemmh run N %lld K %lld nt %d nw %d slot %d: %.2f ms (take %.2f mm %.2f)\n", (long long) N, (long long) K, nt, nw, slot, ms, h_take, h_mm - h_take);
+    }
+}
+
+// the fp16 path of a matmul: x (fp32 rows) -> xh_, xh_ . W -> out (fp16 accumulate, fp32 out or fp16), W's fp16 weights at wp
+void Gemm::mm_f16(const Grp & g, const void * wp, const float * x, int64_t ldx, float * const * out, int nt, int slot) {
+    const int64_t N = g.N(), K = g.w[0]->L.K;
+    const int nw = g.n;
+    static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
+    static const bool notrans = getenv("G9_GEMM_NT") != nullptr;
+    grow(xh_, (size_t) nt * K * 2, st_);
+    if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);
     const int64_t nx = (int64_t) nt * K;
     if (pf_fast() && K % 4 == 0 && nt <= 65535) k_f2h4<<<dim3((unsigned) ((K + 1023) / 1024), (unsigned) nt), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, (int) K);
     else k_f2h<<<(unsigned) ((nx + 255) / 256), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, nx);
-    int slot = -1;
-    const void * wp = take(g, !notrans, slot);
-    if (prof_) G9_CK(hipEventRecord(e1, st_));
     const float a = 1.0f, b = 0.0f;
     const rocblas_operation opA = notrans ? rocblas_operation_transpose : rocblas_operation_none;
     const rocblas_int lda = notrans ? (rocblas_int) K : (rocblas_int) N;
@@ -1524,11 +1576,11 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
             (rocblas_int) N, f16c ? rocblas_datatype_f16_r : rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0));
         const int64_t no = (int64_t) nt * N;
         bool f4 = pf_fast() && nt <= 65535;
-        for (int j = 0; j < nw; ++j) f4 = f4 && W[j]->L.N % 4 == 0;
+        for (int j = 0; j < nw; ++j) f4 = f4 && g.w[j]->L.N % 4 == 0;
         if (f4) {
             int64_t c = 0;
             for (int j = 0; j < nw; ++j) {
-                const int64_t Nj = W[j]->L.N;
+                const int64_t Nj = g.w[j]->L.N;
                 k_h2f4<<<dim3((unsigned) ((Nj + 1023) / 1024), (unsigned) nt), 256, 0, st_>>>(oh_.as<__half>() + c, N, out[j], Nj, (int) Nj);
                 c += Nj;
             }
@@ -1536,20 +1588,34 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         else {
             SplitOut so{};
             so.n = nw; so.c0[0] = 0;
-            for (int j = 0; j < nw; ++j) { so.y[j] = out[j]; so.c0[j + 1] = so.c0[j] + W[j]->L.N; }
+            for (int j = 0; j < nw; ++j) { so.y[j] = out[j]; so.c0[j + 1] = so.c0[j] + g.w[j]->L.N; }
             k_h2f_split<<<(unsigned) ((no + 255) / 256), 256, 0, st_>>>(oh_.as<__half>(), N, so, no);
         }
     }
     // slot 0 on the off path too: a later prefetch into it (the next chunk's begin) must wait for this read
     G9_CK(hipEventRecord(ev_mm_[slot >= 0 ? slot : 0], st_));
-    if (prof_) {
-        G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
-        float t1, t2; G9_CK(hipEventElapsedTime(&t1, e0, e1)); G9_CK(hipEventElapsedTime(&t2, e1, e2));
-        dq_ms += t1; mm_ms += t2;
-        if (prof_verbose) fprintf(stderr, "gemmp N %lld K %lld nt %d slot %d: dq %.3f mm %.3f ms\n", (long long) N, (long long) K, nt, slot,
-                                  t1, t2);
-        (void) hipEventDestroy(e0); (void) hipEventDestroy(e1); (void) hipEventDestroy(e2);
-    }
+}
+
+// the same matrix as the previous run_multi, its fp16 weights still in the slot: no dequant (the head's blocks)
+bool Gemm::run_repeat(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt) {
+    if (ldo != W.L.N) throw std::runtime_error("gemm: ldo != N");
+    if (!pipe_ || held_slot_ < 0 || held_ != &W) return false;
+    Grp g; g.n = 1; g.w[0] = &W;
+    float * o = out;
+    mm_f16(g, slot_[held_slot_].p, x, ldx, &o, nt, held_slot_);
+    return true;
+}
+
+// G1: the prefetch slots hold the largest group of their parity in the schedule: the hipMalloc and the stream drain
+// happen when the schedule is first seen (at load), not in a chunk
+void Gemm::reserve() {
+    size_t mx[2] = {0, 0};
+    for (int i = 0; i < (int) sched_.size(); ++i) if (!sched_[i].q8v) mx[i & 1] = std::max(mx[i & 1], sched_[i].bytes());
+    for (int s = 0; s < 2; ++s)
+        if (slot_[s].n < mx[s]) {
+            G9_CK(hipStreamSynchronize(st_)); G9_CK(hipStreamSynchronize(sdq_));
+            slot_[s].alloc(mx[s]);
+        }
 }
 
 
@@ -1729,9 +1795,13 @@ __global__ void k_attn_gate(const float * __restrict__ O, const float * __restri
 }
 
 void Gemm::attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-                int n_head, int n_head_kv, int hd, float scale) {
+                int n_head, int n_head_kv, int hd, float scale, int nk_tile) {
+    const bool hst = gemm_hstat();
+    const auto th0 = std::chrono::steady_clock::now();
     const int G = n_head / n_head_kv;
-    const int64_t L = (int64_t) n_head_kv * hd, nkmax = pbase + nt;
+    const int tile = nk_tile > 0 ? nk_tile : 1;
+    const int64_t L = (int64_t) n_head_kv * hd;
+    const int64_t nkmax = ((int64_t) pbase + nt + tile - 1) / tile * tile;   // the rounded key length (the buffer bound)
     static const size_t budget = (getenv("G9_ATTN_PF_MB") ? atoll(getenv("G9_ATTN_PF_MB")) : 512) << 20;   // S + P bytes
     int tb = (int) std::min<int64_t>(nt, std::max<int64_t>(1, (int64_t) (budget / ((size_t) G * nkmax * 6))));
     grow(aq_, (size_t) G * tb * hd * 2, st_);
@@ -1743,7 +1813,7 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
     for (int g = 0; g < n_head_kv; ++g)
         for (int t0 = 0; t0 < nt; t0 += tb) {
             const int t1 = std::min(nt, t0 + tb), rows = G * (t1 - t0);
-            const int nk = pbase + t1;
+            const int nk = (int) std::min<int64_t>(nkmax, ((int64_t) pbase + t1 + tile - 1) / tile * tile);
             const int64_t nq = (int64_t) rows * hd;
             k_attn_q2h<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(q, aq_.as<__half>(), t0, rows, G, g, n_head, hd);
             // S[r][key] (column-major C(key, r)) = K(key, :) . Q(r, :)
@@ -1759,6 +1829,10 @@ void Gemm::attn(const float * q, const void * kc, const void * vc, const float *
                 rocblas_gemm_algo_standard, 0, 0));
             k_attn_gate<<<(unsigned) ((nq + 255) / 256), 256, 0, st_>>>(ao_.as<float>(), gate, ao, t0, rows, G, g, n_head, hd);
         }
+    if (gemm_hstat()) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
+        if (ms > 1.0) fprintf(stderr, "gemmh attn nt %d pbase %d nk %lld tile %d: %.2f ms\n", nt, pbase, (long long) nkmax, nk_tile, ms);
+    }
 }
 
 } // namespace g9

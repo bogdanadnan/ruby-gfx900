@@ -68,6 +68,7 @@ int main(int argc, char ** argv) {
 
     std::vector<uint16_t> base((size_t) nscore * nv);
     std::vector<float> lg(n_vocab), all(pf ? (size_t) (n_ctx - 1 - off) * n_vocab : 0);
+    if (pf) for (size_t i = 0; i < all.size(); i += 1024) all[i] = 0.0f;   // fault the logits pages before the head writes them
     std::vector<double> klds;
     double s_nll = 0, s_nll_base = 0, s_pd2 = 0;
     long same = 0, cnt = 0;

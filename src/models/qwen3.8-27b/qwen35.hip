@@ -3715,7 +3715,7 @@ void Qwen35::layer_moe(int il, int nt) {
                 int * hl = h_it + (size_t) j * 2 * mrows_max_;
                 for (int e = 0; e < NE; ++e)
                     for (int r = off[e]; r < off[e + 1]; r += step[j]) {   // MMQ items carry their row count (e | rows << 16)
-                        hl[2 * n_it[j]] = mm[j] ? e | std::min(step[j], off[e + 1] - r) << 16 : e;
+                        hl[2 * n_it[j]] = e | std::min(step[j], off[e + 1] - r) << 16;   // the item word carries its rows (MMQ and mv_q8_items)
                         hl[2 * n_it[j] + 1] = r;
                         ++n_it[j];
                     }

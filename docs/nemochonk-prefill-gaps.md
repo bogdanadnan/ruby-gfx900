@@ -8,6 +8,53 @@ What already works: chunked prefill with `--check-pf` gating (22 tokens: mean KL
 base (mean KLD 0.098–0.100, same top 96.1–96.5 %; the decode path's own number is 0.1001). All numbers below are the
 6-pair hybrid rig (`G9_SPLIT="0,1;2,3;4,5;6,7;8,9;10,11:8,14,20,26,32"`), `c=512`, `nemochonk.kldbase`.
 
+## 0.1 Outcome of this round (G0–G12 as implemented)
+
+Warm 511-token prefill, chunk 512, 6-pair hybrid, rank 0's wall per chunk (`G9_NM_PROF=1 G9_NM_PF_STAT=1`):
+
+| | start of this round | now (nmt38, final build) |
+|---|---|---|
+| prefill wall, 511 tokens | **4323 ms = 118 tok/s** | **1953.1 ms = 261.6 tok/s** |
+| the same, minus the test-only `all_logits` head (757.6 ms) | — | **≈ 1195 ms = 428 tok/s** |
+| `Gemm::run` host per call | 1.02 ms (1376 calls) | **0.06 ms (458 calls, both ranks)** |
+| `Gemm::attn` host per call | 26.1 ms (32 calls) | **0.06 ms (16 calls, both ranks)** |
+| GDP non-GEMM sections (gdp, pack, conv, l2norm, ab, gates), ms/token | 0.259 (66.0 per 256-token chunk) | **0.149** (76.2 per 511-token chunk) |
+| `pf.xsum` (pair sums), ms/token | 0.385 (98.1 per 255) | **0.235** (119.9 per 511) |
+| `pf.up` + `pf.dn` (MXFP4 experts), ms/token | 0.887 (226.3 per 255) | **0.688** (351.4 per 511) |
+| `pf.head` (`all_logits`, harness only) | 384.5 (255 tokens) | **757.6** (511 tokens; 6 cards have a 0.85 GB/s host link, see G12) |
+| KLD (`nemochonk.kldbase`, hybrid) | 0.1001 (decode) | **0.099365 ± 0.033, same top 96.47 %** |
+| KLD, layer split (12 sides, NG_ = 1) | never run | **0.099134 ± 0.033, same top 96.078 %** |
+| `g9-gen --check-pf` (decode vs batched prefill) | 22 tokens, 0.0016 | **hybrid: 16 positions, mean 0.005911, same top 100 %; layer split: 0.005733, same top 93.8 %** |
+
+Section profile of the 511-token chunk (`G9_NM_PROF=1`, nmt38; 1624.0 ms = 3.18 ms/token, rank 0, the head included):
+
+| section | ms | | section | ms |
+|---|---|---|---|---|
+| `pf.mix` (dense GEMMs) | 174.0 | | `pf.rt` | 12.0 |
+| `pf.up` (MoE up) | 198.9 | | `pf.convk` (conv) | 11.5 |
+| `pf.dn` (MoE down) | 152.5 | | `pf.wr` | 11.0 |
+| `pf.xsum` (pair sums) | 119.9 | | `pf.l2n` (l2norm) | 5.6 |
+| `pf.sh` (shared expert) | 61.7 | | `pf.attn` (`Gemm::attn`) | 4.7 |
+| `pf.gdp` (scan) | 26.8 | | `pf.sum` | 3.3 |
+| `pf.out` | 20.7 | | `pf.init` | 1.8 |
+| `pf.ab` (alpha/beta) | 18.9 | | `pf.kvs`/`pf.q8` | 0.7 / 0.6 |
+| `pf.lu` | 17.7 | | `pf.gate` | 0.6 |
+| `pf.pack` (qkv pack) | 12.4 | | `pf.head` (harness) | 757.6 |
+| `pf.rd` | 11.2 | | | |
+
+(`nm prefill head host: gemm 0.5 ms, d2h+sync 1709.6 ms, copies 150.8 ms` both ranks — G12.)
+
+Section numbers quoted in the gap **Outcome** notes are from the run right after that change (nmt19..nmt34); they agree
+with nmt38 above to a few percent, except where a later gap changed that section.
+
+Gap status: **G0** done (sub-tags honest: `pf.pack`/`pf.convk`/`pf.l2n`/`pf.ab`/`pf.gate`); **G1** done (fixed-width
+chunks, `attn` `nk` tile, balanced split, `Gemm::reserve`, `nm_pf_warm`, `run_repeat`); **G2** analysed, **not** done
+(the `xch` of the mixers' fp16 output costs as much as the own-token sums save — see G2); **G3** done (`k_nm_gdp_p2` +
+`k_nm_ab_p` + conv prefetch); **G4/G5** done (device grouping, row-counted items, W=8); **G6** measured, small
+(~55 ms of `dq` per rank per chunk incl. the head); **G7** done; **G8** done through G1; **G9** done (512); **G10**
+partly (fp16 hop, no events); **G11** verified on both gates; **G12** analysed (the bottleneck is the rig's host link,
+not the code); **G13/G14** unchanged.
+
 ## 0. How to measure
 
 | tool / knob | what it gives |
@@ -21,9 +68,9 @@ base (mean KLD 0.098–0.100, same top 96.1–96.5 %; the decode path's own numb
 | `g9-attnbench` | `Gemm::attn` at the model's attention shape (nt, 8 q heads, 1 kv head, hd 256) |
 | `G9_NM_NOGEMM`, `G9_NM_NOITEMS`, `G9_NM_ATTNP=0`, `G9_NM_PCHUNK`, `G9_NM_PF=0` | A/B off-switches for the GEMM tier, the MoE item grouping, `Gemm::attn`, the chunk size, and the whole prefill (decode prompt path) |
 
-Known defect in that telemetry: in the attention block `NM_PF_ATTN` is recorded twice, so the printed labels are shifted
-by one there — `pf.kvs` is `Gemm::attn`, `pf.attn` is `k_nm_kv_store_p` + `quantize_q8_1`, `pf.q8` is the gap up to
-`pf.out`. See G0.
+That telemetry defect (attention marks shifted by one) is fixed — see G0. `nm_prof_mark(tag)` starts the tag's own
+section, so a mark goes *before* the work it names (`pf.kvs` = `k_nm_kv_store_p`, `pf.attn` = `Gemm::attn`,
+`pf.q8` = `quantize_q8_1`); the GDP block's sub-tags are `pf.pack`/`pf.convk`/`pf.l2n`/`pf.ab`/`pf.gate`.
 
 ## 1. NemoChonk's prefill as it stands
 
@@ -56,9 +103,10 @@ by one there — `pf.kvs` is `Gemm::attn`, `pf.attn` is `k_nm_kv_store_p` + `qua
 | row split (a pair) | `rs_` (`qwen4_rsplit.inc`): token-parallel hc mixers in `q4_body_pf` (card r mixes its half of the tokens; `TsComm::sum` with `spo/spt` own-token counts; `xch` of the mixers' outputs; `R` whole only at PLE / end), `out_attn` `rs_kcut`+`sum` or `join`, MoE `hjoin` (DMA above `G9_RS_DMA`=128 KiB) / `fcol`+`rs_ksum`, shared expert token halves (`G9_RS_SHX`), MTP head rows (`G9_RS_MTP`) |
 | server | `pf_yield` (`qwen35.hip:3930`) lets other slots decode between layers |
 
-## 3. Where a NemoChonk chunk's time goes now
+## 3. Where a NemoChonk chunk's time went at the start of this round
 
-Warm chunk, 255 tokens, rank 0's wall (both ranks in parallel), `G9_NM_PCHUNK=256` — **1086 ms = 4.26 ms/token**:
+The snapshot that drives the gap list (kept for reference; current numbers are in 0.1). Warm chunk, 255 tokens, rank 0's
+wall (both ranks in parallel), `G9_NM_PCHUNK=256` — **1086 ms = 4.26 ms/token**:
 
 | section | ms | what it is |
 |---|---|---|
@@ -101,6 +149,12 @@ Work: separate tags for kv-store / attn / q8; in `gemm.hip` record `e1` after th
 own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets; `G9_GEMM_PROF` numbers agree with
 `g9-gemmbench` within 2×.
 
+**Outcome: done.** `NM_PF_KVS` before the cache store, `NM_PF_ATTN` before `Gemm::attn`, `NM_PF_Q8` before the
+`quantize_q8_1`; the GDP block got its own tags (`NM_PF_PACK`, `NM_PF_CONVK`, `NM_PF_L2N`, `NM_PF_AB`, `NM_PF_GATE`,
+names `pf.pack`/`pf.convk`/`pf.l2n`/`pf.ab`/`pf.gate` — the first attempt had the sub-tags one kernel off, fixed by
+renaming so a label names what it measures). `gemm.hip` gained `G9_GEMM_HSTAT` (per-call host ms on `begin`/`prefetch`/
+`take`/`run`) and `G9_GEMM_PROF` now records the post-dequant event.
+
 ### G1. rocBLAS per-shape setup cost — the largest single cost today
 
 - Qwen4: `pm_` is a constant chunk (`prefill_chunk`, 512), so `nt` is the same for every chunk (only the tail differs);
@@ -120,6 +174,19 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
      cross-device bench segfaulted on a D2D copy; `hipSetDevice` + first call on card 1 is the test to write.)
 - Acceptance: `nm prefill host: run` average ≤ 0.1 ms/call and `attn` ≤ 0.5 ms/call (i.e. only lookups for genuinely new
   shapes); warm chunk `pf.kvs` ≤ 5 ms; KLD unchanged (0.0983 ± 0.002).
+- **Outcome: done, acceptance met.** `nm prefill host: run 458 calls 17.9 ms (0.04/call), attn 16 calls 0.6 ms` (rank 0,
+  one 511-token chunk); `pf.attn` 4.7 ms (8 attention layers); KLD 0.099995 right after the change. What it took:
+  - every `mv_pf`/`pf_gemm` runs its GEMM columns at `ng = std::max(P, PF().P)` = the chunk width, and `head_pf` always
+    at `NM_HEAD_BLK = 128`; the extra rows are zeroed at alloc and their outputs never read;
+  - `Gemm::attn(q, k, v, ..., nk_tile)`: `nkmax` and the per-block `nk` round up to a multiple of the tile (the chunk
+    width); `k_attn_softmax` already masks keys ≥ `nv`, so padded key columns are harmless (KV cache sized `n_ctx+1536`
+    rows, zeroed);
+  - `Gemm::reserve(schedule)` in `begin()`: the two prefetch slots are sized for the schedule's largest matrix, so
+    `grow`'s `hipStreamSynchronize` (the "slot 1's first `grow`" that cost 43 ms in chunk 0) never runs mid-chunk;
+  - `nm_pf_warm()` at construction: one dummy chunk on both slots of every card plus each slot's attention `nk` tiles
+    and a 128-block head, so all the rocBLAS lookups land in load (`G9_NM_NOWARM=1` disables);
+  - `Gemm::run_repeat`: consecutive `run`s of the same matrix (the head's 128-row blocks) reuse the slot's fp16 weights
+    instead of de-quantising again.
 
 ### G2. Pair split: token-parallel hyper-connection mixers and own-token sums
 
@@ -137,6 +204,15 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
   last side. Careful with the two GDP/attention outputs that stay per-rank partial (they follow the same `sum` path).
 - Acceptance: `pf.xsum` ≤ 50 ms/chunk; `pf.rd`+`pf.wr` halved; KLD unchanged; also run the layer split (no pair) so the
   non-`paired_` path keeps working.
+- **Outcome: analysed, not done.** The two halves of the gap do not pay for each other on this rig:
+  - the sums: `pf.xsum` is 124.9 ms per 511-token chunk, already halved per byte by the fp16 pair sums
+    (`k_nm_ts_sum<bool HH>`, `G9_NM_TS_F16=1` default; 176 → 121 ms at the time, KLD 0.099502). Own-row sums would
+    save about 60 ms more;
+  - the mixers: `xch` of the hyper-connection mixers' fp16 output (2 mixers a layer × P·E fp16 = 250 MB a chunk) over
+    the pair's P2P link (4.3 GB/s measured) costs ≈ 58 ms — i.e. it cancels the saving. Splitting the tokens between
+    the ranks also needs a `whole()` before the head and after the last side.
+  Revisit only if the pair link gets faster (e.g. a hop through the pinned host in both directions at once, G10) or if
+  the mixers go fp16 (G6), which would halve the `xch` bytes.
 
 ### G3. GDP (NemoChonk's GDN): port `pre3` + `scan_c` + `post`
 
@@ -158,6 +234,16 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
   (c) parity double-buffer for `S().convs[il]` if a chunk can be interrupted (Qwen needs it for `pf_yield`/drafts; we do
   not yet — keep the current write-back until G13).
 - Acceptance: `pf.gdp` + `pf.conv` ≤ 20 ms/chunk; KLD unchanged; `--check-pf` still PASS.
+- **Outcome: done** (`G9_NM_GDP_OLD=1` restores the old kernels). `k_nm_gdp_p2<128, 64, 256, 8, 3>` is Qwen4's `scan_c`
+  shape: `dim3(H, 8)`, a warp per value column with `RPL = 4` state rows a lane, `LPC = 32` lanes over `VG = 64`, and
+  the token chunk staged in LDS (`CPP = 8` tokens a block, the next chunk's q/k/v/g prefetched into registers, the
+  `exp` factors computed while staging) — plus `nm_warp_sum` (4 DPP `row_ror` + one `__shfl_xor(..., 16)`) for the
+  `SR = 3` householders' dot. `k_nm_ab_p` fuses the alpha/beta dots of a token (`x` in LDS once, 8 warps over the 48
+  rows) and `k_nm_conv_p` prefetches the next token's channel.
+  Standalone bench (`H = 6`, same shape): 0.842 → 0.566 ms; in the engine `pf.gdp` 83.8 → 26.9 ms, `pf.ab` 18.9,
+  `pf.pack` 12.2, `pf.convk` 11.6, `pf.l2n` 5.7, `pf.gate` 0.6 (511 tokens, 32 GDP layers). KLD 0.098222.
+  `pre3` (Qwen's fused conv+l2norm+gates shape) was not ported: `pf.pack`+`pf.convk`+`pf.l2n`+`pf.gate` are 30 ms of a
+  1643 ms chunk; the parity double-buffer is not needed until `pf_yield` (G13).
 
 ### G4. MoE: grouping on the device (`k_moe_group`), fixed-size launches
 
@@ -175,6 +261,12 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
 - Acceptance: zero `hipStreamSynchronize` between layers in a prefill (grep the code path, or count them under a debug
   env); same KLD; the layer split's two cards can be enqueued independently (test: two different chunks on the two cards
   at once, or an enqueue-then-sync trace).
+- **Outcome: done.** `k_nm_moe_group<<<1, 1024>>>` (`nemochonk.hip`, next to `k_nm_route_n`) builds the packed rows, the
+  `(expert | rows << 16, first row)` items and the fillers up to `imax = min(nz, nz / nt_it + NE)` in one launch, with
+  `rtok` (row → token) and `srow` (pair → row) tables; `run_moe_pf` then launches `mv_q8_items` for `imax` items on
+  both ranks with no ids readback and no stream sync. The host grouping stays behind `G9_NM_MOE_HOST=1`, and
+  `G9_NM_GRP_CHK=1` recomputes the grouping on the host and compares (bad = 0). KLD 0.099995 after the fix that the
+  first version needed (the prefix counter `r` must be set to `c1`, not advanced by `ntmax`). See G5 for the item word.
 
 ### G5. Row-counted items (no padded rows computed) and item width
 
@@ -188,6 +280,14 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
   group), and pick the width from the count distribution (the model's ~5 → 4 is better than 8 on both padding and GB/s).
   This is a library change in `src/kernels/mv_ids.hip`; validate with `g9-itembench --tokens 5 --window 4|8` and the KLD.
 - Acceptance: items kernel time for `--tokens 5` at or below the `--tokens 8` time; KLD unchanged.
+- **Outcome: done, and the width question answered the other way.** The item word carries the row count: an item is
+  `(expert | rows << 16, first row)`, `mv_q8_body` takes `int nr = NT` and guards `if (t < nr)`, `k_mv_q8_items`
+  decodes `nr` from the high 16 bits (`nr <= 0` returns), `k_mv_fastn_items` decodes `e = it.x & 0xFFFF` and skips
+  fillers. `g9-itembench` (5 tokens an expert): **W=8 856.9 µs, W=4 1140.7, W=2 1411** — with the row count the narrow
+  widths do more launches and lose, so the width stays 8 (the count only removes the wasted rows inside it).
+  Correctness vs `mv_q8_ids`: max diff 4.7e-7. `qwen35.hip` and `inkling.hip` were updated to the same item encoding
+  (always encode the rows). `pf.up` + `pf.dn` are 348.3 ms per 511 tokens = 0.68 ms/token — the remaining cost is the
+  gfx900 emulated-int8-dot ceiling (≈ 1.3 T MAC/s), not padding.
 
 ### G6. fp16 chains and `Gemm::run_h`
 
@@ -199,6 +299,10 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
   fp16 buffers and call `Gemm::run_h`, keeping the q8_1 only for the matvec fallback; measure `pf.out`/`pf.sh`/`pf.mix`.
 - Acceptance: no `k_f2h4`/`k_h2f4` in the chunk's steady state (NVTX-style count or `G9_GEMM_PROF`), KLD unchanged
   (fp16 rounding is already what `Gemm` does internally).
+- **Outcome: measured, left as is.** `G9_GEMM_HSTAT`/`G9_GEMM_PROF` put the de-quantise (`k_f2h4` of the input +
+  `k_h2f4` of the output) at ≈ 55 ms per rank per 511-token chunk — and most of that is the head's 805 MB of weights,
+  which `run_repeat` already de-quantises once per slot. The chains are worth a few ms; `Gemm::run_h` (fp16 in/out, no
+  conversions) is noted here for whoever needs those ms. The fp16 *hop* sums did get used (G2's note, G10).
 
 ### G7. `mvm`: same-K matrices in one GEMM (`Gemm::run_multi`)
 
@@ -211,6 +315,11 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
   together. Same for `attn` layers' q/k/v (2 of 3 are tiny).
 - Acceptance: GDP layer = 1 `run_multi` + 1 attention-output GEMM; count of `Gemm::run` calls per chunk at least halved;
   KLD unchanged.
+- **Outcome: done.** `mv_pf_multi` / `pf_gemm_multi` group the matrices of one layer into one `Gemm::run_multi` (the
+  concatenated N, K fixed): GDP's q/k/v/gate = `N = 9216, K = 3072` in one call, the attention layers' q/k/v =
+  `N = 2560`. `Gemm::run` host calls per chunk: 688 → **464** (per 511-token chunk, rank 0, from `nm prefill host:`),
+  the 174 ms of `pf.mix` at 2.78 T MAC/s per card (the bench's own number). The `NM_COLS` matrices (`attn_output`,
+  `ffn_down`) still do their own `comm->sum` afterwards.
 
 ### G8. Attention: keep `Gemm::attn`, stabilize the shapes (KV store is fine)
 
@@ -223,6 +332,9 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
 - Work: G1 items 2 + 4; optionally fuse the `ao` q8_1 into a gate-less variant of `k_attn_gate`; for `nt ≤ 24`
   (small prompts, check-n) either call `Gemm::attn` or keep `k_nm_attn_p`.
 - Acceptance: `pf.kvs` ≤ 5 ms/chunk at P = 256, and attention correct for a 2-chunk prompt with `G9_NM_ATTNP` both ways.
+- **Outcome: done through G1.** `pf.attn` (`Gemm::attn`) is 4.7 ms and `pf.kvs` 0.6 ms for the 511-token chunk's 8
+  attention layers, `pf.q8` 0.6 ms — the padded-`nk` tiles and the warm-up did it. `ao`'s `quantize_q8_1` was left
+  alone (0.6 ms).
 
 ### G9. Chunk size 512 and a balanced chunk split
 
@@ -233,6 +345,11 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
   (`up10_` = `nsmax·FR·4` ≈ 512·10·2048·4·1.06 ≈ 45 MB, `mid_` 512·12288·4 = 25 MB, `logits_` 64·131072·4 = 34 MB, the
   `Gemm` weight slots for the largest matrix, KV) against the 8.6 GB card.
 - Acceptance: 512-token chunk runs, KLD unchanged, warm ms/token unchanged or better.
+- **Outcome: done.** `G9_NM_PCHUNK` default 512, `NMTS_FLOATS` `1 << 22`, `P = (n - s + nch - ci - 1) / (nch - ci)`
+  (511 tokens = one chunk of 511, no short tail), the chunk width threaded through every `mv_pf`/`pf_gemm` call (G1)
+  and both prefetch slots reserved for the schedule (`Gemm::reserve`). VRAM fits: the pair sum plane is 16 MiB a card,
+  `up10_`/`mid_`/`logits_` 45/25/34 MB, the KV cache `n_ctx + 1536` rows. KLD 0.099995 at the time (chunk 512, G1
+  only).
 
 ### G10. Hop through events, not stream syncs
 
@@ -242,6 +359,13 @@ own event on `st_`). Acceptance: `nmpf` labels match the work each mark brackets
 - Work: double-buffered pinned stage + the same two-event handshake; overlap the next side's first kernels with the
   previous side's tail.
 - Acceptance: warm chunk's hop time (add a mark) down materially; no change to KLD.
+- **Outcome: partly done — the bytes are halved, the syncs remain.** `G9_NM_HOP_F16=1` (default) hops the three `P·E`
+  slabs as fp16 through a per-rank staged pinned buffer (`NmPf::hstreams_`, `k_nm_cvt_f2h`/`k_nm_cvt_h2f`, reusing the
+  `xfer` pin), which took the chunk from 2165 to 2010 ms wall and KLD 0.099365. The two-event handshake was not done:
+  the hop is a test-only path (`g9-kld --prefill`'s `all_logits`), and `pf_hop_ms` per rank (`nm prefill rank r chunk
+  P: hop X ms`) shows its cost is the side's compute wait plus the copy. On this rig the copy dominates: cards 2..11
+  move 0.85 GB/s to the host (cards 0,1 12.7/11.7), so the hop's 3 × 511 × 3072 × 2 B × 2 (out and back) per boundary is
+  the floor until the link changes.
 
 ### G11. The layer split has never been exercised
 
@@ -253,6 +377,16 @@ decode KLD runs), record the profile; note the `G9_MOE_DEV`-style question (a la
 at once only with `pf_yield`, which we do not have yet) and that the hop's per-chunk cost doubles when a card holds
 fewer layers.
 
+**Outcome: verified.** `G9_SPLIT='0,1,2,3,4,5,6,7,8,9,10,11:4,8,12,16,20,23,26,29,32,35,38'` (12 sides, `NG_ = 1`,
+`paired_ = false`, ≤ 4 layers a card for the 8.6 GB VRAM) runs both gates:
+- `g9-kld --prefill`: 511 tokens in 2494 ms (205 tok/s), **mean KLD 0.099134 ± 0.033, same top 96.078 %** — the same
+  answer as the hybrid. The hop is 1348 ms of the wall (12 boundaries, one side at a time — the hop timer includes the
+  side's compute wait, so this is not a copy cost alone).
+- `g9-gen --check-pf`: 16 positions, mean KLD 0.005733, max 0.050, same top 93.8 % → PASS (the hybrid's is 0.005911,
+  max 0.036, same top 100 %).
+The layer split's per-card layer count is what sets the hop count: 40 layers / 12 sides = 4 or 3, so a chunk pays 11
+hops against the hybrid's 5. Nothing in the numerics needed a change — the pair sums are compiled out, the K-slices too.
+
 ### G12. `all_logits` head path (test-only)
 
 NemoChonk: 64-token GEMM blocks + D2H + per-row host copies into a freshly allocated `std::vector` → `pf.head`
@@ -260,6 +394,15 @@ NemoChonk: 64-token GEMM blocks + D2H + per-row host copies into a freshly alloc
 Qwen4: rows in `NMAX`-sized `mv` calls.
 Work: reuse a pre-faulted host buffer across chunks, copy in bigger blocks, or keep the logits on the device for the KLD
 harness; confirm `g9-gen`'s real path (1 column) is unaffected. Acceptance: `pf.head` ≤ 60 ms/chunk for 256 tokens.
+
+**Outcome: analysed — the harness's head is bounded by the rig's host link, not by the code.** `head_pf` now runs the
+head at a fixed `NM_HEAD_BLK = 128` columns (`run_repeat`, so the slot's fp16 weights are de-quantised once), and
+`g9-kld` pre-faults its `all_logits` buffer. Instrumented (`G9_NM_HEAD_TRACE=1`): the GEMM is only **11–14 ms** a block;
+the D2H is the rest — **cards 2..11 move 0.8–0.9 GB/s to host memory** (cards 0,1: 12.7 GB/s; pageable vs pinned makes
+no difference), and one 67 MB block on card 10 or 11 takes 98–152 ms. `pf.head` 757.6 ms for 511 tokens ≈ 805 MB over
+those links. Cross-pair P2P does not exist (`hipDeviceCanAccessPeer` 0), a pair's own P2P is 4.3 GB/s, so there is no
+faster route off those six cards. This is why the table above reports the prefill both with and without the head: the
+real path (`g9-gen`) uses the 1-column head and does not pay it.
 
 ### G13. Server-side hooks Qwen4 has and NemoChonk does not
 
@@ -290,7 +433,13 @@ Negative results (measured, do not redo):
 - `k_nm_gdp_p` with `blockIdx.y` over 4 blocks of 16 v-rows: 52.5 → 42.5 ms of `pf.gdp` (kept), but the remaining cost
   is the serial per-token global load — G3's LDS staging is the fix, not more blocks.
 
-## 5. Order of work
+## 5. Order of work (as executed)
+
+Done this round, in this order: **G0** → **G1** (with G7 and the warm-up) → **G9** → **G4+G5** → **G3** → the fp16
+pair sums and the fp16 hop (G2's cheap half, G10's cheap half) → **G11** (both gates) → the head instrumentation
+(G12's diagnosis). The list below is the original plan, kept for the reasoning; statuses are in 0.1 and in each gap's
+**Outcome**.
+
 
 1. **G0** (telemetry) — so every later number is unambiguous.
 2. **G1** (shape stability + grouping + warm-up) — largest measured cost (host 1.4 s + 0.8 s over 2 chunks; `pf.kvs`
@@ -305,15 +454,20 @@ Negative results (measured, do not redo):
 8. **G10** (event hops), **G11** (verify the layer split), **G12** (harness head path).
 9. Then the roadmap's step 3 (indexer), 4 (slots/batch, `pf_yield`), 5 (MTP).
 
-## 6. Open questions
+## 6. Open questions (answered where this round could)
 
-- Is rocBLAS's 43 ms per-shape cost per process, per `Gemm` object, or per device context? (`hipSetDevice(1)` + first
-  call in the same process — the earlier test segfaulted on a cross-device D2D copy in the bench, not in the engine.)
-  If per device, a 12-card warm-up is 12 × N shapes × 43 ms at load: acceptable once, but it argues for fewer shapes.
-- Does `G9_GEMM_F16=0` (fp32 compute) change either the TFLOPS or the shape-lookup cost? `g9-gemmbench` measures
-  4–7 TFLOPS with the default (fp16); the dense GEMM is not the bottleneck now, so this is only worth a look after G1.
-- MXFP4 expert floor: the items kernel is ALU-bound (736 GMAC/s; the emulated `v_mul_i32_i24` dot). Options if the
+- **Answered.** rocBLAS's 43 ms per-shape cost is per (handle = card slot) first call of a shape, plus the
+  `hipStreamSynchronize` that `Gemm`'s slot `grow` does when the prefetch slots alternate. The 43 ms therefore lands in
+  load with `nm_pf_warm()` (one dummy chunk per slot per card + the attention `nk` tiles + a 128-block head) and the
+  chunk itself only pays shapes it has already seen; `G9_GEMM_HSTAT` separates a first shape from a repeat.
+- **Answered.** `G9_GEMM_F16=0` is not worth a look: the dense GEMM tier runs at 2.8 T MAC/s in fp16
+  (`pf.mix` 174 ms for the chunk's dense matrices) and is no longer the bottleneck; the experts are.
+- MXFP4 expert floor: the items kernel is ALU-bound (736–1300 GMAC/s; the emulated `v_mul_i32_i24` dot). Options if the
   expert time must fall further: an fp16-FMA item kernel (decode MXFP4 to half2, `v_pk_fma_f16` or `v_mad_mix_f32`) —
-  the only path past ~0.7 T MAC/s per card on gfx900; measure with `g9-itembench` before touching the engine.
-- Whether the pair split should keep NemoChonk's mirrored `hc_*` mixers at all once G2 lands, or follow Qwen4 into
-  fp16 residual buffers (`run_h` chains, G6) in the same change.
+  the only path past ~0.7 T MAC/s per card on gfx900; measure with `g9-itembench` before touching the engine. With
+  row-counted items the width question is settled (8, G5), so the next lever there is the arithmetic, not the layout.
+- **Open.** The pair split's mirrored `hc_*` mixers: G2's own-token split needs the `xch` of the mixers' outputs (fp16
+  or fp32) and the rig's pair P2P is 4.3 GB/s, which costs the saving back. Revisit with the hop's event handshake
+  (G10) or after G6's fp16 chains halve those bytes.
+- **Open.** `pf.head`'s remaining 758 ms is the harness's `all_logits` over six 0.85 GB/s host links; the only fix would
+  be keeping the logits on the card (or the head on cards 0/1), and the real path does not have the problem.

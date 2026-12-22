@@ -79,13 +79,15 @@ struct NmPf {
     DevBuf emb, streams_, xa_, xb_, out_, aq8_, bq8_, mid_, mid8_, mids_, mids8_, ou_, qk_, kd_, vd_, ao_, ao8_, gate_, qvec_, kvec_, vvec_, qkv_, galpha_,
         gbeta_, gg_, gdp_, gdp8_, lat_, lat8_, lat8r_, up10_, up10_8_, dn10_, glat_, moe_logits_, moe_ids_, moe_w_, logits_;
     DevBuf it_, slots_, map_;                     // the MoE items of a layer: (expert, row) pairs, the slot table, the gather map
+    DevBuf hstreams_;                             // the hop's fp16 copy of the chunk's streams (G10: the hop crosses as fp16)
     std::vector<int32_t> h_it, h_slot, h_map, h_ids;   // their host side (the grouping of the chunk's routes)
     int ns_max = 0;                                  // the packed rows the buffers hold
     int hostP = 0;                                   // the chunk size the pinned staging holds
     double pfg_ms = 0, pfa_ms = 0;                   // the chunk's host time in Gemm::run / Gemm::attn (both ranks)
     int pfg_n = 0, pfa_n = 0;                        // their call counts
+    double ph_g = 0, ph_s = 0, ph_c = 0;             // the all_logits head: GEMM calls, D2H sync, host row copies
     std::unique_ptr<Gemm> gemm;   // the dense matmuls of a chunk: fp16 dequant + rocBLAS (P > 8 columns)
-    float * xfer = nullptr;   // host (pinned): the hop's stage, P x 3 x E floats
+    float * xfer = nullptr;   // host (pinned): the hop's stage, P x 3 x E floats (or half as many halves)
     float * hrow = nullptr;   // host (pinned): the chunk's embedding rows, P x E
     float * hl = nullptr;     // host (pinned): 8 logits rows (the head's blocks)
 };
@@ -102,11 +104,12 @@ public:
     void reset();                            // empty sequence: zero the recurrent state, n_past 0
     // one token at n_past; returns device logits (a pair's head splits the vocabulary: use logits_to_host), n_past + 1
     const float * decode(int32_t token);
-    // n tokens at n_past_ .. n_past_ + n - 1, committed, in chunks of nm_pchunk() (G9_NM_PCHUNK, default 64): the
-    // weight-reading products take the whole chunk at once (mv_q8 / mv_f32 with the chunk's columns, the experts as
-    // mv_q8_ids over the chunk's (token, expert) rows), the sequential parts a token at a time (the attention's causal
-    // rows, the route, the GDP recurrence). all_logits (optional): n rows of n_vocab floats on the host. Returns the
-    // device logits of the last token (a pair splits the vocabulary: logits_to_host / topk_to_host have the row).
+    // n tokens at n_past_ .. n_past_ + n - 1, committed, in balanced chunks of at most nm_pchunk() (G9_NM_PCHUNK,
+    // default 512): the weight-reading products take the whole chunk at once (Gemm::run / run_multi at the chunk width,
+    // the experts as mv_q8_items over the chunk's (token, expert) rows), the sequential parts a token at a time (the
+    // attention's causal rows, the route, the GDP recurrence). all_logits (optional): n rows of n_vocab floats on the
+    // host. Returns the device logits of the last token (a pair splits the vocabulary: logits_to_host / topk_to_host
+    // have the row).
     const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr);
     void logits_to_host(float * out) const;  // n_vocab floats, synchronous
     // the K (1 .. 64) largest logits, largest first, the lower id on ties: a synchronous device top-K of each card's
@@ -133,9 +136,14 @@ private:
     bool run_gdp_pf(int il, int P);
     void run_moe_pf(int il, int P);
     void write_hc_pf(int il, const char * mix, const char * wr, const float * upd, const float * upd2, int us, int P);
-    bool pf_gemm(const DevMat & W, const float * x, int64_t xs, float * out, int64_t os, int P);
+    bool pf_gemm(const DevMat & W, const float * x, int64_t xs, float * out, int64_t os, int P, int ng);
+    bool pf_gemm_multi(const DevMat * const * W, int nw, const float * x, int64_t xs, float * const * out, const int64_t * os, int ng);
     void mv_pf(int il, const char * name, const float * x, const void * xq, float * out, int64_t os, int P, bool do_reduce,
                int64_t xs = -1, int64_t ysb = -1);
+    // a group of no-reduce matrices sharing K and x (q / k / v / gate): one Gemm::run_multi (one shape, one call)
+    void mv_pf_multi(int il, const char * const * names, int nw, const float * x, const void * xq, float * const * out,
+                     const int64_t * os, int P);
+    void nm_pf_warm();                       // G1: one dummy chunk at model construction (the rocBLAS shape lookups at load)
     void head_pf(int P, int r, float * all_out);
     NmPf & PF() { return pf_[slot_of(LV().side_, LV().rank_)]; }
     void layer(int il);

@@ -1865,10 +1865,10 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
             for (int e = 0; e < c.n_expert; ++e) {
                 // MMQ items carry their row count (e | rows << 16); the items kernel's are ng / nd rows each
                 for (int r = off[e], s = mg ? mg : ng; r < off[e + 1]; r += s) {
-                    h_igu[2 * n_gu] = mg ? e | std::min(s, off[e + 1] - r) << 16 : e; h_igu[2 * n_gu + 1] = r; ++n_gu;
+                    h_igu[2 * n_gu] = e | std::min(s, off[e + 1] - r) << 16; h_igu[2 * n_gu + 1] = r; ++n_gu;
                 }
                 for (int r = off[e], s = md ? md : nd; r < off[e + 1]; r += s) {
-                    h_idn[2 * n_dn] = md ? e | std::min(s, off[e + 1] - r) << 16 : e; h_idn[2 * n_dn + 1] = r; ++n_dn;
+                    h_idn[2 * n_dn] = e | std::min(s, off[e + 1] - r) << 16; h_idn[2 * n_dn + 1] = r; ++n_dn;
                 }
             }
         int * d = rows_.as<int>();
@@ -1881,7 +1881,7 @@ void Inkling::moe(int blk, const float * x, const void * xq, float * out) {
         auto mmq_check = [&](const DevMat & W, const char * name, const void * y, int64_t ys, const float * o, int64_t os, int n_it) {
             const int nt = mv_q8_items_nt(W);
             std::vector<int> it;
-            for (int e = 0; e < c.n_expert; ++e) for (int r = off[e]; r < off[e + 1]; r += nt) { it.push_back(e); it.push_back(r); }
+            for (int e = 0; e < c.n_expert; ++e) for (int r = off[e]; r < off[e + 1]; r += nt) { it.push_back(e | std::min(nt, off[e + 1] - r) << 16); it.push_back(r); }
             const size_t nf = (size_t) nr * os;
             DevBuf di(it.size() * 4), ref(nf * 4);
             G9_CK(hipMemcpyAsync(di.p, it.data(), it.size() * 4, hipMemcpyHostToDevice, st_));

@@ -179,14 +179,20 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N,
         int nsb_full, int rem, int W_tail, size_t rg_bytes) {
     const int2 it = items[blockIdx.z];
-    mv_fast_body<T, NT, 0>(W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
+    if ((it.x >> 16) <= 0) return;   // a (0, 0) filler item (G5: the word carries the rows; this path computes all NT)
+    mv_fast_body<T, NT, 0>(W0 + (size_t) (it.x & 0xFFFF) * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem,
+                           W_tail, rg_bytes, 0);
 }
 
+// items: (expert | rows << 16, first row) (G5): the item computes only its rows; a (0, 0) filler item returns
 template <ggml_type T, int NT>
 __global__ void __launch_bounds__(512) k_mv_q8_items(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
         const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
     const int2 it = items[blockIdx.z];
-    mv_q8_body<T, NT>(W0 + (size_t) it.x * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem, W_tail, rg_bytes, 0);
+    const int nr = it.x >> 16;
+    if (nr <= 0) return;
+    mv_q8_body<T, NT>(W0 + (size_t) (it.x & 0xFFFF) * mat_bytes, y + (int64_t) it.y * ys, ys, out + (int64_t) it.y * os, os, N, nsb_full, rem,
+                      W_tail, rg_bytes, 0, nr);
 }
 
 template <ggml_type T> static int items_nt() {

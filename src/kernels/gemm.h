@@ -40,6 +40,8 @@ public:
     void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
     // W (the fp16 path's) on fp16 rows: out[nt][N] = x[nt][K] . W^T, both packed
     void run_h(const DevMat & W, const void * x, void * out, int nt);
+    // W again as the previous run_multi (its fp16 weights are still in the slot): no dequant. False: use run()
+    bool run_repeat(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
     // a new chunk: the matmuls will (probably) come in the order of the last chunk; weights of matmul i + 1 are
     // dequantised on a second stream while matmul i runs (G9_GEMM_SYNC=1: off). A different order falls back.
     void begin();
@@ -52,7 +54,7 @@ public:
     // causal attention of nt query tokens at positions pbase .. pbase + nt - 1 over an f16 KV cache (key row stride
     // n_head_kv * hd halves): ao[nt][n_head][hd] = softmax(scale q k^T) v * sigmoid(gate) (gate null: no gate); q / gate [nt][n_head][hd] fp32
     void attn(const float * q, const void * kc, const void * vc, const float * gate, float * ao, int nt, int pbase,
-              int n_head, int n_head_kv, int hd, float scale);
+              int n_head, int n_head_kv, int hd, float scale, int nk_tile = 1);   // nk_tile > 1: the key length rounded up to it
     double dq_ms = 0, mm_ms = 0;   // G9_GEMM_PROF=1: per-phase times (synchronising; turns the overlap off)
 private:
     struct Grp {
@@ -67,6 +69,8 @@ private:
         bool operator==(const Grp & o) const { if (n != o.n) return false; for (int j = 0; j < n; ++j) if (w[j] != o.w[j]) return false; return true; }
     };
     void prefetch(int i);
+    void reserve();                // the prefetch slots sized for the schedule
+    void mm_f16(const Grp & g, const void * wp, const float * x, int64_t ldx, float * const * out, int nt, int slot);
     const void * take(const Grp & g, bool trans, int & slot);   // the next matmul's fp16 weights: prefetched (slot) or dequantised here (-1)
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
     void dq_group(const Grp & g, void * dst, bool trans, hipStream_t s);
@@ -82,6 +86,8 @@ private:
     int slot_pos_[2] = {-1, -1};
     hipEvent_t ev_dq_[2] = {}, ev_mm_[2] = {};
     std::vector<Grp> sched_, cur_;
+    const DevMat * held_ = nullptr;   // the last run_multi's single matrix and its slot (run_repeat)
+    int held_slot_ = -1;
     int pos_ = 0;
     bool off_ = false, pipe_ = true;
     bool prof_ = false, prof_verbose = false;

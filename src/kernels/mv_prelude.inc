@@ -71,9 +71,12 @@ static __device__ __forceinline__ float block_dot(const void * x, const block_q8
     return s;
 }
 
+// nr: the columns this block computes (<= NT): an item of a grouped expert may have fewer rows than the item width
+// (G5); the rows past nr are not computed (a uniform branch, the dot and its output are skipped)
 template <ggml_type T, int NT>
 static __device__ __forceinline__ void mv_q8_body(const uint8_t * __restrict__ Wm, const block_q8_1 * __restrict__ y, int64_t ystride,
-        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride) {
+        float * __restrict__ out, int64_t ostride, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t pstride,
+        int nr = NT) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
     extern __shared__ float red[];
     const int S = blockDim.x / 64;
@@ -89,7 +92,8 @@ static __device__ __forceinline__ void mv_q8_body(const uint8_t * __restrict__ W
 #pragma unroll
         for (int b = 0; b < G; ++b)
 #pragma unroll
-            for (int t = 0; t < NT; ++t) acc[t] += block_dot<T>((const uint8_t *) wv + b * BS, y + t * ystride + (int64_t) (j * G + b) * BPQ);
+            for (int t = 0; t < NT; ++t)
+                if (t < nr) acc[t] += block_dot<T>((const uint8_t *) wv + b * BS, y + t * ystride + (int64_t) (j * G + b) * BPQ);
     }
     if (rem && wg == nsb_full % SG) {
         const int j = nsb_full;
@@ -101,7 +105,8 @@ static __device__ __forceinline__ void mv_q8_body(const uint8_t * __restrict__ W
         for (int b = 0; b < G - 1; ++b)
             if (b < rem)
 #pragma unroll
-                for (int t = 0; t < NT; ++t) acc[t] += block_dot<T>((const uint8_t *) wv + b * BS, y + t * ystride + (int64_t) (j * G + b) * BPQ);
+                for (int t = 0; t < NT; ++t)
+                    if (t < nr) acc[t] += block_dot<T>((const uint8_t *) wv + b * BS, y + t * ystride + (int64_t) (j * G + b) * BPQ);
     }
 #pragma unroll
     for (int t = 0; t < NT; ++t) red[(t * S + wave) * 64 + lane] = acc[t];
@@ -109,11 +114,12 @@ static __device__ __forceinline__ void mv_q8_body(const uint8_t * __restrict__ W
     if (wave == 0) {
         const int row = blockIdx.x * 64 + lane;
 #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            float s = 0.0f;
-            for (int w = 0; w < S; ++w) s += red[(t * S + w) * 64 + lane];
-            if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
-        }
+        for (int t = 0; t < NT; ++t)
+            if (t < nr) {
+                float s = 0.0f;
+                for (int w = 0; w < S; ++w) s += red[(t * S + w) * 64 + lane];
+                if (row < N) out[blockIdx.y * pstride + t * ostride + row] = s;
+            }
     }
 }
 
