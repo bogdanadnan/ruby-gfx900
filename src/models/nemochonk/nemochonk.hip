@@ -502,11 +502,16 @@ static void nm_prof_pass_done(hipStream_t s) {
     NmProf & P = nm_prof();
     if (P.used < 2) return;
     G9_CK(hipEventSynchronize(P.ev[P.used - 1]));
-    for (int i = 1; i < P.used; ++i) {
-        if (P.dev[i] != P.dev[i - 1]) continue;
-        float ms = 0;
-        G9_CK(hipEventElapsedTime(&ms, P.ev[i - 1], P.ev[i]));
-        P.acc[P.tag[i - 1]] += ms;
+    int last[64];
+    for (int i = 0; i < 64; ++i) last[i] = -1;
+    for (int i = 0; i < P.used; ++i) {   // the same device's previous mark (the two ranks of a pair interleave)
+        const int d = P.dev[i] & 63;
+        if (last[d] >= 0) {
+            float ms = 0;
+            G9_CK(hipEventElapsedTime(&ms, P.ev[last[d]], P.ev[i]));
+            P.acc[P.tag[last[d]]] += ms;
+        }
+        last[d] = i;
     }
     P.used = 0;
     if (++P.tokens % 10 == 0) {
