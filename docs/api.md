@@ -42,12 +42,13 @@ The server runs one model. The `model` field of a request is not checked: any na
 | Field | Supported |
 |---|---|
 | `messages` (system, user, assistant, tool), `stream`, `stream_options` | Yes |
-| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | Yes. A named function: only that tool is offered and a call is required. `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
+| `tools`, `tool_choice` (`auto`, `none`, `required`, or `{"type": "function", "function": {"name": ...}}`), `parallel_tool_calls` | If you omit `parallel_tool_calls`, Ruby follows the chat template. Pass `false` for at most one call. A named function: only that tool is offered and a call is required. `required` is enforced: after any thinking the reply is a tool call at once (Qwen: the template's tool-call grammar from the first answer token; Inkling: a text block, or a second thinking block, becomes a tool block, and that block follows the tools' schemas, one call a reply). |
 | `temperature`, `top_p`, `top_k`, `min_p`, `seed` | Yes (defaults 0.6 / 0.95 / 20 / 0; the server's `--temp`, `--top-p`, `--top-k`, `--min-p` change them) |
 | `presence_penalty`, `frequency_penalty` (-2 .. 2), `repeat_penalty` / `repetition_penalty` (> 0), `repeat_last_n` | Yes, on the reply's own tokens (llama.cpp's penalties; `repeat_last_n` default 64, `-1` the whole reply). Off by default; `--presence-penalty`, `--frequency-penalty`, `--repeat-penalty`, `--repeat-last-n` set server defaults. A request with a penalty decodes without MTP. |
 | `max_tokens`, `max_completion_tokens`, `stop` (string or list) | Yes. Without one, a reply stops at 8192 tokens (thinking included): agents that write whole files should send a larger `max_tokens`. A reply cut inside a tool call ends with `finish_reason: "length"` and no call (`G9_CUT_CALL`). On Inkling a stop string ends the reply only in its answer, not in thinking or a tool call; on Qwen models it is matched in the reasoning too, as llama-server does. |
 | `response_format`: `text`, `json_object`, `json_schema` | Yes, enforced by the grammar. See [Structured output](#structured-output). |
 | Thinking: `chat_template_kwargs.enable_thinking`, `enable_thinking`, `reasoning_effort` | Yes. Reasoning comes back in `reasoning_content`. `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) maps to the nearest level the model's template takes (Qwen4: `low` / `high` / `xhigh`, Qwen3.8: `low` / `medium` / `xhigh`); `none` turns thinking off, any other level turns it on, and `enable_thinking` saying the opposite is a 400. Inkling takes its own levels as before. |
+| `reasoning_budget_tokens`, `reasoning_budget_message` | With [the Qwen thinking reserve](clients.md#thinking-budgets) active, lower the reasoning budget or change the sentence that ends it. |
 | Images (`image_url` parts with base64 `data:` URLs) | With `--mmproj` |
 | `logprobs`, `top_logprobs` (0 .. 20) | Yes. See [Logprobs](#logprobs). |
 | `n` > 1, `logit_bias`, `user`, `metadata` | Ignored |
@@ -61,7 +62,7 @@ With `response_format` `{"type": "json_schema", "json_schema": {"schema": {...}}
 grammar made from the schema by llama.cpp's `json_schema_to_grammar`. This is the same grammar engine the tool calls
 use. `json_object` allows any JSON object. Ollama's `format` (`"json"` or a schema) maps to the same thing.
 
-- Thinking is not constrained. With thinking on, the model reasons freely, and the JSON grammar starts after `</think>`.
+- The JSON grammar starts after `</think>`. On Qwen3.5 4B, Ruby automatically reserves room for the JSON answer when thinking is on. Set `G9_THINK_ROOM=0` to disable the reserve.
 - The schema features are llama.cpp's: types, `properties`, `required`, `additionalProperties`, `enum`, `const`,
   `items`, `minItems` / `maxItems`, string `pattern` and `format` (subset), `anyOf` / `oneOf`, `$ref` within the schema.
   A schema it cannot turn into a grammar gets 400.
@@ -121,7 +122,8 @@ Not supported (501 with `{"error": ...}`): `/api/pull`, `/api/push`, `/api/creat
 | `tools` (client tools with `input_schema`) | Yes. Server tools (web search and so on) are left out, and the log names each type once. A tool with `defer_loading: true` (Claude Code's ToolSearch) is not in the prompt's tool list: its definition is written once, where a `tool_reference` first loads it, so the start of the prompt, and the state the server keeps for it, stay the same when a tool is loaded. The parser and the grammar know every tool. With Anthropic's own `tool_search_tool_*` in the list (not run here), all tools are listed. |
 | `tool_choice`: `auto`, `any`, `none`, `{"type": "tool", "name"}`, `disable_parallel_tool_use` | Yes |
 | `max_tokens` (required), `stop_sequences`, `temperature`, `top_p`, `top_k` | Yes |
-| `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. `budget_tokens` is not enforced. Without the field, the server's default is used (thinking on unless `--no-think`). |
+| `thinking`: `enabled` / `adaptive` / `disabled` | Thinking on or off. With [the Qwen thinking reserve](clients.md#thinking-budgets) active, `thinking.type=enabled` accepts a positive integer `thinking.budget_tokens` to start closing the thinking block earlier. Closing text also uses tokens. Without the field, the server's default is used (thinking on unless `--no-think`). |
+| `output_config.effort` (or a top-level `reasoning_effort`) | Passed on as `reasoning_effort` (`off` / `none`: thinking off). `thinking: {"type": "disabled"}` always keeps thinking off (since 2.1.2). |
 | `stream` | SSE: `message_start`, `content_block_start` / `_delta` / `_stop` (`thinking_delta`, `text_delta`, `input_json_delta`), `message_delta`, `message_stop`, and `ping` while waiting |
 | `metadata`, `service_tier`, cache control | Ignored |
 

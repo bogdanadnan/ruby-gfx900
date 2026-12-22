@@ -92,6 +92,10 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
+| `G9_DENSE_PACK` | 1 | Pack compatible dense feed-forward activations for multi-token verification. | Set to 0 to use the earlier path. | on |
+| `G9_DIRECT_COMBO` | 1 | Write eligible top-1 and top-2 results directly to mapped memory and compute only the final Qwen4 row when possible. | Set to 0 to disable both. | on |
+| `G9_LAYER_HC` | 0 | Allow the fused Qwen4 head-combination path on eligible layer splits. | Set to 1 to opt in. | opt-in |
+| `G9_Q4_FIT_CHUNK` | `1` | Qwen4 single-card, one slot with VRAM KV and no drafter reserves 1024 MiB beyond estimated prompt buffers. Set to `0` to restore 1536 MiB. | Automatic chunk sizing near the VRAM limit. | default |
 | `G9_PCHUNK` | `1024` (halved until it fits) | Prefill chunk in tokens. Set exactly, there is no automatic shrink. `0` or ≤ 5 turns off GEMM prefill. | Memory-tight setups, or chunk-size experiments. | opt-in |
 | `G9_PF_MIN` | `26` | Prompts (or prompt pieces) shorter than this many tokens prefill with forward_n chunks (~16 ms a token) instead of the GEMM path, which converts every weight to int8 first and has a ~0.42 s floor. The two cross at 24-26 tokens on UD and Q4_K_M. `0`: always GEMM. | Tune the short-prompt cutover. | default |
 | `G9_GEMM_I8` | on | `0` turns off the int8 (dot4) GEMM and uses fp16 dequant + rocBLAS. | A/B, or a type the int8 path gets wrong. | debug |
@@ -188,6 +192,11 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_INK_GONE` | 1 | g9-server, Inkling (one slot and `--slots`): stop a prompt read between chunks when the client has left, keep what was read (text prompts), end the request as cancelled. `0`: read to the end. | A/B. | default |
 | `G9_RD_SKIP` | 1 | g9-server: the long-read log in the scheduler skips the slot lent to the overlap reader (its tokens may be reassigned meanwhile). `0`: reads it. | A/B. | debug |
 | `G9_VRAM_LIMIT_GB` | unset | g9-gen / g9-server: set the rest of the card aside first, so it behaves like an N GB card (GiB, like a card's nominal size); the fit check and every allocation then see only N GB. | Testing 16 GB cards on a 32 GB one. | test |
+| `G9_PROMPT_WHOLE` | 1 | Tokenize rendered chat history together. Special-token text supplied by the user stays separate. | Set to 0 for per-part tokenization. | on |
+| `G9_PARALLEL_DEFAULT` | 1 | Use the template default when the client omits `parallel_tool_calls`. | Set to 0 to default to one call. | on |
+| `G9_ARGS_SET_MAX` | 8 | For Qwen Coder tool grammar, track the argument names used and enforce required names. Above the limit only the required set is tracked if it fits. | Set to 0 for the earlier grammar. | on |
+| `G9_THINK_ROOM` | unset | Reserve space for the answer on Qwen. Set to 1 to enable, 0 to disable. When unset, enabled only for 4B structured JSON with thinking. The automatic reserve starts at 128 available output tokens. | [Thinking budgets](clients.md#thinking-budgets) | model dependent |
+| `G9_THINK_WRAP` | unset | Default sentence to end reasoning when the budget is reached. A request can override it with `reasoning_budget_message`. | With the thinking reserve enabled | optional |
 | `G9_TOOL_GRAMMAR` | 1 | g9-server, requests with tools (`tool_choice` auto): the template's tool-call grammar on the sampler, so a call can only name one of the request's tools and is well formed. `0`: off. | A/B, or if a client relies on free-form calls. | on |
 | `G9_CUT_CALL` | 1 | g9-server: a reply that reaches `max_tokens` inside a tool call ends as `length` (Anthropic `max_tokens`, Ollama `done_reason` length) and the half-written call is not given as a call. `0`: as 2.1.2 (the call went out with `finish_reason` `tool_calls` / `stop_reason` `tool_use` and cut arguments). | A/B. | on |
 | `G9_CTX_400` | 1 | g9-server: a prompt longer than the context is refused with a 400 in each API's own format (OpenAI `context_length_exceeded`, Anthropic `prompt is too long`), before a stream starts. On `/v1/messages` the maximum also keeps room for the reply, min(`max_tokens`, 20000, n_ctx / 4) tokens, so Claude Code's compaction summary fits. `0`: as 2.1.2 (a 500, or an error event inside a stream). | A/B. | on |

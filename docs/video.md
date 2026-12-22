@@ -1,6 +1,6 @@
 # Video input
 
-Qwen4-35B-A3B and Qwen3.8-27B (projector `qwen3vl_merger`) read videos in g9-server with `--mmproj`.
+Qwen4-35B-A3B, Qwen3.8-27B and [Qwen3.5 9B and 4B](../models/qwen3.5/README.md) read videos in g9-server. Use `--mmproj` with the projector for that model and size.
 
 ```json
 {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,...", "fps": 1.0, "max_frames": 32}}

@@ -261,6 +261,12 @@ MI50 32 GB; [bench/results.csv](../bench/results.csv) records the power cap of e
   `/sys/class/kfd/kfd/proc/PID/stats_*/` goes up at each pause if this is the cause
   ([#38](https://github.com/G0ldd1/ruby-gfx906/pull/38)).
 
+**Unexpected reasoning in a JSON reply**
+
+With Qwen4 35B and a `q8_0` KV cache, a plain request for JSON can include reasoning even with thinking
+disabled. This also occurs on 2.1.3. For the default cache precision, omit `--kv q8_0` and unset `G9_KV`.
+If the caller requires JSON, use [structured output](api.md#structured-output) instead of relying on the prompt alone.
+
 **Long context**
 
 - Decode gets slower as the conversation grows. For long chats, `--kv q8_0` is the faster cache.

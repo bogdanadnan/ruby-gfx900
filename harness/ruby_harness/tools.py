@@ -70,8 +70,8 @@ def register(h):
 
     @h.tool(preview=lambda a: diff(a.get("path", ""), a.get("old", ""), a.get("new", "")))
     def edit_file(path: str, old: str, new: str):
-        """Replace one exact piece of a text file. old must occur exactly once: include a few lines around the change.
-        path: file path
+        """Read the file first, then replace one exact piece of text. old must occur exactly once: include a few lines around the change.
+        path: keep relative paths relative to the working directory, without a leading slash
         old: the exact text to replace, whitespace included
         new: the text to put in its place"""
         p = h.resolve(path)
