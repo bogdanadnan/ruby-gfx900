@@ -84,7 +84,7 @@ private:
     std::vector<Grp> sched_, cur_;
     int pos_ = 0;
     bool off_ = false, pipe_ = true;
-    bool prof_ = false;
+    bool prof_ = false, prof_verbose = false;
 };
 
 } // namespace g9

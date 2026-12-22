@@ -1303,6 +1303,7 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     G9_RB(rocblas_set_atomics_mode(h, rocblas_atomics_not_allowed));   // the same bits every run (and on both cards of a split)
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
+    prof_verbose = getenv("G9_GEMM_PROF") && atoi(getenv("G9_GEMM_PROF")) >= 2;
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
     { if (own_queue) sdq_ = stream_own_queue(0); else G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking)); }
     for (int i = 0; i < 2; ++i) { G9_CK(hipEventCreateWithFlags(&ev_dq_[i], hipEventDisableTiming)); G9_CK(hipEventCreateWithFlags(&ev_mm_[i], hipEventDisableTiming)); }
@@ -1545,6 +1546,8 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
         G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
         float t1, t2; G9_CK(hipEventElapsedTime(&t1, e0, e1)); G9_CK(hipEventElapsedTime(&t2, e1, e2));
         dq_ms += t1; mm_ms += t2;
+        if (prof_verbose) fprintf(stderr, "gemmp N %lld K %lld nt %d slot %d: dq %.3f mm %.3f ms\n", (long long) N, (long long) K, nt, slot,
+                                  t1, t2);
         (void) hipEventDestroy(e0); (void) hipEventDestroy(e1); (void) hipEventDestroy(e2);
     }
 }
@@ -1678,6 +1681,8 @@ void Gemm::run_i8(const Grp & g, const float * x, int64_t ldx, float * const * o
         G9_CK(hipEventRecord(e2, st_)); G9_CK(hipEventSynchronize(e2));
         float t1, t2; G9_CK(hipEventElapsedTime(&t1, e0, e1)); G9_CK(hipEventElapsedTime(&t2, e1, e2));
         dq_ms += t1; mm_ms += t2;
+        if (prof_verbose) fprintf(stderr, "gemmp N %lld K %lld nt %d slot %d: dq %.3f mm %.3f ms\n", (long long) N, (long long) K, nt, slot,
+                                  t1, t2);
         (void) hipEventDestroy(e0); (void) hipEventDestroy(e1); (void) hipEventDestroy(e2);
     }
 }
