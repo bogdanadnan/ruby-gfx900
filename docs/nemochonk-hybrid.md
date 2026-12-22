@@ -306,8 +306,20 @@ Order:
    `parse_unary_expression` has to accept that too (`third_party/llama.cpp/common/jinja/parser.cpp`). Results: chat
    "What is the capital of France?" 22 prompt tokens (1.38 s, token at a time), 94 decode tokens at **62-63 tok/s**, a
    coherent thinking-then-answer reply, ended at the EOG token; a raw completion ("The capital of France is", no
-   template) loops " Paris." in greedy as an instruct-tuned model does untemplated. llama.cpp-latest's `llama-cli`
-   cannot be the text reference here: it offloads these MXFP4 tensors to CPU_REPACK (47 GB) and the host has 14 GB.
+   template) loops " Paris." in greedy as an instruct-tuned model does untemplated.
+   - the reference text: llama.cpp-latest (`~/llama.cpp-latest/build-hip/bin/llama-cli`, `llama-completion`) runs the
+     model on 10 dies with `--device ROCm0..ROCm9 -ngl 99 -sm layer -c 4096` (without `--device` / `-sm layer` it
+     falls back to a 47 GB CPU_REPACK buffer that the 14 GB host cannot hold): prompt 13.5 tok/s, generation 31 tok/s.
+     Its own renderer (`common_chat_templates_apply`, a small program against its libllama-common) gives the same
+     22-token prompt we do, `[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]...[/INST]`, so the
+     prompts match. Greedy replies: llama.cpp `I need respond to user simple question capital of France. I'll respond
+     Paris. ... The capital of France is **Paris**.`, ours `I need respond to user "What is the capital of France?"
+     Ambiguous capital city vs capital letter. Likely Paris. ... The capital of France is **Paris**.` - the same
+     opening tokens, then a divergence at token 6-7, the same answer; the same with a plain 8-token
+     `<s>[INST]The capital of France is[/INST]` prompt on both. That is what our mean KLD 0.1001 against their base
+     predicts (top-1 96.47 %: a 6-step greedy path agrees 0.965^6 ~ 81 % of the time), so the text path is
+     reference-consistent and the number to improve next is the KLD itself (Qwen4's gate is 0.0237, Inkling's 0.0064;
+     G4's BF16 router copy alone moved it 0.0978 -> 0.1003).
 2. prefill: multi-token MoE kernels (an expert's tokens grouped, Qwen4's prefill items / `k_ffm`), attention over a
    chunk, and a shape-keyed launch path (`PF_CLOSED`-like: the decode graphs are fixed-shape). Until then no prompt is
    usable, and MTP verify cannot run either.
