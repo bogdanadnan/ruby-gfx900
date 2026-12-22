@@ -6,6 +6,7 @@
 #include "qwen35.h"
 #include "inkling.h"
 #include "glimmer.h"
+#include "nemochonk.h"
 #include "glimmer_chat.h"
 #include "../src/models/muse-glimmer/dflash2.h"
 #include "text.h"
@@ -405,6 +406,52 @@ int main(int argc, char ** argv) {
         else if (mtp_d > 0) dfl_n_max = std::min(dfl_n_max, mtp_d);
         return run_glimmer(f, mc.glim, tx, toks, prompt, argv[1], chat, pfile, n_gen, n_ctx, sp, check_n, check_pf_, pp, lookup, dflash,
                            dfl_n_max, batch || depth || !image.empty());
+    }
+    if (mc.arch == Arch::NEMOCHONK) {   // NemoChonk: plain decode only (prompt token by token; no prefill GEMM yet)
+        if (mtp_d > 0 || mtp_d == -2 || !mtp_file.empty() || check_n || check_pf_ || batch || depth || pp || !image.empty() || lookup ||
+            !dflash.empty() || kv_q8 || kv_host) {
+            fprintf(stderr, "g9-gen: NemoChonk runs plain decode only (no --mtp, --check-n, --check-pf, --batch, --depth, --pp, --lookup, --dflash, --kv q8_0, --kv-host, --image)\n");
+            return 1;
+        }
+        // the dense attention limit: past idx_topk positions the lightning indexer selects the keys, and it is not implemented
+        const int nm_ctx = std::min(n_ctx, mc.nmc.idx_topk);
+        if ((int) toks.size() + n_gen > nm_ctx) {
+            fprintf(stderr, "g9-gen: prompt %zu + %d tokens past the context %d (%s)\n", toks.size(), n_gen, nm_ctx,
+                    n_ctx > mc.nmc.idx_topk ? "the dense attention limit: the indexer is not implemented" : "--ctx");
+            return 1;
+        }
+        if (show) fprintf(stderr, "--- prompt (%zu tokens) ---\n%s\n---\n", toks.size(), rendered.c_str());
+        try {
+            NemochonkOptions no; no.n_ctx = nm_ctx;
+            Nemochonk m(f, mc.nmc, no);
+            print_vram_use("g9-gen");
+            const int V = m.n_vocab();
+            Sampler smp(sp, V);
+            std::vector<float> lg(V);
+            auto t0 = clk::now();
+            for (int32_t t : toks) m.decode(t);   // the prompt token by token: the decode path is the only one
+            m.logits_to_host(lg.data());
+            for (int32_t t : toks) smp.accept(t);
+            smp.begin_reply();
+            auto t1 = clk::now();
+            if (!chat && !pfile) printf("%s", prompt.c_str());
+            fflush(stdout);
+            int n = 0;
+            for (; n < n_gen; ++n) {
+                const int32_t t = smp.sample(lg.data());
+                smp.accept(t);
+                if (tx.is_eog(t)) break;
+                printf("%s", tx.piece(t).c_str());
+                fflush(stdout);
+                m.decode(t);
+                m.logits_to_host(lg.data());
+            }
+            auto t2 = clk::now();
+            const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+            fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s, token at a time)   decode %d tokens %.2f s (%.1f tok/s)\n",
+                    toks.size(), tp, tp > 0 ? toks.size() / tp : 0.0, n, tg, tg > 0 ? n / tg : 0.0);
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+        return 0;
     }
     if (mc.arch != Arch::QWEN35) { fprintf(stderr, "g9-gen: unsupported architecture\n"); return 1; }
     if (kv_host) setenv("G9_KV_HOST", "1", 1);   // fit_qwen and the constructor read it

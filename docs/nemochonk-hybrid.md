@@ -299,7 +299,15 @@ Order:
 
 1. the text path: a `g9-gen` branch (like Inkling's): `Text` tokenizer + template, `Sampler`, EOG, greedy; compare the
    greedy text with llama.cpp-latest's `nemochonk.cpp` (the reference the KLD base comes from). This is also the first
-   test of the tokenizer / template / sampling path at all.
+   test of the tokenizer / template / sampling path at all. **Started**: `g9-gen` runs NemoChonk now (plain decode, a
+   prompt a decode, `--chat` through the GGUF's template, `Sampler`, EOG). The template is Mistral v15 shaped and the
+   vendored minja parsed it only after a parser fix: a sign after a name (`set x = a if b else -1`) is lexed as
+   `additive_binary_operator` (the lexer only makes a `unary_operator` of it after an operator or a bracket), so
+   `parse_unary_expression` has to accept that too (`third_party/llama.cpp/common/jinja/parser.cpp`). Results: chat
+   "What is the capital of France?" 22 prompt tokens (1.38 s, token at a time), 94 decode tokens at **62-63 tok/s**, a
+   coherent thinking-then-answer reply, ended at the EOG token; a raw completion ("The capital of France is", no
+   template) loops " Paris." in greedy as an instruct-tuned model does untemplated. llama.cpp-latest's `llama-cli`
+   cannot be the text reference here: it offloads these MXFP4 tensors to CPU_REPACK (47 GB) and the host has 14 GB.
 2. prefill: multi-token MoE kernels (an expert's tokens grouped, Qwen4's prefill items / `k_ffm`), attention over a
    chunk, and a shape-keyed launch path (`PF_CLOSED`-like: the decode graphs are fixed-shape). Until then no prompt is
    usable, and MTP verify cannot run either.

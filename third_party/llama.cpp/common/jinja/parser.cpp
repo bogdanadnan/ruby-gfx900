@@ -482,7 +482,10 @@ private:
     }
 
     statement_ptr parse_unary_expression() {
-        if (is(token::unary_operator)) {
+        // a sign where an operand is expected: the lexer makes one of a +/- after an operator or an opening bracket,
+        // but not after a keyword or a name ('else -1', 'set x = a if b else -1' - the last token is the identifier
+        // 'else', so the sign comes out as additive_binary_operator and is read here)
+        if (is(token::unary_operator) || (is(token::additive_binary_operator) && peek().value != "~")) {
             depth_guard guard(*this);
             size_t start_pos = current;
             auto op = next();
