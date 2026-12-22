@@ -56,6 +56,18 @@ def main(server, model):
         except urllib.error.HTTPError as exc:
             if exc.code!=400:
                 raise
+        nested = 0
+        for _ in range(130):
+            nested = [nested]
+        try:
+            call(dict(short, state=nested))
+            raise ValueError("over-depth record accepted")
+        except urllib.error.HTTPError as exc:
+            if exc.code != 400:
+                raise
+        with urllib.request.urlopen("http://127.0.0.1:18732/health", timeout=2) as health:
+            if health.status != 200:
+                raise ValueError("Clef health failed after rejecting a record")
         if call(short)!=rows[0]:
             raise ValueError("HTTP and CLI decisions differ")
     finally:

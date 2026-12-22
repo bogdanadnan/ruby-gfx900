@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.1
+
+- **Media security.** Ruby restricts FFmpeg and FFprobe input for uploads and files under `--video-dir`. Thanks to [Ranga-Prasath-22](https://github.com/ggml-org/llama.cpp/pull/35296) for the upstream buffer policy. Read the [security notice](docs/security-2.2.1.md). Video sent as a still image now returns HTTP 400 without leaving pipes or child processes behind.
+- **Image caching.** Adding or removing an image preserves the shared text prefix. Thanks to Nequrim for [#54](https://github.com/G0ldd1/ruby-gfx906/issues/54) and AIndoria for [#56](https://github.com/G0ldd1/ruby-gfx906/pull/56).
+- **Structured output.** Tool calls and `response_format` preserve exponent notation and long integers. Ruby bounds schema pattern compilation and rejects excessively nested Clef records.
+- **Qwen4.** Thanks to aberthondeleo for [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53). Added the [six-task benchmark](bench/bench6.py), optional reply space with `G9_CTX_ROOM` and [opt-in kernels](docs/env.md#optional-qwen4-kernels). Q6 fusion remains disabled. Avoid combining R5 and R6 on Q5.
+- **Inkling.** AIndoria improved the residual mixer and attention bias reads and added cross-build logit checks in [#55](https://github.com/G0ldd1/ruby-gfx906/pull/55). All 102,429,696 values matched at eight slots across F16 and Q8 KV.
+- **Two GPUs.** Corrected DFlash2 row-split documentation and added a [disconnect test](tests/row_abort.py) for iskyun’s [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57). The reported hang with built-in MTP remains open.
+
 ## 2.2.0
 
 **Inkling 2 Mini.** [@AIndoria](https://github.com/AIndoria) shared work across active chat slots in the router, expert projections and top-k selection ([#40](https://github.com/G0ldd1/ruby-gfx906/pull/40)). Greedy replies matched solo runs at 2, 3, 4 and 8 slots over 64 tokens per slot.

@@ -3540,10 +3540,19 @@ int main(int argc, char ** argv) {
     // "compact the chat" and do not retry. 2.1.2 found it in the engine: a 500 (streams: a 200, then an error event),
     // which agents retry as a server fault. 0: as 2.1.2. The engine's own limit: the prompt and 8 tokens.
     static const bool ctx_400 = !getenv("G9_CTX_400") || atoi(getenv("G9_CTX_400")) != 0;
-    auto too_long = [&](const Prep & p) { return ctx_400 && (int) p.toks.size() + 8 > n_ctx; };
+    // G9_CTX_ROOM=N (default 0: off): with G9_CTX_400, a prompt that leaves fewer than N tokens for the reply (or fewer
+    // than its max_tokens, when that is smaller) gets the same 400. Without it a prompt that still fits by a few hundred
+    // tokens is taken and its reply is cut by the context: near the end of a long chat an agent gets turn after turn
+    // cut inside the thinking (`length`, no answer) until its prompt no longer fits at all. With it the agent compacts
+    // its chat at once. N is held to half the context.
+    static const int ctx_room = getenv("G9_CTX_ROOM") ? std::max(0, atoi(getenv("G9_CTX_ROOM"))) : 0;
+    auto reply_room = [&](const Prep & p) { return std::max(8, std::min({ctx_room, (int) n_ctx / 2, (int) p.g.max_tokens})); };
+    auto too_long = [&](const Prep & p) { return ctx_400 && (int) p.toks.size() + reply_room(p) > (int) n_ctx; };
     auto too_long_msg = [&](const Prep & p) {
-        fprintf(stderr, "g9-server: prompt of %zu tokens refused: the context holds %d (400)\n", p.toks.size(), n_ctx);
-        return "This model's maximum context length is " + std::to_string(n_ctx) + " tokens, and a reply needs at least 8 of them. However, your messages resulted in " +
+        fprintf(stderr, "g9-server: prompt of %zu tokens refused: the context holds %d and a reply needs %d of them (400)\n", p.toks.size(),
+                (int) n_ctx, reply_room(p));
+        return "This model's maximum context length is " + std::to_string(n_ctx) + " tokens, and a reply needs at least " + std::to_string(reply_room(p)) +
+               " of them. However, your messages resulted in " +
                std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
     };
     auto oai_too_long = [&](httplib::Response & res, const Prep & p) {
@@ -3846,10 +3855,15 @@ int main(int argc, char ** argv) {
             if (o.contains("stop")) for (auto & s : o["stop"]) user_stops.push_back(s.get<std::string>());
             p = prepare(o);
         } catch (const std::exception & e) { anth_err(res, 400, e.what()); return; }
-        // G9_CTX_400 here keeps room for the reply too (g9api::anth_prompt_too_long): Claude Code compacts on this 400 and asks
-        // for its summary in what the maximum leaves; with only the engines' 8 tokens left the summary itself overflowed
-        // ("exceeded the 32000 output token maximum") and the chat could not go on. The OpenAI and Ollama routes keep too_long.
-        if (ctx_400) if (const std::string m = g9api::anth_prompt_too_long((int) p.toks.size(), n_ctx, p.g.max_tokens); !m.empty()) {
+        // G9_CTX_ROOM > 0 overrides reply room on all routes; when unset/0, /v1/messages still reserves min(max_tokens, 20000, n_ctx/4)
+        // via g9api::anth_prompt_too_long so Claude Code's compaction summary fits in what the reported maximum leaves.
+        if (ctx_room > 0) {
+            if (too_long(p)) {
+                too_long_msg(p);   // the log line
+                anth_err(res, 400, "prompt is too long: " + std::to_string(p.toks.size()) + " tokens > " + std::to_string((int) n_ctx - reply_room(p)) + " maximum");
+                return;
+            }
+        } else if (ctx_400) if (const std::string m = g9api::anth_prompt_too_long((int) p.toks.size(), n_ctx, p.g.max_tokens); !m.empty()) {
             fprintf(stderr, "g9-server: /v1/messages prompt of %zu tokens refused: %s (context %d, max_tokens %d) (400)\n", p.toks.size(), m.c_str(), n_ctx, p.g.max_tokens);
             anth_err(res, 400, m);
             return;
