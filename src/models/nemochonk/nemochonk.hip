@@ -964,11 +964,85 @@ struct NmFfnArgs {
     int * ids;
     float * mine; const float * other;        // this block's exchange slot: in the peer's VRAM / our own
     int * fm; const int * fo;
+    int xns;                                  // G9_NM_NOSPIN: skip the exchange's flag wait (timing only)
     int * err; unsigned long long lim;
     unsigned seq, target;                     // first exchange sequence; the grid barrier's target of the first barrier
     unsigned * bar;
     unsigned long long * ts;                  // G16 (G9_NM_FTS): per-phase wall clocks, 16 a block, null: off
 };
+
+// one whole row group in a single wave: for the phases whose row groups outnumber the grid's 448 wave slots (the
+// routed up: 320), where a block a row group leaves 2 of 8 waves idle and drains the pipeline after every unit
+template <ggml_type T>
+static __device__ __forceinline__ float nm_rg_mv1(const uint8_t * __restrict__ base, const block_q8_1 * __restrict__ y, int nsb_full,
+        int rem, int W_tail, int lane) {
+    constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
+    float acc = 0.0f;
+    for (int j = 0; j < nsb_full; ++j) {
+        uint32_t wv[W];
+        load_sb<W>(base + (size_t) j * W * 256, lane, wv);
+#pragma unroll
+        for (int b = 0; b < G; ++b) acc += block_dot<T>((const uint8_t *) wv + b * BS, y + (int64_t) (j * G + b) * BPQ);
+    }
+    if (rem) {
+        uint32_t wv[W];
+        const uint8_t * sb = base + (size_t) nsb_full * W * 256;
+#pragma unroll
+        for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
+#pragma unroll
+        for (int b = 0; b < G - 1; ++b)
+            if (b < rem) acc += block_dot<T>((const uint8_t *) wv + b * BS, y + (int64_t) (nsb_full * G + b) * BPQ);
+    }
+    return acc;
+}
+
+// the route with the whole block (n_expert <= blockDim.x, n_used <= 16): a thread an expert, the scores in registers,
+// a block-wide max per selection round and the weights taken from the winner's own p (no second read of the logits, one
+// division). Rolled: the unrolled warp version was ~10 KB of code and Vega 10 fetches code from HBM (0.14 us a line)
+static __device__ __forceinline__ void nm_route_sel(const float * __restrict__ logits, const float * __restrict__ bias,
+        int * __restrict__ ids, float * __restrict__ w, int n_expert, int n_used, float scale, int bias_on_logits, float * sh) {
+    const int tid = threadIdx.x, T = (int) blockDim.x, S = T / 64, wave = tid / 64, lane = tid % 64;
+    int * shi = (int *) (sh + 32);   // the two id buffers, then the n_used ids
+    float s = -INFINITY, p = 0.0f;
+    if (tid < n_expert) {
+        const float lg = logits[tid];
+        p = 1.0f / (1.0f + expf(-lg));
+        s = bias_on_logits ? lg + bias[tid] : p + bias[tid];
+    }
+#pragma unroll 1
+    for (int k = 0; k < n_used; ++k) {
+        const float m = g9_max64(s);   // the wave's max in scalar registers (dpp + two readlanes)
+        const int mi = (int) __ffsll((long long) __ballot(s == m)) - 1 + wave * 64;   // its lowest lane = lowest id
+        float * mb = sh + (k & 1) * 8;   // the buffers alternate: one barrier a round is enough
+        int * ib = shi + (k & 1) * 8;
+        if (lane == 0) { mb[wave] = m; ib[wave] = mi; }
+        __syncthreads();
+        float bm = mb[0];
+        int bw = ib[0];
+#pragma unroll 1
+        for (int i = 1; i < S; ++i)
+            if (mb[i] > bm || (mb[i] == bm && ib[i] < bw)) { bm = mb[i]; bw = ib[i]; }
+        if (tid == bw) { s = -INFINITY; sh[16 + k] = p; }
+        if (tid == 0) shi[16 + k] = bw;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+#pragma unroll 1
+        for (int k = 0; k < n_used; ++k) sum += sh[16 + k];
+        if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
+        const float inv = scale / sum;
+#pragma unroll 1
+        for (int k = 0; k < n_used; ++k) {
+            ids[k] = shi[16 + k];
+            w[k] = sh[16 + k] * inv;
+        }
+    }
+}
+static __device__ __forceinline__ void nm_route_q8(const float * __restrict__ x, nm_q8_1 * __restrict__ q8, int n) {
+#pragma unroll 1
+    for (int i = threadIdx.x; i < n; i += (int) blockDim.x) nm_q8_store(x[i], i, q8);
+}
 
 // one 64-row group of a v4 float matrix (F32 router): the mv_f32 / k_mv_f mapping, LDS-reduced over the S waves
 template <ggml_type T>
@@ -1032,11 +1106,13 @@ static __device__ __forceinline__ void nm_xchg(const NmFfnArgs & A, const float 
     if (threadIdx.x == 0) {
         *(volatile int *) fm = (int) seq;
         __threadfence_system();
-        const volatile int * fov = fo;
-        const unsigned long long t0 = wall_clock64();
-        while (*fov - (int) seq < 0) {
-            __builtin_amdgcn_s_sleep(2);
-            if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) seq; break; }
+        if (!A.xns) {
+            const volatile int * fov = fo;
+            const unsigned long long t0 = wall_clock64();
+            while (*fov - (int) seq < 0) {
+                __builtin_amdgcn_s_sleep(2);
+                if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) seq; break; }
+            }
         }
     }
     __syncthreads();
@@ -1054,13 +1130,37 @@ static __device__ __forceinline__ void nm_hc_write(const NmFfnArgs & A, int j, f
     st[2 * E + j] = A.mix[6] * s0 + A.mix[7] * s1 + A.mix[8] * s2 + A.wr[2] * u;
 }
 
+// four elements of the same write (A.E and the buffers' offsets are multiples of 4): the pair exchange reads/writes
+// its planes as float4 - the P2P path is transaction-bound
+static __device__ __forceinline__ void nm_hc_write4(const NmFfnArgs & A, int j4, float4 u) {
+    float4 * st = (float4 *) A.streams;
+    const int E4 = A.E / 4;
+    const float4 s0 = st[j4], s1 = st[E4 + j4], s2 = st[2 * E4 + j4];
+    st[j4] = make_float4(A.mix[0] * s0.x + A.mix[1] * s1.x + A.mix[2] * s2.x + A.wr[0] * u.x,
+                         A.mix[0] * s0.y + A.mix[1] * s1.y + A.mix[2] * s2.y + A.wr[0] * u.y,
+                         A.mix[0] * s0.z + A.mix[1] * s1.z + A.mix[2] * s2.z + A.wr[0] * u.z,
+                         A.mix[0] * s0.w + A.mix[1] * s1.w + A.mix[2] * s2.w + A.wr[0] * u.w);
+    st[E4 + j4] = make_float4(A.mix[3] * s0.x + A.mix[4] * s1.x + A.mix[5] * s2.x + A.wr[1] * u.x,
+                              A.mix[3] * s0.y + A.mix[4] * s1.y + A.mix[5] * s2.y + A.wr[1] * u.y,
+                              A.mix[3] * s0.z + A.mix[4] * s1.z + A.mix[5] * s2.z + A.wr[1] * u.z,
+                              A.mix[3] * s0.w + A.mix[4] * s1.w + A.mix[5] * s2.w + A.wr[1] * u.w);
+    st[2 * E4 + j4] = make_float4(A.mix[6] * s0.x + A.mix[7] * s1.x + A.mix[8] * s2.x + A.wr[2] * u.x,
+                                  A.mix[6] * s0.y + A.mix[7] * s1.y + A.mix[8] * s2.y + A.wr[2] * u.y,
+                                  A.mix[6] * s0.z + A.mix[7] * s1.z + A.mix[8] * s2.z + A.wr[2] * u.z,
+                                  A.mix[6] * s0.w + A.mix[7] * s1.w + A.mix[8] * s2.w + A.wr[2] * u.w);
+}
+static __device__ __forceinline__ void nm_xchg_f4(float * dst, const float * src, int n4) {
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) ((float4 *) dst)[i] = ((const float4 *) src)[i];
+}
+
 __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     extern __shared__ float red[];
     const int S = blockDim.x / 64, wave = threadIdx.x / 64, lane = threadIdx.x % 64, G = gridDim.x, b = blockIdx.x;
     const int T = (int) blockDim.x;
     float * dst = red + S * 64, * ybuf = dst + 64;
     unsigned tb = A.target;
-#define NM_TS(ph) do { if (A.ts && threadIdx.x == 0) A.ts[(size_t) b * 16 + (ph)] = wall_clock64(); } while (0)
+    const uint32_t cpf = g9_code_pf<78>(b * 64 + (unsigned) threadIdx.x);   // Vega 10 fetches code from HBM: pull ours into L2
+#define NM_TS(ph) do { if (A.ts && threadIdx.x == 0) A.ts[(size_t) b * 28 + (ph)] = wall_clock64(); } while (0)
     NM_TS(0);
     // ---- phase 0: the two hyper-connection reads (blocks 0 and 1)
     if (b < 2) {
@@ -1094,6 +1194,7 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
         }
     }
     NM_TS(1);
+    g9_code_pf_done(cpf);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
     NM_TS(2);
     // ---- phase 1: shared expert up | router | latent down
@@ -1134,8 +1235,10 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     NM_TS(4);
     // ---- phase 2: the route (block 0) and the shared expert's down (the other blocks)
     if (b == 0) {
-        if (threadIdx.x < 32)
-            nm_route_body(A.glat, A.bias, A.ids, A.wts, A.NE, A.NZ, A.wscale, A.bias_on_logits, A.glat + A.NE, A.lat8, A.L);
+        nm_route_sel(A.glat, A.bias, A.ids, A.wts, A.NE, A.NZ, A.wscale, A.bias_on_logits, red);
+        NM_TS(16);
+        nm_route_q8(A.glat + A.NE, A.lat8, A.L);
+        NM_TS(24);
     } else {
         for (int rg = b - 1; rg < A.n_shd; rg += G - 1) {
             nm_rg_mv<GGML_TYPE_Q8_0>(A.shd.d + (size_t) rg * A.shd.rg, (const block_q8_1 *) A.shq, A.shd.nsb, A.shd.rem, A.shd.Wt, S, wave, lane, red,
@@ -1146,23 +1249,24 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             }
             __syncthreads();
         }
+        NM_TS(17);
     }
     NM_TS(5);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
     NM_TS(6);
-    // ---- phase 3: the routed experts' up + relu^2 + q8_1
+    // ---- phase 3: the routed experts' up + relu^2 + q8_1 (a wave a row group: 320 of them, 448 wave slots)
     {
-        const int urg = A.FR / 64, n = A.NZ * urg;
-        for (int unit = b; unit < n; unit += G) {
+        const int urg = A.FR / 64, n = A.NZ * urg, nw = (A.L / 32) * 9;   // the full latent, not this rank's K half
+        for (int i = threadIdx.x; i < nw; i += T) ((int *) ybuf)[i] = ((const int *) A.lat8)[i];
+        __syncthreads();
+        const block_q8_1 * ysh = (const block_q8_1 *) ybuf;
+        for (int unit = wave * G + b; unit < n; unit += G * S) {
             const int z = unit / urg, rg = unit % urg;
-            nm_rg_mv<GGML_TYPE_MXFP4>(A.xu.d + (size_t) A.ids[z] * A.xu.mat + (size_t) rg * A.xu.rg, (const block_q8_1 *) A.lat8, A.xu.nsb, A.xu.rem, A.xu.Wt,
-                                      S, wave, lane, red, dst, ybuf);
-            if (wave == 0) {
-                float v = A.clampv * tanhf(dst[lane] / A.clampv);
-                v = v > 0.0f ? v : 0.0f;
-                nm_q8_store(v * v, rg * 64 + lane, A.hq + (size_t) z * (A.FR / 32));
-            }
-            __syncthreads();
+            const float v0 = nm_rg_mv1<GGML_TYPE_MXFP4>(A.xu.d + (size_t) A.ids[z] * A.xu.mat + (size_t) rg * A.xu.rg, ysh, A.xu.nsb,
+                                                        A.xu.rem, A.xu.Wt, lane);
+            float v = A.clampv * tanhf(v0 / A.clampv);
+            v = v > 0.0f ? v : 0.0f;
+            nm_q8_store(v * v, rg * 64 + lane, A.hq + (size_t) z * (A.FR / 32));
         }
     }
     NM_TS(7);
@@ -1185,23 +1289,46 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     NM_TS(9);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
     NM_TS(10);
-    // ---- phase 5: the weighted sum over the experts; this block's slice of the latent exchanged with the peer
-    {
-        const int chunk = max(1, (A.L + G - 1) / G);
-        const int j0 = b * chunk, n = min(chunk, max(0, A.L - j0));
-        for (int i = threadIdx.x; i < n; i += T) {
-            const int j = j0 + i;
+    // ---- phase 5+6 (block 0): the experts' weighted sum, the latent's exchange with the peer (one flag a rank: the
+    // whole 768 floats in the block-0 plane) and the routed rmsnorm + q8_1. The per-block flags of the old phases 5
+    // and 7 put 48-55 pollers a rank on the P2P link; the flags then took 28-36 us to be seen, the data 2.7 us
+    if (b == 0) {
+        float * mine = A.two ? A.mine + nm_xoff(1, A.seq, 0) : nullptr;
+        const float * other = A.two ? A.other + nm_xoff(1, A.seq, 0) : nullptr;
+        for (int j = threadIdx.x; j < A.L; j += T) {
             float s = 0.0f;
             for (int z = 0; z < A.NZ; ++z) s += A.wts[z] * A.dn[(size_t) z * A.L + j];
             A.lat[j] = s;
         }
-        if (A.two) nm_xchg(A, A.lat + j0, A.lat + j0, n, A.seq, 1, b);
-    }
-    NM_TS(11);
-    nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
-    NM_TS(12);
-    // ---- phase 6: the routed latent's rmsnorm + q8_1 (block 0)
-    if (b == 0) {
+        if (A.two) {
+            __syncthreads();
+            nm_xchg_f4(mine, A.lat, A.L / 4);
+        }
+        NM_TS(21);
+        if (A.two) {
+            __threadfence_system();
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                *(volatile int *) (A.fm + nm_xfoff(1, A.seq, 0)) = (int) A.seq;
+                __threadfence_system();
+                if (!A.xns) {
+                    const volatile int * fov = A.fo + nm_xfoff(1, A.seq, 0);
+                    const unsigned long long t0 = wall_clock64();
+                    while (*fov - (int) A.seq < 0) {
+                        __builtin_amdgcn_s_sleep(2);
+                        if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) A.seq; break; }
+                    }
+                }
+            }
+            __syncthreads();
+            __threadfence_system();
+            for (int i = threadIdx.x; i < A.L / 4; i += T) {
+                const float4 o = ((const float4 *) other)[i];
+                float4 v = ((float4 *) A.lat)[i];
+                ((float4 *) A.lat)[i] = make_float4(v.x + o.x, v.y + o.y, v.z + o.z, v.w + o.w);
+            }
+        }
+        NM_TS(22);
         __shared__ float sh[8];
         float ss = 0.0f;
         for (int i = threadIdx.x; i < A.L; i += T) { const float v = A.lat[i]; ss += v * v; }
@@ -1213,42 +1340,56 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             nm_q8_store(yi, i, A.lat8);
         }
     }
-    NM_TS(13);
+    NM_TS(11);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
-    NM_TS(14);
-    // ---- phase 7: the latent up (this rank's K half), exchanged with the shared half, and the hyper-connection write
+    NM_TS(12);
+    // ---- phase 7: the latent up (this rank's K half) plus this rank's shared down, their sum exchanged with the
+    // peer once (one flag a rank, the whole 3072 floats in the block-0 plane), then the hyper-connection write
     {
         const int lrg = A.E / 64;
+        float * mine = A.two ? A.mine + nm_xoff(2, A.seq, 0) : nullptr;
         for (int rg = b; rg < lrg; rg += G) {
             nm_rg_mv<GGML_TYPE_Q8_0>(A.lu.d + (size_t) rg * A.lu.rg, (const block_q8_1 *) A.lat8 + (size_t) A.rank * (A.KL / 32), A.lu.nsb, A.lu.rem,
                                      A.lu.Wt, S, wave, lane, red, dst, ybuf);
             const int j = rg * 64 + lane;
             if (A.two) {
-                const unsigned q = A.seq;
-                float * mine = A.mine + nm_xoff(2, q, b);
-                const float * other = A.other + nm_xoff(2, q, b);
-                int * fm = A.fm + nm_xfoff(2, q, b);
-                const int * fo = A.fo + nm_xfoff(2, q, b);
-                if (wave == 0) { mine[lane] = dst[lane]; mine[64 + lane] = A.ou[A.E + j]; }
+                if (wave == 0 && lane < 16) {
+                    const int j4 = rg * 16 + lane;
+                    const float4 d = ((const float4 *) dst)[lane], ou = ((const float4 *) (A.ou + A.E))[j4];
+                    ((float4 *) mine)[j4] = make_float4(d.x + ou.x, d.y + ou.y, d.z + ou.z, d.w + ou.w);
+                }
+            } else if (wave == 0) {
+                nm_hc_write(A, j, dst[lane] + A.ou[A.E + j]);
+            }
+            __syncthreads();
+        }
+        NM_TS(18);
+        if (A.two) {
+            __threadfence_system();
+            nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+            NM_TS(19);
+            if (b == 0 && threadIdx.x == 0) {
+                *(volatile int *) (A.fm + nm_xfoff(2, A.seq, 0)) = (int) A.seq;
                 __threadfence_system();
-                __syncthreads();
-                if (threadIdx.x == 0) {
-                    *(volatile int *) fm = (int) q;
-                    __threadfence_system();
-                    const volatile int * fov = fo;
+                if (!A.xns) {
+                    const volatile int * fov = A.fo + nm_xfoff(2, A.seq, 0);
                     const unsigned long long t0 = wall_clock64();
-                    while (*fov - (int) q < 0) {
+                    while (*fov - (int) A.seq < 0) {
                         __builtin_amdgcn_s_sleep(2);
-                        if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) q; break; }
+                        if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) A.seq; break; }
                     }
                 }
-                __syncthreads();
-                __threadfence_system();
-                if (wave == 0) nm_hc_write(A, j, (dst[lane] + other[lane]) + (A.ou[A.E + j] + other[64 + lane]));
-                __syncthreads();
-            } else {
-                if (wave == 0) nm_hc_write(A, j, dst[lane] + A.ou[A.E + j]);
-                __syncthreads();
+            }
+            nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+            NM_TS(20);
+            const float * other = A.other + nm_xoff(2, A.seq, 0);
+            // mine is in the peer's VRAM (an uncached remote read: 12 KB read back cost 18 us), so the hc write takes
+            // this rank's own value from dst (still in shared) and only reads the peer's plane, which is local.
+            for (int rg = b; rg < lrg; rg += G) {
+                if (wave == 0) {
+                    const int j = rg * 64 + lane;
+                    nm_hc_write(A, j, (dst[lane] + A.ou[A.E + j]) + other[j]);
+                }
             }
         }
     }
@@ -1472,7 +1613,7 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
         T.kvk.resize(c_.n_layer); T.kvv.resize(c_.n_layer); T.ssm.resize(c_.n_layer); T.convs.resize(c_.n_layer);
         T.rt.resize(c_.n_layer);
         T.gv.resize((size_t) c_.n_layer * 6);
-        if (nm_fts_on()) T.tsb.alloc((size_t) c_.n_layer * 64 * 16 * 8);   // G16: k_nm_ffn phase ticks
+        if (nm_fts_on()) T.tsb.alloc((size_t) c_.n_layer * 64 * 28 * 8);   // G16: k_nm_ffn phase ticks
         for (int il = 0; il < c_.n_layer; ++il) {
             if (side_of_layer(il) != T.side) continue;
             if (c_.n_ff_exp[il] && nm_rb16_on()) {   // G4: the router's BF16 copy (its fp32 rows stay for the fallback)
@@ -1753,7 +1894,7 @@ bool Nemochonk::mffn_ok(int il) const {
         !ok(Ld, GGML_TYPE_Q8_0, K1, L, 1) || !ok(Lu, GGML_TYPE_Q8_0, KL, E, 1) || !ok(Wu, GGML_TYPE_MXFP4, L, FR, NE) ||
         !ok(Wd, GGML_TYPE_MXFP4, FR, L, NE)) return false;
     if (E % 64 || L % 64 || NE % 64 || F % 64 || FR % 64) return false;
-    if (E / 64 > NMX_NB || L / 64 > NMX_CAP || NE > 512) return false;
+    if (E / 64 > NMX_NB || L / 64 > NMX_CAP || NE > 512 || c_.n_expert_used > 16) return false;
     if (paired_) {   // an exchanging block has one exchange (phase 1), a latent-up row group a block
         if (ffn_g_ < E / 64 || ffn_g_ < (int) (F / 64 + NE / 64 + L / 64)) return false;
         if ((L + ffn_g_ - 1) / ffn_g_ > NMX_CAP) return false;
@@ -1804,16 +1945,17 @@ bool Nemochonk::run_moe_fused(int il) {
         A.mine = C.xb[rank_][rank_]; A.other = C.xb[rank_][rank_ ^ 1];
         A.fm = C.xf[rank_][rank_]; A.fo = C.xf[rank_][rank_ ^ 1];
     }
+    { static const char * e = getenv("G9_NM_NOSPIN"); A.xns = e && *e && atoi(e) ? 1 : 0; }
     A.err = (int *) bar_.as<unsigned>() + 1;
     A.lim = nm_lim2(dev_);
     A.seq = q0;
     A.bar = bar_.as<unsigned>();
     A.target = bar_next_[cur_slot()] + (unsigned) G;
-    bar_next_[cur_slot()] += 7u * (unsigned) G;
+    bar_next_[cur_slot()] += (two ? 8u : 6u) * (unsigned) G;   // paired: 8 barriers, unpaired: 6
     const int64_t yneed = std::max<int64_t>(E / NG_, (int64_t) (E / 32) * 9);   // float router / staged q8 activation words
     const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (yneed + 32) * 4;
     if (nm_fts_on() && n_past_ == nm_fts_pos() && S().tsb.p)
-        A.ts = (unsigned long long *) S().tsb.p + (size_t) il * 64 * 16;
+        A.ts = (unsigned long long *) S().tsb.p + (size_t) il * 64 * 28;
     nm_tr("moe ffn fused", il);
     k_nm_ffn<<<G, 512, sm, st_>>>(A);
     if (nm_dbg_on()) {   // the phases are inside the kernel: these are the block's final values
@@ -1850,26 +1992,67 @@ void Nemochonk::nm_fts_print() {
         auto us = [&](unsigned long long d) { return (double) d * 1000.0 / (double) khz; };
         for (int il = ts_il >= 0 ? ts_il : 0; il < (ts_il >= 0 ? ts_il + 1 : c_.n_layer); ++il) {
             if (!c_.n_ff_exp[il] || side_of_layer(il) != T.side) continue;
-            unsigned long long h[64 * 16];
-            G9_CK(hipMemcpy(h, (const unsigned long long *) T.tsb.p + (size_t) il * 64 * 16, sizeof h, hipMemcpyDeviceToHost));
+            unsigned long long h[64 * 28];
+            G9_CK(hipMemcpy(h, (const unsigned long long *) T.tsb.p + (size_t) il * 64 * 28, sizeof h, hipMemcpyDeviceToHost));
             const int G = std::min(ffn_g_, 64);
             unsigned long long t1 = ~0ull, t2 = 0;
-            for (int b = 0; b < G; ++b) { t1 = std::min(t1, h[b * 16]); t2 = std::max(t2, h[b * 16 + 15]); }
+            for (int b = 0; b < G; ++b) { t1 = std::min(t1, h[b * 28]); t2 = std::max(t2, h[b * 28 + 15]); }
             printf("nmts il=%d side=%d r=%d g=%d kern=%.1f us", il, T.side, T.rank, G, us(t2 - t1));
-            for (int p = 0; p < 8; ++p) {
-                unsigned long long ps = ~0ull, we = 0;
+            for (int p = 0; p < 5; ++p) {
+                unsigned long long ps = ~0ull, we = 0, be = 0;
                 for (int b = 0; b < G; ++b) {
-                    ps = std::min(ps, p ? h[b * 16 + 2 * p] : h[b * 16]);
-                    we = std::max(we, h[b * 16 + 2 * p + 1]);
+                    ps = std::min(ps, p ? h[b * 28 + 2 * p] : h[b * 28]);
+                    we = std::max(we, h[b * 28 + 2 * p + 1]);
+                    be = std::max(be, h[b * 28 + 2 * p + 2]);
                 }
-                printf(" | p%d %.1f", p, us(we - ps));
-                if (p < 7) {
-                    unsigned long long be = 0;
-                    for (int b = 0; b < G; ++b) be = std::max(be, h[b * 16 + 2 * p + 2]);
-                    printf(" b %.1f", us(be - we));
+                printf(" | p%d %.1f b %.1f", p, us(we - ps), us(be - we));
+            }
+            {   // phase 5+6 and 7
+                unsigned long long ps = ~0ull, we = 0, be = 0, pe = 0;
+                for (int b = 0; b < G; ++b) {
+                    ps = std::min(ps, h[b * 28 + 10]);
+                    we = std::max(we, h[b * 28 + 11]);
+                    be = std::max(be, h[b * 28 + 12]);
+                    pe = std::max(pe, h[b * 28 + 15]);
                 }
+                printf(" | p56 %.1f b %.1f | p7 %.1f", us(we - ps), us(be - we), us(pe - be));
             }
             printf("\n");
+            // the sub-phases: p1's three unit groups (32 shared up, 4 router, 12 latent down), p2's route against
+            // the shared down, p5 and p7's matvec / exchange / hc write
+            auto mx = [&](int b0, int b1, int k, int p0) {
+                unsigned long long m = 0;
+                for (int b = b0; b < b1 && b < G; ++b)
+                    if (h[b * 28 + k] && h[b * 28 + p0] && h[b * 28 + k] > h[b * 28 + p0])
+                        m = std::max(m, h[b * 28 + k] - h[b * 28 + p0]);
+                return us(m);
+            };
+            if (G >= 52) printf("    p1 shu=%.1f rt=%.1f ld=%.1f", mx(0, 32, 3, 2), mx(32, 40, 3, 2), mx(40, 52, 3, 2));
+            printf(" | p2 rt_sel=%.1f rt_q8=%.1f shd=%.1f", mx(0, 1, 16, 4), mx(0, 1, 24, 16), mx(1, G, 17, 4));
+            printf(" | p56 sum=%.1f x=%.1f", mx(0, 1, 21, 10), mx(0, 1, 22, 21));
+            printf(" | p7 lu=%.1f b1=%.1f b2=%.1f hc=%.1f\n", mx(0, G, 18, 12), mx(0, G, 19, 18), mx(0, G, 20, 19), mx(0, G, 15, 20));
+            if (ts_il >= 0) {   // the slowest p7 blocks and their ticks
+                double worst = 0; int wb = -1, order[8];
+                auto span = [&](int b) { return us(h[b * 28 + 15] - h[b * 28 + 12]); };
+                for (int i = 0; i < 8; ++i) order[i] = -1;
+                for (int i = 0; i < 8; ++i) {
+                    double best = -1; int bb = -1;
+                    for (int b = 0; b < G; ++b) {
+                        if (std::find(order, order + 8, b) != order + 8) continue;
+                        if (span(b) > best) { best = span(b); bb = b; }
+                    }
+                    order[i] = bb;
+                    if (bb >= 0) worst = best;
+                }
+                (void) worst; (void) wb;
+                for (int i = 0; i < 8 && order[i] >= 0; ++i) {
+                    const int b = order[i];
+                    printf("    b%d p7 %.1f (lu %.1f b1 %.1f b2 %.1f hc %.1f) p3 %.1f\n", b, span(b),
+                           us(h[b * 28 + 18] - h[b * 28 + 12]), us(h[b * 28 + 19] - h[b * 28 + 18]),
+                           us(h[b * 28 + 20] - h[b * 28 + 19]), us(h[b * 28 + 15] - h[b * 28 + 20]),
+                           us(h[b * 28 + 7] - h[b * 28 + 6]));
+                }
+            }
         }
         fflush(stdout);
     }

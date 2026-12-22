@@ -72,7 +72,8 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + G1/G2 (`k_nm_ffn`: a MoE block in one launch, 3 exchanges inside) | **49.0** | 0.0978 | 96.47 % |
 | same build, layer split (10 dies), `mffn_ok` also applies there | 35.3 | 0.0992 | 96.08 % |
 | + G4 (BF16 router copy, `k_nm_rbf16`) | 49.4 | 0.1003 | 96.08 % |
-| + G16 phase ticks + every `nm_rg_mv`/`nm_rg_mvf` activation staged in shared memory | **49.9** | 0.1003 | 96.08 % |
+| + G16 phase ticks + every `nm_rg_mv`/`nm_rg_mvf` activation staged in shared memory | 49.9 | 0.1003 | 96.08 % |
+| + `k_nm_ffn` rework: a wave a row group in phase 3, the route with the whole block, code prefetch, one flag a rank in the pair exchanges | **53.1** | 0.0990 | 96.08 % |
 
 ## 7. Progress log
 
@@ -128,7 +129,29 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   waited for both (`global_load_dwordx4` 121 -> 55, `vmcnt(0)` 229 -> 168, regs 102 -> 93). 49.4 -> 49.9 tok/s,
   KLD bit-identical. A duplicated `nm_grid_barrier` in `k_nm_ffn` (8 barriers where the host accounts 7, so the
   extra one collided with the next layer's first) turned up on the way: KLD 1.21 while looking 2 tok/s faster.
+* G16 profile, second pass: 28 ticks a block instead of 16, so the sub-phases show: p1's three unit groups
+  (32 shared up, 8 router, 12 latent down) + the 8 units that idle; p2's route select / route q8 against the shared
+  down; p5+6's sum / exchange; p7's latent up, its two barriers and the hc write; plus the 8 slowest p7 blocks.
+* `k_nm_ffn` phase 3 a wave a row group (`nm_rg_mv1`): 320 row groups over 448 wave slots, a wave a unit instead of
+  a block a unit. The block version had only 3 of 8 waves busy (the expert-up K is 768 = 6 superblocks, so a
+  block a unit used 6 waves for its 6 units one after the other, draining the pipeline each time): 46.5 -> 40 us
+  (29 work + 11 the block's other waves finishing at the barrier), 204 GB/s a die, the same as phase 4.
+* the route with the whole block: `nm_route_sel` (a thread an expert, coalesced logits, `g9_max64` + `__ballot`'s
+  lowest lane for the top-k, one barrier a round by alternating the wave buffers, the weights from the winner's own
+  sigmoid and one division) and `nm_route_q8` (`nm_q8_store` over the block). The warp version was one warp's
+  serial work with a second read of the logits and 11 divisions: 39 -> 17 us. `k_nm_ffn` keeps only the block
+  version (the warp one stays for `k_nm_route`).
+* code prefetch: Vega 10 fetches every instruction-cache miss from HBM (0.14 us a 64-byte line) and `k_nm_ffn` is
+  66 KB; `g9_code_pf<78>` at the top pulls it into L2 (the 56 blocks' lanes cover every line).
+* the pair exchanges: the per-block flags were the problem. With 48-55 blocks a rank polling their own flag line on
+  the peer, the flags took 28-36 us to be seen while the data took 2.7 us (`G9_NM_NOSPIN=1` measures that). Now
+  one flag a rank: all blocks write their part of the plane, a grid barrier, block 0's thread 0 sets the flag and
+  waits for the peer's, a second grid barrier releases the readers. Phase 5+6 is one block-0 phase (weighted sum,
+  the latent's exchange, the rmsnorm and its q8). The plane itself is in the **peer's** VRAM (`xb[r][q]` is buffer
+  q on card q^1): writes are posted and cheap, reads are uncached - reading our own partial back from `mine` cost
+  18 us for 12 KB, so the hyper-connection write takes this rank's value from `dst` (still in shared) and reads
+  only the peer's plane, which is local. MoE layer: 234 -> 195 us (p3 46 -> 29+11, p2 38 -> 20, p7 43 -> 20-25,
+  p5+p6 26 -> 15). Mean KLD 0.0990, same top 96.08 %, 49.9 -> 53.1 tok/s.
 * open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
-  the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's p3/p2 (a wave a row group: p3 has 320 row
-  groups over 448 wave slots, yet only 6 of 8 waves a block do any work and the block drains every unit), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
+  the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's phase 4 (a wave a row group like phase 3: the 8 blocks with a third unit are the tail), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
   (recorded graph, prefill), fusing the attention/GDP mixer launches.
