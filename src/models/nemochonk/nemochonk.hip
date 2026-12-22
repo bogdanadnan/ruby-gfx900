@@ -94,24 +94,47 @@ static __device__ __forceinline__ void nm_q8_store4(float4 v, int64_t i4, nm_q8_
 
 // y = rms(sum_s r[s] * streams[s]) * w, also as q8_1 in yq; one block, n a multiple of 1024 (float4 loads, 4 values a
 // lane: the strided scalar loop was 25 us a call)
-__global__ void __launch_bounds__(256) k_nm_read(const float * __restrict__ st, const float * __restrict__ r, const float * __restrict__ w,
+__global__ void __launch_bounds__(512) k_nm_read(const float * __restrict__ st, const float * __restrict__ r, const float * __restrict__ w,
                                                  float * __restrict__ y, nm_q8_1 * __restrict__ yq, int n, float eps) {
-    __shared__ float sh[8];
-    const int t = threadIdx.x, n4 = n >> 2;
+    __shared__ float sh[16];
+    const int t = threadIdx.x, T = (int) blockDim.x, n4 = n >> 2;
     const float4 * s0 = (const float4 *) st, * s1 = (const float4 *) (st + n), * s2 = (const float4 *) (st + 2 * n);
     const float4 * w4 = (const float4 *) w;
     float4 * y4 = (float4 *) y;
     const float r0 = r[0], r1 = r[1], r2 = r[2];
+    // one pass: the mixed values stay in registers (the second pass re-read 3 x n floats from a single block)
+    float4 v[2];
+    const bool h0 = t < n4, h1 = t + T < n4;
     float ss = 0.0f;
-    for (int i = t; i < n4; i += 256) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = t + k * T;
+        if (i < n4) {
+            const float4 a = s0[i], b = s1[i], c = s2[i];
+            v[k] = make_float4(r0 * a.x + r1 * b.x + r2 * c.x, r0 * a.y + r1 * b.y + r2 * c.y,
+                               r0 * a.z + r1 * b.z + r2 * c.z, r0 * a.w + r1 * b.w + r2 * c.w);
+            ss += v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
+        }
+    }
+    for (int i = t + 2 * T; i < n4; i += T) {   // beyond two chunks a thread (n > 16 KiB of floats)
         const float4 a = s0[i], b = s1[i], c = s2[i];
-        const float x = r0 * a.x + r1 * b.x + r2 * c.x, yy = r0 * a.y + r1 * b.y + r2 * c.y;
+        const float x = r0 * a.x + r1 * b.x + r2 * c.x, xx = r0 * a.y + r1 * b.y + r2 * c.y;
         const float z = r0 * a.z + r1 * b.z + r2 * c.z, ww = r0 * a.w + r1 * b.w + r2 * c.w;
-        ss += x * x + yy * yy + z * z + ww * ww;
+        ss += x * x + xx * xx + z * z + ww * ww;
     }
     ss = nm_sum(ss, sh);
     const float sc = rsqrtf(ss / n + eps);
-    for (int i = t; i < n4; i += 256) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int i = t + k * T;
+        if (i < n4) {
+            const float4 wv = w4[i];
+            const float4 o = make_float4(v[k].x * sc * wv.x, v[k].y * sc * wv.y, v[k].z * sc * wv.z, v[k].w * sc * wv.w);
+            y4[i] = o;
+            if (yq) nm_q8_store4(o, i, yq);
+        }
+    }
+    for (int i = t + 2 * T; i < n4; i += T) {
         const float4 a = s0[i], b = s1[i], c = s2[i], wv = w4[i];
         float4 o;
         o.x = (r0 * a.x + r1 * b.x + r2 * c.x) * sc * wv.x;
@@ -1183,23 +1206,28 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
         float4 * y4 = (float4 *) y;
         const float r0 = r[0], r1 = r[1], r2 = r[2];
         float ss = 0.0f;
-        for (int i = threadIdx.x; i < n4; i += T) {
-            const float4 a = s0[i], c1 = s1[i], c2 = s2[i];
-            const float x = r0 * a.x + r1 * c1.x + r2 * c2.x, xx = r0 * a.y + r1 * c1.y + r2 * c2.y;
-            const float z = r0 * a.z + r1 * c1.z + r2 * c2.z, ww = r0 * a.w + r1 * c1.w + r2 * c2.w;
-            ss += x * x + xx * xx + z * z + ww * ww;
+        float4 v[2];   // the mixed values stay in registers (the second pass re-read 3 x E floats)
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = (int) threadIdx.x + k * T;
+            if (i < n4) {
+                const float4 a = s0[i], c1 = s1[i], c2 = s2[i];
+                v[k].x = r0 * a.x + r1 * c1.x + r2 * c2.x; v[k].y = r0 * a.y + r1 * c1.y + r2 * c2.y;
+                v[k].z = r0 * a.z + r1 * c1.z + r2 * c2.z; v[k].w = r0 * a.w + r1 * c1.w + r2 * c2.w;
+                ss += v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
+            }
         }
         ss = nm_sum(ss, sh);
         const float sc = rsqrtf(ss / n + A.eps);
-        for (int i = threadIdx.x; i < n4; i += T) {
-            const float4 a = s0[i], c1 = s1[i], c2 = s2[i], wv = w4[i];
-            float4 o;
-            o.x = (r0 * a.x + r1 * c1.x + r2 * c2.x) * sc * wv.x;
-            o.y = (r0 * a.y + r1 * c1.y + r2 * c2.y) * sc * wv.y;
-            o.z = (r0 * a.z + r1 * c1.z + r2 * c2.z) * sc * wv.z;
-            o.w = (r0 * a.w + r1 * c1.w + r2 * c2.w) * sc * wv.w;
-            y4[i] = o;
-            nm_q8_store4(o, i, yq);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = (int) threadIdx.x + k * T;
+            if (i < n4) {
+                const float4 wv = w4[i];
+                const float4 o = make_float4(v[k].x * sc * wv.x, v[k].y * sc * wv.y, v[k].z * sc * wv.z, v[k].w * sc * wv.w);
+                y4[i] = o;
+                nm_q8_store4(o, i, yq);
+            }
         }
     }
     NM_TS(1);
@@ -1810,7 +1838,7 @@ void Nemochonk::mv(int il, const char * name, const float * x, void * xq, float 
 }
 
 void Nemochonk::read_hc(int il, const char * hc, const char * norm, float * out, void * outq) {
-    k_nm_read<<<1, 256, 0, st_>>>(streams_.as<float>(), V(il, hc), V(il, norm), out, (nm_q8_1 *) outq, E_, c_.eps);
+    k_nm_read<<<1, 512, 0, st_>>>(streams_.as<float>(), V(il, hc), V(il, norm), out, (nm_q8_1 *) outq, E_, c_.eps);
     if (outq == aq8_.p) { nm_dbg_q8(hc, il, outq, E_ / 32); nm_dbg_vals(hc, il, out, 0, 16); }
 }
 
@@ -1903,7 +1931,7 @@ bool Nemochonk::mffn_ok(int il) const {
         !ok(Ld, GGML_TYPE_Q8_0, K1, L, 1) || !ok(Lu, GGML_TYPE_Q8_0, KL, E, 1) || !ok(Wu, GGML_TYPE_MXFP4, L, FR, NE) ||
         !ok(Wd, GGML_TYPE_MXFP4, FR, L, NE)) return false;
     if (E % 64 || L % 64 || NE % 64 || F % 64 || FR % 64) return false;
-    if (E / 64 > NMX_NB || L / 64 > NMX_CAP || NE > 512 || c_.n_expert_used > 16) return false;
+    if (E / 64 > NMX_NB || L / 64 > NMX_CAP || NE > 512 || c_.n_expert_used > 16 || E > 4096) return false;   // E: 2 float4 a thread in phase 0
     if (paired_) {   // an exchanging block has one exchange (phase 1), a latent-up row group a block
         if (ffn_g_ < E / 64 || ffn_g_ < (int) (F / 64 + NE / 64 + L / 64)) return false;
         if ((L + ffn_g_ - 1) / ffn_g_ > NMX_CAP) return false;
@@ -2256,7 +2284,7 @@ void Nemochonk::pass(int32_t token) {
     nm_prof_mark(NM_HEAD, st_);
     for (int r = 0; r < NG_; ++r) {   // the head: this rank's rows of the vocabulary
         go_slot(slot_of(home_side(), r));
-        k_nm_read<<<1, 256, 0, st_>>>(streams_.as<float>(), Gl("hc_head_read.weight"), Gl("output_norm.weight"), xf_.as<float>(),
+        k_nm_read<<<1, 512, 0, st_>>>(streams_.as<float>(), Gl("hc_head_read.weight"), Gl("output_norm.weight"), xf_.as<float>(),
                                       (nm_q8_1 *) xf8_.p, E_, c_.eps);
         nm_dbg("result_norm", -1, xf_.as<float>(), E_);
         const DevMat & W = lm();

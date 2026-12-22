@@ -74,7 +74,8 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + G4 (BF16 router copy, `k_nm_rbf16`) | 49.4 | 0.1003 | 96.08 % |
 | + G16 phase ticks + every `nm_rg_mv`/`nm_rg_mvf` activation staged in shared memory | 49.9 | 0.1003 | 96.08 % |
 | + `k_nm_ffn` rework: a wave a row group in phase 3, the route with the whole block, code prefetch, one flag a rank in the pair exchanges | 53.1 | 0.0990 | 96.08 % |
-| + the top-k of the route on one wave (64 lanes x 8 scores, fully unrolled) | **52.8-53.1** | 0.0999 | 96.47 % |
+| + the top-k of the route on one wave (64 lanes x 8 scores, fully unrolled) | 52.8-53.1 | 0.0999 | 96.47 % |
+| + the hyper-connection reads one pass (`k_nm_read` 512 threads, the mixed values kept in registers; `k_nm_ffn` phase 0 the same) | **53.8** | 0.1007 | 96.47 % |
 
 ## 7. Progress log
 
@@ -163,6 +164,9 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   the lowest lane, one `__shfl` for its id, and the weights from the winners' own sigmoids with `g9_sum64`:
   17 -> 7.3-8.0 us. The 8-way loops must be fully unrolled (`#pragma unroll 1` over a register array with a
   dynamic index spills it: 33 us).
+* the hyper-connection reads were two passes over the three streams (the second pass re-read 3 x E floats from one
+  block): `k_nm_read` is 512 threads now and keeps the mixed float4s in registers (two chunks a thread), and so does
+  `k_nm_ffn`'s phase 0. 52.8 -> 53.8 tok/s.
 * open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
   the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's phase 4 (a wave a row group like phase 3: the 8 blocks with a third unit are the tail), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
   (recorded graph, prefill), fusing the attention/GDP mixer launches.
