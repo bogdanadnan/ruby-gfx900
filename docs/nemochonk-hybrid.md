@@ -43,7 +43,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 
 | id | status | Qwen4 | Nemochonk | plan |
 |----|--------|-------|-----------|------|
-| G13 | [ ] | rank 1's work on a **worker thread** (`TsWorker`), a complete per-rank object (`TsRankArg` / peer instance) | one host thread drives both ranks; `go_slot()` swaps the live buffers/stream/weights per layer and rank, `hipSetDevice` ~90 times a token | needs the engine state to become per rank (thread-local current slot, or one engine object a rank) before the enqueue can be split; ~2400 launches a token on one thread is 4-8 ms of CPU |
+| G13 | [x] | rank 1's work on a **worker thread** (`TsWorker`), a complete per-rank object (`TsRankArg` / peer instance) | rank 1's enqueue on a `std::thread`, the live state (stream, pinned stage, 36 scratch buffers, the current card) per slot in `NmLive` and the current slot a `thread_local` pointer (`LV()` / `set_live()`), so both ranks enqueue at once; `pass()` hands out the pass's exchange sequences before the split | done: bit-identical (KLD 0.100246 / 96.08 %), 56.8 -> 57.1 tok/s |
 | G14 | [ ] | `q4_graph.inc`: the forward replayed as a recorded graph with integer arguments (`QInt<...>`, `Q4Step`), `pf_reset()` / `PF_CLOSED` handshake so a rank that throws never leaves the peer waiting | host loops a token at a time, no prefill, no graph | long term: a recorded graph is what makes prefill and long context viable |
 
 ## 5. Robustness / telemetry
@@ -81,6 +81,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + `mv_q8_quad` for the GDP layer's four matvecs (q, k, v, gate) and `mv_q8_pair` for attention k + v | 54.8 | 0.1008 | 96.08 % |
 | + the GDP mixer's six small kernels in one launch (`k_nm_gdp_mix`: conv + dot rows | l2norm + gates | delta steps | head norm + q8) | **56.9** | 0.1002 | 96.08 % |
 | + `k_nm_wo_hc` behind `G9_NM_WOHC=1` (output projection + pair sum + hc write in one launch): faster, less accurate | 57.6 | 0.1196 | 95.29 % |
+| + G13 (per-rank live state, rank 1 enqueued by a worker thread) | **57.1** | 0.1002 | 96.08 % |
 
 ## 7. Progress log
 
@@ -198,8 +199,19 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   over all 40 layers' output projections that rounding drifts the state: mean KLD 0.1002 -> 0.1196, same top
   96.08 -> 95.29 %. Opt-in (`G9_NM_WOHC=1`, off by default, verified default 56.8 tok/s / KLD 0.100245 / 96.08 %); to
   keep it the matvec would have to reproduce `Fast<Q8_0>::block`'s arithmetic bit for bit.
-* open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
-  the one set of live buffers, so the enqueue cannot be split), G14 (recorded decode graph: the trunk as one replay a
-  card, the per-token values on the device), the attention layers' three small kernels (kv_store, attn, quantize -
-  8 layers), k_nm_ffn's phase 4 tail (the 8 blocks with a third unit need a cross-block partial), G3 (mirror the
+* G13 closed: the live state is per slot (`std::vector<NmLive> live_`: its stream, pinned stage, hop stage and its 36
+  scratch buffers, allocated on its card) and the current slot is a `thread_local` pointer into it (`LV()`,
+  `set_live(si)`, `hipSetDevice` only on a change), so `go_slot()`'s swapping and `NmSlot::reg/st/pin` are gone. The
+  scratch sizes stay a list in `nm_live_regs`' order (checked at construction). `pass()` allocates the pass's exchange
+  sequences first (`nm_seq_alloc()`: two a paired layer, the fused MoE kernel's then `k_nm_wo_hc`'s, both ranks the
+  same numbers, no race on `NmComm::xseq_next`), then runs `pass_rank(token, 0)` on the calling thread and
+  `pass_rank(token, 1)` on a worker thread, joining before `nm_fts_print`/`comms check`; an exception on the worker is
+  rethrown after the join. Each rank hops with its own `xfer_` and writes its own half of `lpin_`; `NmComm::sum`'s
+  `seq[r]` was already per rank. The profiler is per thread (`thread_local NmProf`, only rank 0 reports) and the
+  debug prints take a mutex (`G9_NM_DBG` from both ranks). Results bit-identical (mean KLD 0.100246, same top
+  96.08 %): 56.8 -> 57.1 tok/s. The gain is small because the host enqueue was never the bottleneck (~2 ms against
+  17.6 ms of device time); what it buys is that the two ranks' launches no longer depend on one thread's order, which
+  is the precondition for G14.
+* open, in order: G14 (recorded decode graph: the trunk as one replay a card, the per-token values on the device), the
+  attention layers' three small kernels (kv_store, attn, quantize - 8 layers), k_nm_ffn's phase 4 tail (the 8 blocks with a third unit need a cross-block partial), G3 (mirror the
   router), G8 (split-K partials summed by the same kernel as the cross-card sum), G5 (prefill columns).

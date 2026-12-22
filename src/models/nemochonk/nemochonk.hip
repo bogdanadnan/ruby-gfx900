@@ -479,8 +479,9 @@ struct NmProf {
     double acc[NM_NTAG] = {0};
     int tokens = 0;
 };
-static NmProf & nm_prof() { static NmProf P; return P; }
+static NmProf & nm_prof() { thread_local NmProf P; return P; }   // a thread's own timeline
 static bool nm_prof_on() { static const bool on = getenv("G9_NM_PROF") != nullptr; return on; }
+static thread_local bool nm_worker = false;   // the rank 1 enqueue thread
 static void nm_prof_mark(int t, hipStream_t s) {
     if (!nm_prof_on()) return;
     NmProf & P = nm_prof();
@@ -514,7 +515,9 @@ static void nm_prof_pass_done(hipStream_t s) {
         last[d] = i;
     }
     P.used = 0;
-    if (++P.tokens % 10 == 0) {
+    ++P.tokens;
+    if (nm_worker) return;   // only rank 0's thread reports
+    if (P.tokens % 10 == 0) {
         double tot = 0;
         for (int i = 0; i < NM_NTAG; ++i) tot += P.acc[i];
         printf("nmprof after %d tokens: total %.3f ms/token |", P.tokens, tot / P.tokens);
@@ -529,8 +532,10 @@ static void nm_prof_pass_done(hipStream_t s) {
 static bool nm_dbg_on() { static const bool on = getenv("G9_NM_DBG") != nullptr; return on; }
 static int nm_dbg_at() { static const int v = getenv("G9_NM_DBG_POS") ? atoi(getenv("G9_NM_DBG_POS")) : 0; return v; }
 static int nm_dbg_cur = -1;   // the position of the pass running
+static std::mutex & nm_dbg_mu() { static std::mutex m; return m; }
 static void nm_dbg(const char * tag, int il, const float * d, int n) {
     if (!nm_dbg_on() || (nm_dbg_at() >= 0 && nm_dbg_cur != nm_dbg_at())) return;
+    std::lock_guard<std::mutex> lk(nm_dbg_mu());
     std::vector<float> h((size_t) n);
     G9_CK(hipDeviceSynchronize());   // the kernels run on st_, the copy on the default stream
     G9_CK(hipMemcpy(h.data(), d, (size_t) n * 4, hipMemcpyDeviceToHost));
@@ -548,6 +553,7 @@ static void nm_dbg(const char * tag, int il, const float * d, int n) {
 }
 static void nm_dbg_vals(const char * tag, int il, const float * d, int from, int cnt) {
     if (!nm_dbg_on() || (nm_dbg_at() >= 0 && nm_dbg_cur != nm_dbg_at())) return;
+    std::lock_guard<std::mutex> lk(nm_dbg_mu());
     std::vector<float> h((size_t) cnt);
     G9_CK(hipDeviceSynchronize());
     G9_CK(hipMemcpy(h.data(), d + from, (size_t) cnt * 4, hipMemcpyDeviceToHost));
@@ -558,6 +564,7 @@ static void nm_dbg_vals(const char * tag, int il, const float * d, int from, int
 }
 static void nm_dbg_q8(const char * tag, int il, const void * d, int nb) {
     if (!nm_dbg_on() || (nm_dbg_at() >= 0 && nm_dbg_cur != nm_dbg_at())) return;
+    std::lock_guard<std::mutex> lk(nm_dbg_mu());
     std::vector<uint8_t> h((size_t) nb * 36);
     G9_CK(hipDeviceSynchronize());
     G9_CK(hipMemcpy(h.data(), d, h.size(), hipMemcpyDeviceToHost));
@@ -573,6 +580,7 @@ static void nm_dbg_q8(const char * tag, int il, const void * d, int nb) {
 }
 static void nm_dbg_int(const char * tag, int il, const int * d, int n) {
     if (!nm_dbg_on() || (nm_dbg_at() >= 0 && nm_dbg_cur != nm_dbg_at())) return;
+    std::lock_guard<std::mutex> lk(nm_dbg_mu());
     std::vector<int> h((size_t) n);
     G9_CK(hipDeviceSynchronize());
     G9_CK(hipMemcpy(h.data(), d, (size_t) n * 4, hipMemcpyDeviceToHost));
@@ -1674,6 +1682,23 @@ __global__ void __launch_bounds__(256) k_nm_rbf16(const uint8_t * __restrict__ s
         }
 }
 
+// a slot's live buffers in allocation order (one list for the constructor and the destructor)
+static std::vector<DevBuf *> nm_live_regs(NmLive & v) {
+    return {&v.streams_, &v.xa_, &v.xb_, &v.aq8_, &v.bq8_, &v.out_, &v.qk_, &v.ao_, &v.ao8_, &v.kd_, &v.vd_, &v.qkv_, &v.galpha_, &v.gbeta_, &v.gg_,
+            &v.gdp_, &v.gdp8_, &v.mid_, &v.mid8_, &v.sh_, &v.part_, &v.ou2_, &v.bar_, &v.lat_, &v.lat8_, &v.up10_, &v.up10_8_, &v.dn10_, &v.glat_,
+            &v.moe_logits_, &v.moe_ids_, &v.moe_w_, &v.embd_d_, &v.xf_, &v.xf8_, &v.logits_};
+}
+
+static thread_local NmLive * nm_tl_live = nullptr;   // this thread's slot
+
+NmLive & Nemochonk::LV() const { return *nm_tl_live; }
+
+void Nemochonk::set_live(int si) {
+    if (nm_tl_live == &live_[si]) return;
+    nm_tl_live = &live_[si];
+    G9_CK(hipSetDevice(live_[si].dev_));
+}
+
 // ------------------------------------------------------------------ construction
 
 Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const NemochonkOptions & o) : f_(f), c_(c), o_(o) {
@@ -1781,54 +1806,41 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
                      },
                      true, sl, r);
         }
-    // scratch: the current slot's are the members; every other slot gets its own in the same order (reg_)
+    // the scratch: a slot's live state, its own stream, pinned stage and buffers on its card
     G9_CK(hipSetDevice(slots_[0].dev));
-    side_ = 0; rank_ = 0; dev_ = slots_[0].dev;
     {
         const int E = E_, NZ = c_.n_expert_used;
         const int mff = std::max(12288, FD_) / NG_, mff_e = std::max(FD_, 1) / NG_;
-        streams_.alloc((size_t) 3 * E * 4);
-        xa_.alloc((size_t) E * 4); xb_.alloc((size_t) E * 4);
-        aq8_.alloc(q8_bytes(E)); bq8_.alloc(q8_bytes(E));
-        out_.alloc((size_t) E * 4);
-        qk_.alloc((size_t) HQR_ * HD_ * 4); ao_.alloc((size_t) HQR_ * HD_ * 4); ao8_.alloc(q8_bytes((int64_t) HQR_ * HD_));
-        kd_.alloc((size_t) HD_ * 4); vd_.alloc((size_t) HD_ * 4);
-        qkv_.alloc((size_t) conv_dim_r() * 4);
-        galpha_.alloc((size_t) HR_ * 4); gbeta_.alloc((size_t) HR_ * SR_ * 4); gg_.alloc((size_t) HR_ * 4);
-        gdp_.alloc((size_t) HR_ * VG_ * 4); gdp8_.alloc(q8_bytes((int64_t) HR_ * VG_));
-        mid_.alloc((size_t) mff * 4); mid8_.alloc(q8_bytes(mff)); sh_.alloc((size_t) E * 4);
-        part_.alloc((size_t) 16 * mff * 4);   // split-K partials: at most 16 rows of the widest matvec
-        ou2_.alloc((size_t) 2 * E * 4);       // a MoE block's two partial outputs (routed, shared)
-        bar_.alloc(64);                       // the fused expert kernel's grid-barrier counter and error flag
-        lat_.alloc((size_t) c_.moe_latent * 4); lat8_.alloc(q8_bytes(c_.moe_latent));
-        glat_.alloc((size_t) (c_.n_expert + c_.moe_latent) * 4);
-        up10_.alloc((size_t) (NZ ? NZ : 1) * mff_e * 4); up10_8_.alloc((size_t) (NZ ? NZ : 1) * q8_bytes(mff_e));
-        dn10_.alloc((size_t) (NZ ? NZ : 1) * c_.moe_latent * 4);
-        moe_logits_.alloc((size_t) std::max(c_.n_expert, 1) * 4);
-        moe_ids_.alloc((size_t) std::max(NZ, 1) * 4); moe_w_.alloc((size_t) std::max(NZ, 1) * 4);
-        embd_d_.alloc((size_t) E * 4);
-        xf_.alloc((size_t) E * 4); xf8_.alloc(q8_bytes(E));
-        logits_.alloc((size_t) (c_.n_vocab / NG_ + 64) * 4);
-        G9_CK(hipHostMalloc((void **) &pin_, (size_t) E * 4, hipHostMallocDefault));
-        G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
-        G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
-        G9_CK(hipEventRecord(pin_ev_, st_));
-        reg_ = {&streams_, &xa_, &xb_, &aq8_, &bq8_, &out_, &qk_, &ao_, &ao8_, &kd_, &vd_, &qkv_, &galpha_, &gbeta_, &gg_, &gdp_, &gdp8_,
-                &mid_, &mid8_, &sh_, &part_, &ou2_, &bar_, &lat_, &lat8_, &up10_, &up10_8_, &dn10_, &glat_, &moe_logits_, &moe_ids_, &moe_w_, &embd_d_, &xf_, &xf8_,
-                &logits_};
-        G9_CK(hipHostMalloc((void **) &lpin_, (size_t) c_.n_vocab * 4, hipHostMallocDefault));
-        slots_[0].reg.resize(reg_.size());
-        for (int si = 1; si < (int) slots_.size(); ++si) {
+        const int64_t sz[] = {   // in nm_live_regs's order
+            (int64_t) 3 * E * 4, (int64_t) E * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) q8_bytes(E), (int64_t) E * 4,
+            (int64_t) HQR_ * HD_ * 4, (int64_t) HQR_ * HD_ * 4, (int64_t) q8_bytes((int64_t) HQR_ * HD_), (int64_t) HD_ * 4, (int64_t) HD_ * 4,
+            (int64_t) conv_dim_r() * 4, (int64_t) HR_ * 4, (int64_t) HR_ * SR_ * 4, (int64_t) HR_ * 4, (int64_t) HR_ * VG_ * 4,
+            (int64_t) q8_bytes((int64_t) HR_ * VG_), (int64_t) mff * 4, (int64_t) q8_bytes(mff), (int64_t) E * 4,
+            (int64_t) 16 * mff * 4,      // split-K partials: at most 16 rows of the widest matvec
+            (int64_t) 2 * E * 4,         // a MoE block's two partial outputs (routed, shared)
+            64,                          // the fused expert kernel's grid-barrier counter and error flag
+            (int64_t) c_.moe_latent * 4, (int64_t) q8_bytes(c_.moe_latent),
+            (int64_t) std::max(NZ, 1) * mff_e * 4, (int64_t) std::max(NZ, 1) * (int64_t) q8_bytes(mff_e), (int64_t) std::max(NZ, 1) * c_.moe_latent * 4,
+            (int64_t) (c_.n_expert + c_.moe_latent) * 4,
+            (int64_t) std::max(c_.n_expert, 1) * 4, (int64_t) std::max(NZ, 1) * 4, (int64_t) std::max(NZ, 1) * 4,
+            (int64_t) E * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) (c_.n_vocab / NG_ + 64) * 4};
+        live_.resize(slots_.size());
+        for (int si = 0; si < (int) slots_.size(); ++si) {
             NmSlot & T = slots_[si];
+            NmLive & v = live_[si];
             G9_CK(hipSetDevice(T.dev));
-            T.reg.resize(reg_.size());
-            for (size_t i = 0; i < reg_.size(); ++i) T.reg[i].alloc(reg_[i]->n);
-            G9_CK(hipStreamCreateWithFlags(&T.st, hipStreamNonBlocking));
-            G9_CK(hipHostMalloc((void **) &T.pin, (size_t) E * 4, hipHostMallocDefault));
-            G9_CK(hipEventCreateWithFlags(&T.pin_ev, hipEventDisableTiming));
-            G9_CK(hipEventRecord(T.pin_ev, T.st));
+            v.dev_ = T.dev; v.side_ = T.side; v.rank_ = T.rank;
+            const std::vector<DevBuf *> reg = nm_live_regs(v);
+            if (reg.size() != sizeof sz / sizeof sz[0]) throw std::runtime_error("nemochonk: live scratch list and sizes differ");
+            for (size_t i = 0; i < reg.size(); ++i) reg[i]->alloc((size_t) sz[i]);
+            G9_CK(hipHostMalloc((void **) &v.pin_, (size_t) E * 4, hipHostMallocDefault));
+            G9_CK(hipEventCreateWithFlags(&v.pin_ev_, hipEventDisableTiming));
+            G9_CK(hipStreamCreateWithFlags(&v.st_, hipStreamNonBlocking));
+            G9_CK(hipEventRecord(v.pin_ev_, v.st_));
+            if (nside_ > 1) G9_CK(hipHostMalloc((void **) &v.xfer_, (size_t) (nside_ - 1) * 3 * E * 4, hipHostMallocDefault));
         }
-        if (nside_ > 1) G9_CK(hipHostMalloc((void **) &xfer_, (size_t) (nside_ - 1) * 3 * E * 4, hipHostMallocDefault));
+        G9_CK(hipHostMalloc((void **) &lpin_, (size_t) c_.n_vocab * 4, hipHostMallocDefault));
+        G9_CK(hipSetDevice(slots_[0].dev));
     }
     // the per-layer state and the GDP vectors (its half of them under the hybrid)
     for (int si = 0; si < (int) slots_.size(); ++si) {
@@ -1846,8 +1858,8 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
                     Wg->L.nsb_full % 2 == 0) {
                     DevBuf & b = T.rt[il];
                     b.alloc((size_t) Wg->L.n_rg * (size_t) (Wg->L.nsb_full / 2) * 8192);
-                    k_nm_rbf16<<<(unsigned) Wg->L.n_rg, 256, 0, T.st>>>(Wg->d, b.as<uint8_t>(), (int) Wg->L.nsb_full);
-                    G9_CK(hipStreamSynchronize(T.st));
+                    k_nm_rbf16<<<(unsigned) Wg->L.n_rg, 256, 0, live_[si].st_>>>(Wg->d, b.as<uint8_t>(), (int) Wg->L.nsb_full);
+                    G9_CK(hipStreamSynchronize(live_[si].st_));
                 }
             }
             if (!c_.is_recr[il]) {
@@ -1915,18 +1927,17 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             }
         }
     }
+    for (const NmLive & v : live_) { G9_CK(hipSetDevice(v.dev_)); G9_CK(hipStreamSynchronize(v.st_)); }
     G9_CK(hipSetDevice(slots_[0].dev));
-    G9_CK(hipStreamSynchronize(st_));
     ffn_g_ = 64;   // the fused MoE kernel's grid: the least CU count of the slots, G9_NM_FFN_G caps it
     for (const NmSlot & T : slots_) { const int c = nm_cu(T.dev); ffn_g_ = std::min(ffn_g_, c > 0 ? c : 0); }
     if (const char * e = getenv("G9_NM_FFN_G")) if (*e) ffn_g_ = std::min(ffn_g_, std::max(1, atoi(e)));
     fprintf(stderr, "nm: n_ff %d %d %d %d / n_ff_exp %d %d / recr %d %d %d %d / hc %d\n", c_.n_ff[0], c_.n_ff[1], c_.n_ff[2], c_.n_ff[3],
             c_.n_ff_exp[0], c_.n_ff_exp[3], (int) c_.is_recr[0], (int) c_.is_recr[1], (int) c_.is_recr[2], (int) c_.is_recr[3], c_.hc);
     {   // the barrier counters must start at zero (hipMalloc memory is not)
-        const size_t bi = (size_t) (std::find(reg_.begin(), reg_.end(), &bar_) - reg_.begin());
         for (int si = 0; si < (int) slots_.size(); ++si) {
             G9_CK(hipSetDevice(slots_[si].dev));
-            DevBuf & b = si == 0 ? bar_ : slots_[si].reg[bi];
+            DevBuf & b = live_[si].bar_;
             G9_CK(hipMemset(b.p, 0, b.n));
         }
         G9_CK(hipDeviceSynchronize());
@@ -1941,47 +1952,30 @@ Nemochonk::~Nemochonk() {
     for (int si = 0; si < (int) slots_.size(); ++si) {
         NmSlot & T = slots_[si];
         G9_CK(hipSetDevice(T.dev));
-        if (si) {
-            if (T.st) (void) hipStreamDestroy(T.st);
-            if (T.pin) (void) hipHostFree(T.pin);
-            if (T.pin_ev) (void) hipEventDestroy(T.pin_ev);
-            for (auto & b : T.reg) b.release();
-        }
+        NmLive & v = live_[si];
+        for (DevBuf * b : nm_live_regs(v)) b->release();
+        if (v.xfer_) (void) hipHostFree(v.xfer_);
+        if (v.pin_) (void) hipHostFree(v.pin_);
+        if (v.pin_ev_) (void) hipEventDestroy(v.pin_ev_);
+        if (v.st_) (void) hipStreamDestroy(v.st_);
         for (size_t il = 0; il < T.kvk.size(); ++il) { T.kvk[il].release(); T.kvv[il].release(); T.ssm[il].release(); T.convs[il].release(); }
         for (auto & b : T.rt) b.release();
         T.tsb.release();
         for (auto & b : T.gv) b.release();
     }
     G9_CK(hipSetDevice(slots_[0].dev));
-    if (xfer_) (void) hipHostFree(xfer_);
     if (lpin_) (void) hipHostFree(lpin_);
-    if (pin_) (void) hipHostFree(pin_);
-    if (pin_ev_) (void) hipEventDestroy(pin_ev_);
-    if (st_) (void) hipStreamDestroy(st_);
     comms_.clear();
 }
 
 // ------------------------------------------------------------------ the pass
 
-void Nemochonk::go_slot(int si) {
-    if (si == cur_slot()) return;
-    NmSlot & out = slots_[cur_slot()], &in = slots_[si];
-    out.st = st_; st_ = in.st; in.st = nullptr;
-    std::swap(pin_, out.pin); std::swap(pin_ev_, out.pin_ev);
-    std::swap(pin_, in.pin); std::swap(pin_ev_, in.pin_ev);
-    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], out.reg[i]);
-    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], in.reg[i]);
-    side_ = in.side; rank_ = in.rank; dev_ = in.dev;
-    G9_CK(hipSetDevice(dev_));
-}
-
 void Nemochonk::reset() {
     G9_CK(hipDeviceSynchronize());
     {   // the fused expert kernel's barrier counters go back to zero with the rest of the state
-        const size_t bi = (size_t) (std::find(reg_.begin(), reg_.end(), &bar_) - reg_.begin());
         for (int si = 0; si < (int) slots_.size(); ++si) {
             G9_CK(hipSetDevice(slots_[si].dev));
-            DevBuf & b = si == 0 ? bar_ : slots_[si].reg[bi];
+            DevBuf & b = live_[si].bar_;
             G9_CK(hipMemset(b.p, 0, b.n));
             bar_next_[si] = 0;
         }
@@ -1996,17 +1990,11 @@ void Nemochonk::reset() {
         }
         G9_CK(hipDeviceSynchronize());
     }
-    G9_CK(hipSetDevice(dev_));
-    fseq_il_ = fseq_tok_ = -1; fseq2_il_ = fseq2_tok_ = -1;   // fresh exchange sequences (the flags keep counting)
+    G9_CK(hipSetDevice(slots_[0].dev));
     n_past_ = 0;
 }
 
 static bool nm_nosum() { static const bool v = getenv("G9_NM_NOSUM") != nullptr; return v; }
-
-unsigned Nemochonk::nm_fseq2(int il) {
-    if (fseq2_il_ != il || fseq2_tok_ != n_past_) { fseq2_il_ = il; fseq2_tok_ = n_past_; fseq2_ = S().comm->xseq_next(1); }
-    return fseq2_;
-}
 
 // the mixer's output projection (a column cut of the pair: K is this rank's half) + the pair's sum + the hc write, one
 // launch; false: the caller runs mv() (which sums and writes through sum_hc)
@@ -2022,24 +2010,24 @@ bool Nemochonk::mv_wo_hc(int il, const char * name, const float * x, void * xq, 
         NmWoArgs A{};
         A.W = W.d; A.y = (const block_q8_1 *) xq; A.nsb = (int) W.L.nsb_full; A.Wt = W.L.W_tail; A.rg = W.L.rg_bytes;
         A.n_rg = (int) W.L.n_rg; A.N = (int) W.L.N;
-        A.out = out_.as<float>();
-        A.streams = streams_.as<float>(); A.mix = V(il, hc_mix); A.wr = V(il, hc_wr); A.E = E_;
+        A.out = LV().out_.as<float>();
+        A.streams = LV().streams_.as<float>(); A.mix = V(il, hc_mix); A.wr = V(il, hc_wr); A.E = E_;
         A.two = two ? 1 : 0;
         if (two) {
             NmComm & C = *S().comm;
-            A.mine = C.xb[rank_][rank_]; A.other = C.xb[rank_][rank_ ^ 1];
-            A.fm = C.xf[rank_][rank_]; A.fo = C.xf[rank_][rank_ ^ 1];
-            A.seq = nm_fseq2(il);
-            A.bar = bar_.as<unsigned>(); A.target = bar_next_[cur_slot()] + (unsigned) G;
-            A.err = (int *) bar_.as<unsigned>() + 1; A.lim = nm_lim2(dev_);
+            A.mine = C.xb[LV().rank_][LV().rank_]; A.other = C.xb[LV().rank_][LV().rank_ ^ 1];
+            A.fm = C.xf[LV().rank_][LV().rank_]; A.fo = C.xf[LV().rank_][LV().rank_ ^ 1];
+            A.seq = fseq2_[il];
+            A.bar = LV().bar_.as<unsigned>(); A.target = bar_next_[cur_slot()] + (unsigned) G;
+            A.err = (int *) LV().bar_.as<unsigned>() + 1; A.lim = nm_lim2(LV().dev_);
             bar_next_[cur_slot()] += 2u * (unsigned) G;
         }
         const int64_t yneed = (int64_t) (W.L.K / 32) * 9;
         const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (yneed + 32) * 4;
-        k_nm_wo_hc<<<G, 512, sm, st_>>>(A);
+        k_nm_wo_hc<<<G, 512, sm, LV().st_>>>(A);
         return true;
     }
-    return mv(il, name, x, xq, out_.as<float>(), true, hc_mix, hc_wr);
+    return mv(il, name, x, xq, LV().out_.as<float>(), true, hc_mix, hc_wr);
 }
 
 bool Nemochonk::mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce, const char * hc_mix,
@@ -2050,68 +2038,68 @@ bool Nemochonk::mv(int il, const char * name, const float * x, void * xq, float 
     const int cut = paired_ ? nm_cut_kind(c_, il, name) : NM_MIRROR;
     const bool fuse = hc_mix && cut == NM_COLS && do_reduce && !nm_nosum() && W.L.N == E_;
     if (!W.quant()) {
-        mv_f32(W, 0, x, K, out, W.L.N, 1, st_);
-        if (fuse) { S().comm->sum_hc(rank_, out, (size_t) W.L.N, st_, streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_); return true; }
-        if (cut == NM_COLS && do_reduce && !nm_nosum()) S().comm->sum(rank_, out, (size_t) W.L.N, st_);
+        mv_f32(W, 0, x, K, out, W.L.N, 1, LV().st_);
+        if (fuse) { S().comm->sum_hc(LV().rank_, out, (size_t) W.L.N, LV().st_, LV().streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_); return true; }
+        if (cut == NM_COLS && do_reduce && !nm_nosum()) S().comm->sum(LV().rank_, out, (size_t) W.L.N, LV().st_);
         return false;
     }
-    if (!xq) { quantize_q8_1(x, (void *) aq8_.p, K, 1, st_); xq = aq8_.p; }
+    if (!xq) { quantize_q8_1(x, (void *) LV().aq8_.p, K, 1, LV().st_); xq = LV().aq8_.p; }
     const int ks = mv_splits(W);   // few row groups (a pair's half): split K so the card is filled
     if (ks > 1) {
-        mv_q8(W, 0, xq, K / QK8, part_.as<float>(), W.L.N, 1, st_, ks, W.L.N);
-        k_nm_combine<<<((int) W.L.N + 255) / 256, 256, 0, st_>>>(part_.as<float>(), out, ks, (int) W.L.N);
+        mv_q8(W, 0, xq, K / QK8, LV().part_.as<float>(), W.L.N, 1, LV().st_, ks, W.L.N);
+        k_nm_combine<<<((int) W.L.N + 255) / 256, 256, 0, LV().st_>>>(LV().part_.as<float>(), out, ks, (int) W.L.N);
     } else {
-        mv_q8(W, 0, xq, K / QK8, out, W.L.N, 1, st_);
+        mv_q8(W, 0, xq, K / QK8, out, W.L.N, 1, LV().st_);
     }
-    if (fuse) { S().comm->sum_hc(rank_, out, (size_t) W.L.N, st_, streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_); return true; }
-    if (cut == NM_COLS && do_reduce && !nm_nosum()) S().comm->sum(rank_, out, (size_t) W.L.N, st_);
+    if (fuse) { S().comm->sum_hc(LV().rank_, out, (size_t) W.L.N, LV().st_, LV().streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_); return true; }
+    if (cut == NM_COLS && do_reduce && !nm_nosum()) S().comm->sum(LV().rank_, out, (size_t) W.L.N, LV().st_);
     return false;
 }
 
 void Nemochonk::read_hc(int il, const char * hc, const char * norm, float * out, void * outq) {
-    k_nm_read<<<1, 512, 0, st_>>>(streams_.as<float>(), V(il, hc), V(il, norm), out, (nm_q8_1 *) outq, E_, c_.eps);
-    if (outq == aq8_.p) { nm_dbg_q8(hc, il, outq, E_ / 32); nm_dbg_vals(hc, il, out, 0, 16); }
+    k_nm_read<<<1, 512, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, hc), V(il, norm), out, (nm_q8_1 *) outq, E_, c_.eps);
+    if (outq == LV().aq8_.p) { nm_dbg_q8(hc, il, outq, E_ / 32); nm_dbg_vals(hc, il, out, 0, 16); }
 }
 
 void Nemochonk::write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2) {
-    k_nm_write<<<(E_ + 255) / 256, 256, 0, st_>>>(streams_.as<float>(), V(il, mix), V(il, wr), upd, upd2, E_);
+    k_nm_write<<<(E_ + 255) / 256, 256, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, mix), V(il, wr), upd, upd2, E_);
 }
 
 bool Nemochonk::run_attn(int il) {
     const int p = n_past_;
-    mv(il, "attn_q.weight", xa_.as<float>(), aq8_.p, qk_.as<float>());
-    if (nm_no_mv() || !mv_q8_pair(M(il, "attn_k.weight"), aq8_.p, kd_.as<float>(), M(il, "attn_v.weight"), aq8_.p, vd_.as<float>(), st_)) {
-        mv(il, "attn_k.weight", xa_.as<float>(), aq8_.p, kd_.as<float>());
-        mv(il, "attn_v.weight", xa_.as<float>(), aq8_.p, vd_.as<float>());
+    mv(il, "attn_q.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().qk_.as<float>());
+    if (nm_no_mv() || !mv_q8_pair(M(il, "attn_k.weight"), LV().aq8_.p, LV().kd_.as<float>(), M(il, "attn_v.weight"), LV().aq8_.p, LV().vd_.as<float>(), LV().st_)) {
+        mv(il, "attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().kd_.as<float>());
+        mv(il, "attn_v.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().vd_.as<float>());
     }
-    nm_dbg("Qcur", il, qk_.as<float>(), HQR_ * HD_);
-    nm_dbg("Kcur", il, kd_.as<float>(), HD_);
-    nm_dbg("Vcur", il, vd_.as<float>(), HD_);
+    nm_dbg("Qcur", il, LV().qk_.as<float>(), HQR_ * HD_);
+    nm_dbg("Kcur", il, LV().kd_.as<float>(), HD_);
+    nm_dbg("Vcur", il, LV().vd_.as<float>(), HD_);
     nm_tr("attn kv", il);
-    k_nm_kv_store<<<1, HD_, 0, st_>>>(kd_.as<float>(), vd_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), p, HD_);
+    k_nm_kv_store<<<1, HD_, 0, LV().st_>>>(LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), p, HD_);
     nm_tr("attn core", il);
-    k_nm_attn<<<HQR_, HD_, 0, st_>>>(qk_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), ao_.as<float>(), HD_, p, c_.attn_scale);
-    nm_dbg("attn_out", il, ao_.as<float>(), HQR_ * HD_);
-    quantize_q8_1(ao_.as<float>(), ao8_.p, (int64_t) HQR_ * HD_, 1, st_);
+    k_nm_attn<<<HQR_, HD_, 0, LV().st_>>>(LV().qk_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), LV().ao_.as<float>(), HD_, p, c_.attn_scale);
+    nm_dbg("attn_out", il, LV().ao_.as<float>(), HQR_ * HD_);
+    quantize_q8_1(LV().ao_.as<float>(), LV().ao8_.p, (int64_t) HQR_ * HD_, 1, LV().st_);
     nm_tr("attn wo", il);
-    return mv_wo_hc(il, "attn_output.weight", ao_.as<float>(), ao8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
+    return mv_wo_hc(il, "attn_output.weight", LV().ao_.as<float>(), LV().ao8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
 }
 
 bool Nemochonk::run_gdp(int il) {
     const int H = HR_, DL = DL_, VG = VG_, SR = SR_;
     const int D = conv_dim_r();
-    float * qkv = qkv_.as<float>();
+    float * qkv = LV().qkv_.as<float>();
     const size_t oq = 0, ok = (size_t) H * DL, ov = (size_t) H * DL * (1 + SR);
     nm_tr("gdp qkv", il);
     {   // the four matvecs (q, k, v, gate) in one launch: one type, K and row-group shape (mv_q8_quad)
         const DevMat * Ws[4] = {&M(il, "attn_q.weight"), &M(il, "attn_k.weight"), &M(il, "attn_v.weight"), &M(il, "attn_gate.weight")};
-        const void * ys[4] = {aq8_.p, aq8_.p, aq8_.p, aq8_.p};
-        float * os[4] = {qkv + oq, qkv + ok, qkv + ov, ao_.as<float>()};
-        if (nm_no_mv() || !mv_q8_quad(Ws, ys, os, st_)) {
-            mv(il, "attn_q.weight", xa_.as<float>(), aq8_.p, qkv + oq);
-            mv(il, "attn_k.weight", xa_.as<float>(), aq8_.p, qkv + ok);
-            mv(il, "attn_v.weight", xa_.as<float>(), aq8_.p, qkv + ov);
-            mv(il, "attn_gate.weight", xa_.as<float>(), aq8_.p, ao_.as<float>());
+        const void * ys[4] = {LV().aq8_.p, LV().aq8_.p, LV().aq8_.p, LV().aq8_.p};
+        float * os[4] = {qkv + oq, qkv + ok, qkv + ov, LV().ao_.as<float>()};
+        if (nm_no_mv() || !mv_q8_quad(Ws, ys, os, LV().st_)) {
+            mv(il, "attn_q.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + oq);
+            mv(il, "attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + ok);
+            mv(il, "attn_v.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + ov);
+            mv(il, "attn_gate.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().ao_.as<float>());
         }
     }
     nm_tr("gdp conv", il);
@@ -2121,55 +2109,55 @@ bool Nemochonk::run_gdp(int il) {
     if (!nomix && G > n_dr && G >= H && DL == 128) {   // the mixer's six small kernels in one launch
         NmGdpArgs A{};
         A.qkv = qkv; A.conv_st = S().convs[il].as<float>(); A.conv_w = GV(il, 0);
-        A.xa = xa_.as<float>(); A.W0 = GV(il, 1); A.W1 = GV(il, 2); A.dtb = GV(il, 3); A.sa = GV(il, 4);
-        A.wnorm = GV(il, 5); A.gatev = ao_.as<float>();
-        A.ga = galpha_.as<float>(); A.gb = gbeta_.as<float>(); A.gg = gg_.as<float>();
-        A.ssm = S().ssm[il].as<float>(); A.gdp = gdp_.as<float>(); A.gdp8 = (nm_q8_1 *) gdp8_.p;
+        A.xa = LV().xa_.as<float>(); A.W0 = GV(il, 1); A.W1 = GV(il, 2); A.dtb = GV(il, 3); A.sa = GV(il, 4);
+        A.wnorm = GV(il, 5); A.gatev = LV().ao_.as<float>();
+        A.ga = LV().galpha_.as<float>(); A.gb = LV().gbeta_.as<float>(); A.gg = LV().gg_.as<float>();
+        A.ssm = S().ssm[il].as<float>(); A.gdp = LV().gdp_.as<float>(); A.gdp8 = (nm_q8_1 *) LV().gdp8_.p;
         A.E = E_; A.H = H; A.H3 = SR * H; A.DL = DL; A.VG = VG; A.SR = SR; A.D = D;
         A.eps = c_.eps; A.dmin = c_.decay_min; A.scale = 1.0f / sqrtf((float) DL);
-        A.bar = bar_.as<unsigned>(); A.target = bar_next_[cur_slot()] + (unsigned) G;
-        A.err = (int *) bar_.as<unsigned>() + 1; A.lim = nm_lim2(dev_);
+        A.bar = LV().bar_.as<unsigned>(); A.target = bar_next_[cur_slot()] + (unsigned) G;
+        A.err = (int *) LV().bar_.as<unsigned>() + 1; A.lim = nm_lim2(LV().dev_);
         bar_next_[cur_slot()] += 3u * (unsigned) G;
-        k_nm_gdp_mix<<<G, 256, 0, st_>>>(A);
+        k_nm_gdp_mix<<<G, 256, 0, LV().st_>>>(A);
         nm_dbg("qkv_conv_norm", il, qkv, D);
-        nm_dbg("gdn_alpha", il, galpha_.as<float>(), H);
-        nm_dbg("gdn_beta", il, gbeta_.as<float>(), SR * H);
-        nm_dbg("gdn_decay", il, gg_.as<float>(), H);
-        nm_dbg("gdp_out", il, gdp_.as<float>(), H * VG);
-        nm_dbg("gdp_gate", il, ao_.as<float>(), H * VG);
-        nm_dbg("gdp_normed", il, gdp_.as<float>(), H * VG);
+        nm_dbg("gdn_alpha", il, LV().galpha_.as<float>(), H);
+        nm_dbg("gdn_beta", il, LV().gbeta_.as<float>(), SR * H);
+        nm_dbg("gdn_decay", il, LV().gg_.as<float>(), H);
+        nm_dbg("gdp_out", il, LV().gdp_.as<float>(), H * VG);
+        nm_dbg("gdp_gate", il, LV().ao_.as<float>(), H * VG);
+        nm_dbg("gdp_normed", il, LV().gdp_.as<float>(), H * VG);
     } else {
-        k_nm_conv<<<(D + 255) / 256, 256, 0, st_>>>(GV(il, 0), qkv, S().convs[il].as<float>(), D);
-        k_nm_l2norm<<<n_dr, DL, 0, st_>>>(qkv, H, qkv + ok, DL, 1e-6f);
+        k_nm_conv<<<(D + 255) / 256, 256, 0, LV().st_>>>(GV(il, 0), qkv, S().convs[il].as<float>(), D);
+        k_nm_l2norm<<<n_dr, DL, 0, LV().st_>>>(qkv, H, qkv + ok, DL, 1e-6f);
         nm_dbg("qkv_conv_norm", il, qkv, D);
-        k_nm_dot_rows<<<n_dr, 256, 0, st_>>>(GV(il, 1), GV(il, 2), xa_.as<float>(), galpha_.as<float>(), gbeta_.as<float>(), H, E_);
-        k_nm_gates<<<1, 128, 0, st_>>>(galpha_.as<float>(), GV(il, 3), GV(il, 4), gbeta_.as<float>(), gg_.as<float>(), H, SR * H, c_.decay_min);
-        nm_dbg("gdn_alpha", il, galpha_.as<float>(), H);
-        nm_dbg("gdn_beta", il, gbeta_.as<float>(), SR * H);
-        nm_dbg("gdn_decay", il, gg_.as<float>(), H);
-        k_nm_gdp<<<H, 256, 0, st_>>>(S().ssm[il].as<float>(), qkv + oq, qkv + ok, qkv + ov, gg_.as<float>(), gbeta_.as<float>(),
-                                     gdp_.as<float>(), H, DL, SR, 1.0f / sqrtf((float) DL));
-        nm_dbg("gdp_out", il, gdp_.as<float>(), H * VG);
-        nm_dbg("gdp_gate", il, ao_.as<float>(), H * VG);
-        k_nm_gdn_norm<<<H, VG, 0, st_>>>(gdp_.as<float>(), ao_.as<float>(), GV(il, 5), (nm_q8_1 *) gdp8_.p, VG, c_.eps);
-        nm_dbg("gdp_normed", il, gdp_.as<float>(), H * VG);
+        k_nm_dot_rows<<<n_dr, 256, 0, LV().st_>>>(GV(il, 1), GV(il, 2), LV().xa_.as<float>(), LV().galpha_.as<float>(), LV().gbeta_.as<float>(), H, E_);
+        k_nm_gates<<<1, 128, 0, LV().st_>>>(LV().galpha_.as<float>(), GV(il, 3), GV(il, 4), LV().gbeta_.as<float>(), LV().gg_.as<float>(), H, SR * H, c_.decay_min);
+        nm_dbg("gdn_alpha", il, LV().galpha_.as<float>(), H);
+        nm_dbg("gdn_beta", il, LV().gbeta_.as<float>(), SR * H);
+        nm_dbg("gdn_decay", il, LV().gg_.as<float>(), H);
+        k_nm_gdp<<<H, 256, 0, LV().st_>>>(S().ssm[il].as<float>(), qkv + oq, qkv + ok, qkv + ov, LV().gg_.as<float>(), LV().gbeta_.as<float>(),
+                                     LV().gdp_.as<float>(), H, DL, SR, 1.0f / sqrtf((float) DL));
+        nm_dbg("gdp_out", il, LV().gdp_.as<float>(), H * VG);
+        nm_dbg("gdp_gate", il, LV().ao_.as<float>(), H * VG);
+        k_nm_gdn_norm<<<H, VG, 0, LV().st_>>>(LV().gdp_.as<float>(), LV().ao_.as<float>(), GV(il, 5), (nm_q8_1 *) LV().gdp8_.p, VG, c_.eps);
+        nm_dbg("gdp_normed", il, LV().gdp_.as<float>(), H * VG);
     }
     nm_tr("gdp wo", il);
-    return mv_wo_hc(il, "attn_output.weight", gdp_.as<float>(), gdp8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
+    return mv_wo_hc(il, "attn_output.weight", LV().gdp_.as<float>(), LV().gdp8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
 }
 
 bool Nemochonk::run_ffn(int il) {
     const int F = (int) M(il, "ffn_up.weight").L.N;   // the rows this rank holds
-    read_hc(il, "hc_ffn_read.weight", "ffn_norm.weight", xa_.as<float>(), aq8_.p);
-    nm_dbg("ffn_in", il, xa_.as<float>(), E_);
+    read_hc(il, "hc_ffn_read.weight", "ffn_norm.weight", LV().xa_.as<float>(), LV().aq8_.p);
+    nm_dbg("ffn_in", il, LV().xa_.as<float>(), E_);
     nm_tr("ffn up", il, "start");
-    mv(il, "ffn_up.weight", xa_.as<float>(), aq8_.p, mid_.as<float>());
-    nm_dbg("ffn_up", il, mid_.as<float>(), F);
-    k_nm_relu2<<<(F + 255) / 256, 256, 0, st_>>>(mid_.as<float>(), (nm_q8_1 *) mid8_.p, F, c_.relu_clamp);
-    nm_dbg("ffn_relu2", il, mid_.as<float>(), F);
+    mv(il, "ffn_up.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().mid_.as<float>());
+    nm_dbg("ffn_up", il, LV().mid_.as<float>(), F);
+    k_nm_relu2<<<(F + 255) / 256, 256, 0, LV().st_>>>(LV().mid_.as<float>(), (nm_q8_1 *) LV().mid8_.p, F, c_.relu_clamp);
+    nm_dbg("ffn_relu2", il, LV().mid_.as<float>(), F);
     nm_tr("ffn down", il);
-    const bool wrote = mv_wo_hc(il, "ffn_down.weight", mid_.as<float>(), mid8_.p, "hc_ffn_mix.weight", "hc_ffn_write.weight");
-    nm_dbg("ffn_down", il, out_.as<float>(), E_);
+    const bool wrote = mv_wo_hc(il, "ffn_down.weight", LV().mid_.as<float>(), LV().mid8_.p, "hc_ffn_mix.weight", "hc_ffn_write.weight");
+    nm_dbg("ffn_down", il, LV().out_.as<float>(), E_);
     return wrote;
 }
 
@@ -2205,14 +2193,10 @@ bool Nemochonk::run_moe_fused(int il) {
     const DevMat & Wu = M(il, "ffn_up_exps.weight"), & Wd = M(il, "ffn_down_exps.weight");
     const int G = ffn_g_;
     const bool two = paired_ && !nm_nosum();
-    unsigned q0 = 0;
-    if (two) {   // one sequence block (3 numbers) a MoE block, the same for both ranks
-        if (fseq_il_ != il || fseq_tok_ != n_past_) { fseq_il_ = il; fseq_tok_ = n_past_; fseq_ = S().comm->xseq_next(1); }
-        q0 = fseq_;
-    }
+    const unsigned q0 = two ? fseq_[il] : 0;   // the pass's exchange sequence, the same for both ranks
     NmFfnArgs A{};
     A.E = E; A.L = L; A.NE = NE; A.NZ = NZ; A.F = (int) Su.L.N; A.FR = (int) Wu.L.N;
-    A.K1 = E / NG_; A.KL = L / NG_; A.rank = rank_;
+    A.K1 = E / NG_; A.KL = L / NG_; A.rank = LV().rank_;
     A.n_shu = A.F / 64; A.n_shd = E / 64; A.n_rt = NE / 64; A.n_ld = L / 64;
     A.two = two ? 1 : 0;
     A.bias_on_logits = c_.bias_on_logits ? 1 : 0;
@@ -2223,14 +2207,14 @@ bool Nemochonk::run_moe_fused(int il) {
     set(A.shu, Su); set(A.shd, Sd); set(A.gate, Wg); set(A.ld, Ld); set(A.lu, Lu); set(A.xu, Wu); set(A.xd, Wd);
     A.hc_ffn = V(il, "hc_ffn_read.weight"); A.ffn_norm = V(il, "ffn_norm.weight");
     A.hc_moe = V(il, "hc_moe_read.weight"); A.pre_norm = V(il, "ffn_pre_exp_norm.weight");
-    A.gate_x = xb_.as<float>() + (int64_t) rank_ * A.K1;
+    A.gate_x = LV().xb_.as<float>() + (int64_t) LV().rank_ * A.K1;
     A.bias = V(il, "exp_probs_b.bias"); A.rnorm = V(il, "ffn_routed_norm.weight");
     A.mix = V(il, "hc_ffn_mix.weight"); A.wr = V(il, "hc_ffn_write.weight");
-    A.streams = streams_.as<float>();
-    A.xa = xa_.as<float>(); A.xb = xb_.as<float>(); A.aq8 = (nm_q8_1 *) aq8_.p; A.bq8 = (nm_q8_1 *) bq8_.p;
-    A.shq = (nm_q8_1 *) mid8_.p; A.lat8 = (nm_q8_1 *) lat8_.p; A.hq = (nm_q8_1 *) up10_8_.p;
-    A.glat = glat_.as<float>(); A.dn = dn10_.as<float>(); A.lat = lat_.as<float>(); A.ou = ou2_.as<float>();
-    A.wts = moe_w_.as<float>(); A.ids = moe_ids_.as<int>();
+    A.streams = LV().streams_.as<float>();
+    A.xa = LV().xa_.as<float>(); A.xb = LV().xb_.as<float>(); A.aq8 = (nm_q8_1 *) LV().aq8_.p; A.bq8 = (nm_q8_1 *) LV().bq8_.p;
+    A.shq = (nm_q8_1 *) LV().mid8_.p; A.lat8 = (nm_q8_1 *) LV().lat8_.p; A.hq = (nm_q8_1 *) LV().up10_8_.p;
+    A.glat = LV().glat_.as<float>(); A.dn = LV().dn10_.as<float>(); A.lat = LV().lat_.as<float>(); A.ou = LV().ou2_.as<float>();
+    A.wts = LV().moe_w_.as<float>(); A.ids = LV().moe_ids_.as<int>();
     if (il < (int) S().rt.size() && S().rt[il].p) {   // G4: the BF16 router copy (half the bytes; same W = 32, half the superblocks)
         A.gate16 = S().rt[il].as<uint8_t>();
         A.gate16_nsb = (int) (Wg.L.nsb_full / 2);
@@ -2238,14 +2222,14 @@ bool Nemochonk::run_moe_fused(int il) {
     }
     if (two) {
         NmComm & C = *S().comm;
-        A.mine = C.xb[rank_][rank_]; A.other = C.xb[rank_][rank_ ^ 1];
-        A.fm = C.xf[rank_][rank_]; A.fo = C.xf[rank_][rank_ ^ 1];
+        A.mine = C.xb[LV().rank_][LV().rank_]; A.other = C.xb[LV().rank_][LV().rank_ ^ 1];
+        A.fm = C.xf[LV().rank_][LV().rank_]; A.fo = C.xf[LV().rank_][LV().rank_ ^ 1];
     }
     { static const char * e = getenv("G9_NM_NOSPIN"); A.xns = e && *e && atoi(e) ? 1 : 0; }
-    A.err = (int *) bar_.as<unsigned>() + 1;
-    A.lim = nm_lim2(dev_);
+    A.err = (int *) LV().bar_.as<unsigned>() + 1;
+    A.lim = nm_lim2(LV().dev_);
     A.seq = q0;
-    A.bar = bar_.as<unsigned>();
+    A.bar = LV().bar_.as<unsigned>();
     A.target = bar_next_[cur_slot()] + (unsigned) G;
     bar_next_[cur_slot()] += (two ? 8u : 6u) * (unsigned) G;   // paired: 8 barriers, unpaired: 6
     const int64_t yneed = std::max<int64_t>(E / NG_, (int64_t) (E / 32) * 9);   // float router / staged q8 activation words
@@ -2253,7 +2237,7 @@ bool Nemochonk::run_moe_fused(int il) {
     if (nm_fts_on() && n_past_ == nm_fts_pos() && S().tsb.p)
         A.ts = (unsigned long long *) S().tsb.p + (size_t) il * 64 * 28;
     nm_tr("moe ffn fused", il);
-    k_nm_ffn<<<G, 512, sm, st_>>>(A);
+    k_nm_ffn<<<G, 512, sm, LV().st_>>>(A);
     if (nm_dbg_on()) {   // the phases are inside the kernel: these are the block's final values
         nm_dbg("ffn_moe_logits", il, A.glat, NE);
         nm_dbg_int("ffn_moe_topk", il, A.ids, NZ);
@@ -2281,7 +2265,7 @@ void Nemochonk::nm_fts_print() {
         NmSlot & T = slots_[si];
         if (!T.tsb.p || (ts_il >= 0 && side_of_layer(ts_il) != T.side)) continue;
         G9_CK(hipSetDevice(T.dev));
-        G9_CK(hipStreamSynchronize(T.st));
+        G9_CK(hipStreamSynchronize(live_[si].st_));
         int khz = 0;
         G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, T.dev));
         if (khz <= 0) khz = 100000;
@@ -2352,23 +2336,23 @@ void Nemochonk::nm_fts_print() {
         }
         fflush(stdout);
     }
-    G9_CK(hipSetDevice(dev_));
+    G9_CK(hipSetDevice(LV().dev_));
 }
 
 bool Nemochonk::run_moe(int il) {
     if (mffn_ok(il)) return run_moe_fused(il);
     const int L = c_.moe_latent, E = E_, NZ = c_.n_expert_used, NE = c_.n_expert;
     const int F = (int) M(il, "ffn_up_shexp.weight").L.N;   // the shared expert's rows on this rank
-    k_nm_read2<<<2, 256, 0, st_>>>(streams_.as<float>(), V(il, "hc_ffn_read.weight"), V(il, "ffn_norm.weight"), xa_.as<float>(),
-                                   (nm_q8_1 *) aq8_.p, V(il, "hc_moe_read.weight"), V(il, "ffn_pre_exp_norm.weight"), xb_.as<float>(),
-                                   (nm_q8_1 *) bq8_.p, E_, c_.eps);
+    k_nm_read2<<<2, 256, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, "hc_ffn_read.weight"), V(il, "ffn_norm.weight"), LV().xa_.as<float>(),
+                                   (nm_q8_1 *) LV().aq8_.p, V(il, "hc_moe_read.weight"), V(il, "ffn_pre_exp_norm.weight"), LV().xb_.as<float>(),
+                                   (nm_q8_1 *) LV().bq8_.p, E_, c_.eps);
     // the shared expert (relu^2) on xa_; its down is this rank's column half, written after the routed half of ou2_
-    float * ou = ou2_.as<float>();
+    float * ou = LV().ou2_.as<float>();
     {
         const DevMat & Su = M(il, "ffn_up_shexp.weight"), & Sd = M(il, "ffn_down_shexp.weight");
         static const bool nofuse = getenv("G9_NM_NOFUSE") != nullptr;
         if (!nofuse && !nm_no_mv() && Su.L.type == GGML_TYPE_Q8_0 && Sd.L.type == GGML_TYPE_Q8_0 && F % 64 == 0 && Su.L.n_mat == 1) {
-            unsigned * bar = bar_.as<unsigned>();
+            unsigned * bar = LV().bar_.as<unsigned>();
             const int units = (F + 63) / 64;
             static const int gmax = [] {
                 const char * e = getenv("G9_NM_FUSED_G");
@@ -2380,20 +2364,20 @@ bool Nemochonk::run_moe(int il) {
             }();
             const int G = std::max(1, std::min(gmax, units));
             int khz = 0;
-            G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev_));
+            G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, LV().dev_));
             const unsigned long long lim = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 2ull;
             const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (std::max<int64_t>(E_, 1) / 32 * 9 + 32) * 4;
             bar_next_[cur_slot()] += (unsigned) G;
             nm_tr("moe shexp fused", il);
-            k_nm_shexp<GGML_TYPE_Q8_0><<<G, 512, sm, st_>>>(Su.d, (int) Su.L.nsb_full, Su.L.rem, Su.L.W_tail, Su.L.rg_bytes,
-                (const block_q8_1 *) aq8_.p, F, E, Sd.d, (int) Sd.L.nsb_full, Sd.L.rem, Sd.L.W_tail, Sd.L.rg_bytes, (block_q8_1 *) mid8_.p, ou + E,
+            k_nm_shexp<GGML_TYPE_Q8_0><<<G, 512, sm, LV().st_>>>(Su.d, (int) Su.L.nsb_full, Su.L.rem, Su.L.W_tail, Su.L.rg_bytes,
+                (const block_q8_1 *) LV().aq8_.p, F, E, Sd.d, (int) Sd.L.nsb_full, Sd.L.rem, Sd.L.W_tail, Sd.L.rg_bytes, (block_q8_1 *) LV().mid8_.p, ou + E,
                 bar, bar_next_[cur_slot()], (int *) bar + 1, lim, c_.relu_clamp);
         } else {
             nm_tr("moe shexp up", il);
-            mv(il, "ffn_up_shexp.weight", xa_.as<float>(), aq8_.p, mid_.as<float>());
-            k_nm_relu2<<<(F + 255) / 256, 256, 0, st_>>>(mid_.as<float>(), (nm_q8_1 *) mid8_.p, F, c_.relu_clamp);
+            mv(il, "ffn_up_shexp.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().mid_.as<float>());
+            k_nm_relu2<<<(F + 255) / 256, 256, 0, LV().st_>>>(LV().mid_.as<float>(), (nm_q8_1 *) LV().mid8_.p, F, c_.relu_clamp);
             nm_tr("moe shexp down", il);
-            mv(il, "ffn_down_shexp.weight", mid_.as<float>(), mid8_.p, ou + E, false);
+            mv(il, "ffn_down_shexp.weight", LV().mid_.as<float>(), LV().mid8_.p, ou + E, false);
         }
     }
     // the router's logits (fp32, this rank's columns) and the latent: one all-reduce of both
@@ -2402,18 +2386,18 @@ bool Nemochonk::run_moe(int il) {
         const bool gcut = paired_ && nm_cut_kind(c_, il, "ffn_gate_inp.weight") == NM_COLS;
         nm_tr("moe router", il);
         if (!nm_no_mv())
-            mv_f32(Wg, 0, xb_.as<float>() + (gcut ? (int64_t) rank_ * Wg.L.K : 0), Wg.L.K, glat_.as<float>(), Wg.L.N, 1, st_);
-        mv(il, "ffn_latent_down.weight", xb_.as<float>() + (paired_ ? (int64_t) rank_ * (E_ / 2) : 0),
-           (char *) bq8_.p + (paired_ ? (int64_t) rank_ * q8_bytes(E_ / 2) : 0), glat_.as<float>() + NE, false);
-        if (paired_ && !nm_nosum()) S().comm->sum(rank_, glat_.as<float>(), (size_t) (NE + L), st_);
+            mv_f32(Wg, 0, LV().xb_.as<float>() + (gcut ? (int64_t) LV().rank_ * Wg.L.K : 0), Wg.L.K, LV().glat_.as<float>(), Wg.L.N, 1, LV().st_);
+        mv(il, "ffn_latent_down.weight", LV().xb_.as<float>() + (paired_ ? (int64_t) LV().rank_ * (E_ / 2) : 0),
+           (char *) LV().bq8_.p + (paired_ ? (int64_t) LV().rank_ * q8_bytes(E_ / 2) : 0), LV().glat_.as<float>() + NE, false);
+        if (paired_ && !nm_nosum()) S().comm->sum(LV().rank_, LV().glat_.as<float>(), (size_t) (NE + L), LV().st_);
     }
-    float * logits = glat_.as<float>(), * lat = glat_.as<float>() + NE;
+    float * logits = LV().glat_.as<float>(), * lat = LV().glat_.as<float>() + NE;
     nm_tr("moe route", il);
-    k_nm_route<<<1, 32, 0, st_>>>(logits, V(il, "exp_probs_b.bias"), moe_ids_.as<int>(), moe_w_.as<float>(),
-                                  NE, NZ, c_.weights_scale, c_.bias_on_logits ? 1 : 0, lat, (nm_q8_1 *) lat8_.p, L);
+    k_nm_route<<<1, 32, 0, LV().st_>>>(logits, V(il, "exp_probs_b.bias"), LV().moe_ids_.as<int>(), LV().moe_w_.as<float>(),
+                                  NE, NZ, c_.weights_scale, c_.bias_on_logits ? 1 : 0, lat, (nm_q8_1 *) LV().lat8_.p, L);
     nm_dbg("ffn_moe_logits", il, logits, NE);
-    nm_dbg_int("ffn_moe_topk", il, moe_ids_.as<int>(), NZ);
-    nm_dbg("ffn_moe_weights_scaled", il, moe_w_.as<float>(), NZ);
+    nm_dbg_int("ffn_moe_topk", il, LV().moe_ids_.as<int>(), NZ);
+    nm_dbg("ffn_moe_weights_scaled", il, LV().moe_w_.as<float>(), NZ);
     nm_dbg("ffn_latent_down", il, lat, L);
     // the routed experts: up, relu^2 and down in one launch when they are MXFP4 (else three)
     const DevMat & Wu = M(il, "ffn_up_exps.weight"), & Wd = M(il, "ffn_down_exps.weight");
@@ -2423,7 +2407,7 @@ bool Nemochonk::run_moe(int il) {
         L % 64 == 0) {
         static const bool nofuse = getenv("G9_NM_NOFUSE") != nullptr;
         if (!nofuse) {
-            unsigned * bar = bar_.as<unsigned>();
+            unsigned * bar = LV().bar_.as<unsigned>();
             const int units = std::max(NZ * (FR / 64), NZ * (L / 64));
             static const int gmax = [] {
                 const char * e = getenv("G9_NM_FUSED_G");
@@ -2435,154 +2419,183 @@ bool Nemochonk::run_moe(int il) {
             }();
             const int G = std::max(1, std::min(gmax, units));
             int khz = 0;
-            G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev_));
+            G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, LV().dev_));
             const unsigned long long lim = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 2ull;   // 2 s, then it gives up
             const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (std::max<int64_t>(E_, 1) / 32 * 9 + 32) * 4;
             const unsigned t1 = bar_next_[cur_slot()] + (unsigned) G;
             bar_next_[cur_slot()] += 2u * (unsigned) G;
             nm_tr("moe experts fused", il);
-            k_nm_experts<GGML_TYPE_MXFP4><<<G, 512, sm, st_>>>(Wu.d, Wu.L.mat_bytes, Wd.d, Wd.L.mat_bytes, moe_ids_.as<int>(),
-                (const block_q8_1 *) lat8_.p, NZ, FR, L, (int) Wu.L.nsb_full, Wu.L.rem, Wu.L.W_tail, Wu.L.rg_bytes, (int) Wd.L.nsb_full, Wd.L.rem,
-                Wd.L.W_tail, Wd.L.rg_bytes, (block_q8_1 *) up10_8_.p, dn10_.as<float>(), bar, t1, (int *) bar + 1, lim, c_.relu_clamp,
-                moe_w_.as<float>(), lat_.as<float>(), bar_next_[cur_slot()]);
+            k_nm_experts<GGML_TYPE_MXFP4><<<G, 512, sm, LV().st_>>>(Wu.d, Wu.L.mat_bytes, Wd.d, Wd.L.mat_bytes, LV().moe_ids_.as<int>(),
+                (const block_q8_1 *) LV().lat8_.p, NZ, FR, L, (int) Wu.L.nsb_full, Wu.L.rem, Wu.L.W_tail, Wu.L.rg_bytes, (int) Wd.L.nsb_full, Wd.L.rem,
+                Wd.L.W_tail, Wd.L.rg_bytes, (block_q8_1 *) LV().up10_8_.p, LV().dn10_.as<float>(), bar, t1, (int *) bar + 1, lim, c_.relu_clamp,
+                LV().moe_w_.as<float>(), LV().lat_.as<float>(), bar_next_[cur_slot()]);
             fused = true;
         }
     }
     if (!fused) {
         nm_tr("moe up_exps", il);
-        if (!nm_no_mv() && !mv_q8_ids(Wu, moe_ids_.as<int>(), NZ, lat8_.p, 0, up10_.as<float>(), FR, st_))
+        if (!nm_no_mv() && !mv_q8_ids(Wu, LV().moe_ids_.as<int>(), NZ, LV().lat8_.p, 0, LV().up10_.as<float>(), FR, LV().st_))
             throw std::runtime_error("nemochonk: no expert up matvec (ffn_up_exps)");
-        k_nm_relu2<<<(NZ * FR + 255) / 256, 256, 0, st_>>>(up10_.as<float>(), (nm_q8_1 *) up10_8_.p, (int64_t) NZ * FR, c_.relu_clamp);
+        k_nm_relu2<<<(NZ * FR + 255) / 256, 256, 0, LV().st_>>>(LV().up10_.as<float>(), (nm_q8_1 *) LV().up10_8_.p, (int64_t) NZ * FR, c_.relu_clamp);
         nm_tr("moe down_exps", il);
-        if (!nm_no_mv() && !mv_q8_ids(Wd, moe_ids_.as<int>(), NZ, up10_8_.p, FR / 32, dn10_.as<float>(), L, st_))
+        if (!nm_no_mv() && !mv_q8_ids(Wd, LV().moe_ids_.as<int>(), NZ, LV().up10_8_.p, FR / 32, LV().dn10_.as<float>(), L, LV().st_))
             throw std::runtime_error("nemochonk: no expert down matvec (ffn_down_exps)");
     }
-    nm_dbg("ffn_moe_up", il, up10_.as<float>(), NZ * F);
-    nm_dbg("ffn_moe_down", il, dn10_.as<float>(), NZ * L);
+    nm_dbg("ffn_moe_up", il, LV().up10_.as<float>(), NZ * F);
+    nm_dbg("ffn_moe_down", il, LV().dn10_.as<float>(), NZ * L);
     if (!fused) {
         nm_tr("moe sum", il);
-        k_nm_moe_sum<<<(L + 255) / 256, 256, 0, st_>>>(dn10_.as<float>(), moe_w_.as<float>(), lat_.as<float>(), NZ, L);
+        k_nm_moe_sum<<<(L + 255) / 256, 256, 0, LV().st_>>>(LV().dn10_.as<float>(), LV().moe_w_.as<float>(), LV().lat_.as<float>(), NZ, L);
     }
-    if (paired_ && !nm_nosum()) S().comm->sum(rank_, lat_.as<float>(), (size_t) L, st_);
-    nm_dbg("ffn_moe_sum", il, lat_.as<float>(), L);
+    if (paired_ && !nm_nosum()) S().comm->sum(LV().rank_, LV().lat_.as<float>(), (size_t) L, LV().st_);
+    nm_dbg("ffn_moe_sum", il, LV().lat_.as<float>(), L);
     nm_tr("moe rmsnorm", il);
-    k_nm_norm<<<1, 256, 0, st_>>>(lat_.as<float>(), V(il, "ffn_routed_norm.weight"), lat_.as<float>(), (nm_q8_1 *) lat8_.p, L, c_.eps);
-    nm_dbg("ffn_routed_norm", il, lat_.as<float>(), L);
+    k_nm_norm<<<1, 256, 0, LV().st_>>>(LV().lat_.as<float>(), V(il, "ffn_routed_norm.weight"), LV().lat_.as<float>(), (nm_q8_1 *) LV().lat8_.p, L, c_.eps);
+    nm_dbg("ffn_routed_norm", il, LV().lat_.as<float>(), L);
     nm_tr("moe latent_up", il);
-    mv(il, "ffn_latent_up.weight", lat_.as<float>() + (paired_ ? (int64_t) rank_ * (L / 2) : 0),
-       (char *) lat8_.p + (paired_ ? (int64_t) rank_ * q8_bytes(L / 2) : 0), ou, false);
-    if (paired_ && !nm_nosum()) S().comm->sum(rank_, ou, (size_t) 2 * E, st_);   // the routed half and the shared half
+    mv(il, "ffn_latent_up.weight", LV().lat_.as<float>() + (paired_ ? (int64_t) LV().rank_ * (L / 2) : 0),
+       (char *) LV().lat8_.p + (paired_ ? (int64_t) LV().rank_ * q8_bytes(L / 2) : 0), ou, false);
+    if (paired_ && !nm_nosum()) S().comm->sum(LV().rank_, ou, (size_t) 2 * E, LV().st_);   // the routed half and the shared half
     nm_dbg("ffn_routed_up", il, ou, E_);
     return false;
 }
 
 void Nemochonk::layer(int il) {
-    nm_tr("layer", il, side_ ? (rank_ ? "side r1" : "side r0") : (rank_ ? "side0 r1" : "side0 r0"));
-    nm_prof_mark(NM_READ, st_);
-    read_hc(il, "hc_attn_read.weight", "attn_norm.weight", xa_.as<float>(), aq8_.p);
-    nm_dbg("attn_norm", il, xa_.as<float>(), E_);
-    nm_prof_mark(NM_MIXER, st_);
+    nm_tr("layer", il, LV().side_ ? (LV().rank_ ? "side r1" : "side r0") : (LV().rank_ ? "side0 r1" : "side0 r0"));
+    nm_prof_mark(NM_READ, LV().st_);
+    read_hc(il, "hc_attn_read.weight", "attn_norm.weight", LV().xa_.as<float>(), LV().aq8_.p);
+    nm_dbg("attn_norm", il, LV().xa_.as<float>(), E_);
+    nm_prof_mark(NM_MIXER, LV().st_);
     const bool mx_hc = c_.is_recr[il] ? run_gdp(il) : run_attn(il);   // the mixer's last sum may have written the hc
-    nm_dbg("mixer_out", il, out_.as<float>(), E_);
-    nm_prof_mark(NM_WRITE, st_);
-    if (!mx_hc) write_hc(il, "hc_attn_mix.weight", "hc_attn_write.weight", out_.as<float>());
+    nm_dbg("mixer_out", il, LV().out_.as<float>(), E_);
+    nm_prof_mark(NM_WRITE, LV().st_);
+    if (!mx_hc) write_hc(il, "hc_attn_mix.weight", "hc_attn_write.weight", LV().out_.as<float>());
     if (c_.n_ff[il] || c_.n_ff_exp[il]) {
-        nm_prof_mark(NM_FFN, st_);
+        nm_prof_mark(NM_FFN, LV().st_);
         if (c_.n_ff_exp[il]) {
             const bool wrote = run_moe(il);   // the fused kernel writes the hyper-connection streams itself
-            nm_prof_mark(NM_WRITE, st_);
-            if (!wrote) write_hc(il, "hc_ffn_mix.weight", "hc_ffn_write.weight", ou2_.as<float>(), ou2_.as<float>() + E_);
+            nm_prof_mark(NM_WRITE, LV().st_);
+            if (!wrote) write_hc(il, "hc_ffn_mix.weight", "hc_ffn_write.weight", LV().ou2_.as<float>(), LV().ou2_.as<float>() + E_);
         } else {
             const bool ff_hc = run_ffn(il);
-            nm_dbg("ffn_out", il, out_.as<float>(), E_);
-            nm_prof_mark(NM_WRITE, st_);
-            if (!ff_hc) write_hc(il, "hc_ffn_mix.weight", "hc_ffn_write.weight", out_.as<float>());
+            nm_dbg("ffn_out", il, LV().out_.as<float>(), E_);
+            nm_prof_mark(NM_WRITE, LV().st_);
+            if (!ff_hc) write_hc(il, "hc_ffn_mix.weight", "hc_ffn_write.weight", LV().out_.as<float>());
         }
     }
-    nm_prof_mark(NM_READ, st_);
-    nm_dbg("l_out", il, streams_.as<float>(), 3 * E_);
+    nm_prof_mark(NM_READ, LV().st_);
+    nm_dbg("l_out", il, LV().streams_.as<float>(), 3 * E_);
+}
+
+void Nemochonk::nm_seq_alloc() {
+    fseq_.assign((size_t) c_.n_layer, 0);
+    fseq2_.assign((size_t) c_.n_layer, 0);
+    if (!paired_) return;
+    for (int il = 0; il < c_.n_layer; ++il) {   // the pass's exchange sequences, the same for both ranks
+        NmComm * C = slots_[slot_of(side_of_layer(il), 0)].comm;
+        if (!C) continue;
+        fseq_[il] = C->xseq_next(1);
+        fseq2_[il] = C->xseq_next(1);
+    }
 }
 
 void Nemochonk::pass(int32_t token) {
     if (n_past_ + 1 > c_.idx_topk) throw std::runtime_error("nemochonk: position " + std::to_string(n_past_) + " is past the dense attention limit (" +
                                                             std::to_string(c_.idx_topk) + "): the lightning indexer is not implemented");
     nm_dbg_cur = n_past_;
-    // the embedding row to every card of the first side (each has its own pinned stage)
-    for (int r = 0; r < NG_; ++r) {
-        go_slot(slot_of(0, r));
-        nm_prof_mark(NM_INIT, st_);
-        G9_CK(hipEventSynchronize(pin_ev_));
-        embed_row(f_, *emb_, token, pin_);
-        G9_CK(hipMemcpyAsync(embd_d_.p, pin_, (size_t) E_ * 4, hipMemcpyHostToDevice, st_));
-        G9_CK(hipEventRecord(pin_ev_, st_));
-        static const float pert = getenv("G9_NM_PERTURB") ? (float) atof(getenv("G9_NM_PERTURB")) : 0.0f;
-        k_nm_init<<<(E_ + 255) / 256, 256, 0, st_>>>(embd_d_.as<float>(), streams_.as<float>(), E_, pert);
-        nm_prof_mark(NM_INIT, st_);
+    nm_seq_alloc();
+    // both ranks enqueue at once: rank 0 on this thread, rank 1 on a worker with its own live state
+    if (NG_ > 1) {
+        std::thread w;
+        werr_ = nullptr;
+        w = std::thread([this, token] {
+            nm_worker = true;
+            try { pass_rank(token, 1); } catch (...) { werr_ = std::current_exception(); }
+            nm_worker = false;
+        });
+        try {
+            pass_rank(token, 0);
+        } catch (...) {
+            w.join();
+            throw;
+        }
+        w.join();
+        if (werr_) { const std::exception_ptr e = werr_; werr_ = nullptr; std::rethrow_exception(e); }
+    } else {
+        pass_rank(token, 0);
     }
+    if (nm_fts_on() && n_past_ == nm_fts_pos()) nm_fts_print();
+    for (auto & c : comms_) c->check();
+}
+
+void Nemochonk::pass_rank(int32_t token, int r) {
+    // the embedding row to this rank's card of the first side
+    set_live(slot_of(0, r));
+    nm_prof_mark(NM_INIT, LV().st_);
+    G9_CK(hipEventSynchronize(LV().pin_ev_));
+    embed_row(f_, *emb_, token, LV().pin_);
+    G9_CK(hipMemcpyAsync(LV().embd_d_.p, LV().pin_, (size_t) E_ * 4, hipMemcpyHostToDevice, LV().st_));
+    G9_CK(hipEventRecord(LV().pin_ev_, LV().st_));
+    static const float pert = getenv("G9_NM_PERTURB") ? (float) atof(getenv("G9_NM_PERTURB")) : 0.0f;
+    k_nm_init<<<(E_ + 255) / 256, 256, 0, LV().st_>>>(LV().embd_d_.as<float>(), LV().streams_.as<float>(), E_, pert);
+    nm_prof_mark(NM_INIT, LV().st_);
     for (int il = 0; il < c_.n_layer; ++il) {
         const int s = side_of_layer(il);
         if (s > 0 && side_of_layer(il - 1) != s) {
-            // the hop: the side's last card's streams to the host, then to every card of this side
+            // the hop: this rank's streams from the previous side's card to the host, then to this side's card
             nm_tr("hop", s);
-            go_slot(slot_of(s - 1, 0));
-            nm_prof_mark(NM_HOP, st_);
-            G9_CK(hipStreamSynchronize(st_));
-            float * xf = xfer_ + (size_t) (s - 1) * 3 * E_;
-            G9_CK(hipMemcpy(xf, streams_.p, (size_t) 3 * E_ * 4, hipMemcpyDeviceToHost));
-            for (int r = 0; r < NG_; ++r) {
-                go_slot(slot_of(s, r));
-                G9_CK(hipMemcpyAsync(streams_.p, xf, (size_t) 3 * E_ * 4, hipMemcpyHostToDevice, st_));
-            }
+            set_live(slot_of(s - 1, r));
+            nm_prof_mark(NM_HOP, LV().st_);
+            G9_CK(hipStreamSynchronize(LV().st_));
+            float * xf = LV().xfer_ + (size_t) (s - 1) * 3 * E_;
+            G9_CK(hipMemcpy(xf, LV().streams_.p, (size_t) 3 * E_ * 4, hipMemcpyDeviceToHost));
+            set_live(slot_of(s, r));
+            G9_CK(hipMemcpyAsync(LV().streams_.p, xf, (size_t) 3 * E_ * 4, hipMemcpyHostToDevice, LV().st_));
         }
-        for (int r = 0; r < NG_; ++r) {
-            go_slot(slot_of(s, r));
-            layer(il);
-        }
+        set_live(slot_of(s, r));
+        layer(il);
     }
     nm_tr("head", -1);
-    nm_prof_mark(NM_HEAD, st_);
-    for (int r = 0; r < NG_; ++r) {   // the head: this rank's rows of the vocabulary
-        go_slot(slot_of(home_side(), r));
-        k_nm_read<<<1, 512, 0, st_>>>(streams_.as<float>(), Gl("hc_head_read.weight"), Gl("output_norm.weight"), xf_.as<float>(),
-                                      (nm_q8_1 *) xf8_.p, E_, c_.eps);
-        nm_dbg("result_norm", -1, xf_.as<float>(), E_);
+    nm_prof_mark(NM_HEAD, LV().st_);
+    set_live(slot_of(home_side(), r));
+    {   // the head: this rank's rows of the vocabulary
+        k_nm_read<<<1, 512, 0, LV().st_>>>(LV().streams_.as<float>(), Gl("hc_head_read.weight"), Gl("output_norm.weight"), LV().xf_.as<float>(),
+                                          (nm_q8_1 *) LV().xf8_.p, E_, c_.eps);
+        nm_dbg("result_norm", -1, LV().xf_.as<float>(), E_);
         const DevMat & W = lm();
         if (!nm_no_mv()) {
-            if (W.quant()) mv_q8(W, 0, xf8_.p, E_ / QK8, logits_.as<float>(), W.L.N, 1, st_);
-            else mv_f32(W, 0, xf_.as<float>(), E_, logits_.as<float>(), W.L.N, 1, st_);
+            if (W.quant()) mv_q8(W, 0, LV().xf8_.p, E_ / QK8, LV().logits_.as<float>(), W.L.N, 1, LV().st_);
+            else mv_f32(W, 0, LV().xf_.as<float>(), E_, LV().logits_.as<float>(), W.L.N, 1, LV().st_);
         }
-        G9_CK(hipMemcpyAsync(lpin_ + (size_t) r * W.L.N, logits_.p, (size_t) W.L.N * 4, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipMemcpyAsync(lpin_ + (size_t) r * W.L.N, LV().logits_.p, (size_t) W.L.N * 4, hipMemcpyDeviceToHost, LV().st_));
     }
-    nm_prof_mark(NM_HEAD, st_);
-    nm_prof_pass_done(st_);
-    if (nm_fts_on() && n_past_ == nm_fts_pos()) nm_fts_print();
-    for (auto & c : comms_) c->check();
+    nm_prof_mark(NM_HEAD, LV().st_);
+    nm_prof_pass_done(LV().st_);
 }
 
 const float * Nemochonk::decode(int32_t token) {
     pass(token);
     if ((n_past_ & 15) == 0) {   // the fused expert kernel's watchdog: a timed-out barrier means the grid was not resident
-        const size_t bi = (size_t) (std::find(reg_.begin(), reg_.end(), &bar_) - reg_.begin());
         for (int si = 0; si < (int) slots_.size(); ++si) {
-            const unsigned * p = bi < reg_.size() ? slots_[si].reg[bi].as<unsigned>() : nullptr;
+            const unsigned * p = live_[si].bar_.as<unsigned>();
             if (!p) continue;
             int e = 0;
             G9_CK(hipSetDevice(slots_[si].dev));
             G9_CK(hipMemcpy(&e, p + 1, sizeof e, hipMemcpyDeviceToHost));
             if (e) throw std::runtime_error("nemochonk: the fused expert kernel's grid barrier timed out (the grid was not resident)");
         }
-        G9_CK(hipSetDevice(dev_));
+        G9_CK(hipSetDevice(slots_[0].dev));
     }
     ++n_past_;
-    return logits_.as<float>();   // a pair splits the vocabulary: logits_to_host has the whole row
+    return LV().logits_.as<float>();   // a pair splits the vocabulary: logits_to_host has the whole row
 }
 
 void Nemochonk::logits_to_host(float * out) const {
     for (int r = 0; r < NG_; ++r) {   // the home side's ranks wrote the logits: their streams
-        const NmSlot & T = slots_[slot_of(home_side(), r)];
-        if (T.st) { G9_CK(hipSetDevice(T.dev)); G9_CK(hipStreamSynchronize(T.st)); }
+        const int si = slot_of(home_side(), r);
+        G9_CK(hipSetDevice(live_[si].dev_));
+        G9_CK(hipStreamSynchronize(live_[si].st_));
     }
-    G9_CK(hipStreamSynchronize(st_));
     memcpy(out, lpin_, (size_t) c_.n_vocab * 4);
 }
 

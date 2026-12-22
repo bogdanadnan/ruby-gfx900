@@ -8,8 +8,11 @@
 // token past idx_topk positions is refused.
 #pragma once
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "config.h"
 #include "gguf_file.h"
@@ -26,92 +29,24 @@ bool nemochonk_is_mat(const TensorInfo & t);   // the tensors Nemochonk uploads 
 
 struct NmComm;
 
-// one card: its share of the weights, its stream, its scratch and its state
+// one card: its share of the weights and its state
 struct NmSlot {
     int dev = 0, side = 0, rank = 0;
-    hipStream_t st = nullptr;
     Weights w;
-    std::vector<DevBuf> reg;                    // its scratch (the current slot's live in the engine's members)
     std::vector<DevBuf> gv;                     // its GDP vectors: a layer's conv, alpha, beta, dt, a, norm (6 a layer)
     std::vector<DevBuf> kvk, kvv, ssm, convs;   // per layer of its side
     std::vector<DevBuf> rt;                     // per layer: this rank's router rows as v4 BF16 (G4; G9_NM_RB16=0: none)
     DevBuf tsb;                                 // G16 (G9_NM_FTS): k_nm_ffn's per-phase wall clocks, 64 x 16 a layer
     NmComm * comm = nullptr;                    // the pair's all-reduce (nullptr: a one card side)
-    float * pin = nullptr;
-    hipEvent_t pin_ev = nullptr;
 };
 
-class Nemochonk {
-public:
-    Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const NemochonkOptions & o);
-    ~Nemochonk();
-    const NemochonkConfig & cfg() const { return c_; }
-    int n_vocab() const { return c_.n_vocab; }
-    int n_ctx() const { return o_.n_ctx; }
-    int n_past() const { return n_past_; }
-    hipStream_t stream() const { return st_; }
-    void reset();                            // empty sequence: zero the recurrent state, n_past 0
-    // one token at n_past; returns device logits (a pair's head splits the vocabulary: use logits_to_host), n_past + 1
-    const float * decode(int32_t token);
-    void logits_to_host(float * out) const;  // n_vocab floats, synchronous
-
-private:
-    void pass(int32_t token);
-    void layer(int il);
-    bool run_attn(int il);
-    bool run_gdp(int il);
-    bool run_ffn(int il);
-    bool run_moe(int il);            // true: the fused kernel also wrote the hyper-connection streams (hc_ffn_*)
-    bool mffn_ok(int il) const;      // the fused MoE kernel (k_nm_ffn) applies to this layer
-    bool run_moe_fused(int il);
-    void nm_fts_print();             // G16: print k_nm_ffn's phase ticks of the profiled token
-    bool mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true,
-            const char * hc_mix = nullptr, const char * hc_wr = nullptr);
-    // the mixer's output projection (a column cut of the pair) + its sum + the hyper-connection write in one launch
-    bool mv_wo_hc(int il, const char * name, const float * x, void * xq, const char * hc_mix, const char * hc_wr);
-    unsigned nm_fseq2(int il);
-    void read_hc(int il, const char * hc, const char * norm, float * out, void * outq);
-    void write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2 = nullptr);
-    void go_slot(int si);
-    int slot_of(int side, int rank) const { return side * NG_ + rank; }
-    int cur_slot() const { return slot_of(side_, rank_); }
-    NmSlot & S() { return slots_[cur_slot()]; }
-    const NmSlot & S() const { return slots_[cur_slot()]; }
-    int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
-    int home_side() const { return nside_ - 1; }
-    const Weights & Wof(int il) const { return slots_[slot_of(side_of_layer(il), rank_)].w; }
-    const DevMat & M(int il, const char * n) const { return Wof(il).mat("blk." + std::to_string(il) + "." + n); }
-    const float * V(int il, const char * n) const { return Wof(il).vec("blk." + std::to_string(il) + "." + n); }
-    const float * GV(int il, int k) const { return slots_[cur_slot()].gv[(size_t) il * 6 + k].as<float>(); }
-    const DevMat & lm() const { return slots_[cur_slot()].w.mat("output.weight"); }
-    const float * Gl(const char * n) const { return slots_[cur_slot()].w.vec(n); }   // a global vector (the head's)
-    int conv_dim_r() const { return HR_ * DL_ * (1 + SR_) + SR_ * HR_ * VG_; }      // the conv channels a rank runs
-
-    const GGUFFile & f_;
-    NemochonkConfig c_;
-    NemochonkOptions o_;
-    const TensorInfo * emb_ = nullptr;
-    hipStream_t st_ = nullptr;
+// a slot's live state (one a rank: rank 0's thread and rank 1's each have their own, so both enqueue at once)
+struct NmLive {
     int dev_ = 0, side_ = 0, rank_ = 0;
-    int n_past_ = 0;
-    int E_ = 0, Hq_ = 0, HD_ = 0, G_ = 0, VG_ = 0, SR_ = 0, DL_ = 0, FD_ = 0;   // embd, q heads, head dim, groups, v head, steps, state, ff
-    int HQR_ = 0, HR_ = 0;                  // the q heads / ssm groups one rank runs
-    int NG_ = 1, nside_ = 0;                // cards a side, sides
-    bool paired_ = false;                   // a side is a pair: the row split
-    std::vector<int> cuts_;
-    std::vector<NmSlot> slots_;
-    std::vector<std::unique_ptr<NmComm>> comms_;
-    std::vector<unsigned> bar_next_;        // the fused expert kernel's barrier target, one a slot
-    int ffn_g_ = 0;                          // the fused MoE kernel's grid: the least CU count of the slots
-    uint32_t fseq_ = 0;                      // the fused MoE kernel's exchange sequence of the current layer
-    int fseq_il_ = -1, fseq_tok_ = -1;       // the (layer, position) fseq_ was taken for (both ranks share it)
-    uint32_t fseq2_ = 0;                    // the mixer's output-projection exchange sequence, the same way
-    int fseq2_il_ = -1, fseq2_tok_ = -1;
-    std::vector<DevBuf *> reg_;             // the current scratch, in NmSlot::reg's order
-    float * xfer_ = nullptr;                // the hop's pinned stage: (nside - 1) x 3 x E floats
-    float * lpin_ = nullptr;                // the logits' pinned stage (n_vocab floats)
-
-    // scratch on the current slot (copies per slot in NmSlot::reg)
+    hipStream_t st_ = nullptr;
+    float * pin_ = nullptr;                  // the embedding row's pinned stage (E floats)
+    hipEvent_t pin_ev_ = nullptr;
+    float * xfer_ = nullptr;                 // the hop's pinned stage: (nside - 1) x 3 x E floats
     DevBuf streams_;                         // [3][E]
     DevBuf xa_, xb_, aq8_, bq8_;             // read results (E floats) and their q8_1
     DevBuf out_;                             // a sub-block's output (E floats)
@@ -125,8 +60,75 @@ private:
     DevBuf moe_logits_, moe_ids_, moe_w_, bar_;
     DevBuf embd_d_;
     DevBuf xf_, xf8_, logits_;
-    float * pin_ = nullptr;
-    hipEvent_t pin_ev_ = nullptr;
+};
+
+class Nemochonk {
+public:
+    Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const NemochonkOptions & o);
+    ~Nemochonk();
+    const NemochonkConfig & cfg() const { return c_; }
+    int n_vocab() const { return c_.n_vocab; }
+    int n_ctx() const { return o_.n_ctx; }
+    int n_past() const { return n_past_; }
+    hipStream_t stream() const { return LV().st_; }
+    void reset();                            // empty sequence: zero the recurrent state, n_past 0
+    // one token at n_past; returns device logits (a pair's head splits the vocabulary: use logits_to_host), n_past + 1
+    const float * decode(int32_t token);
+    void logits_to_host(float * out) const;  // n_vocab floats, synchronous
+
+private:
+    NmLive & LV() const;                      // this thread's live state: its rank's current slot
+    void set_live(int si);
+    void pass(int32_t token);
+    void pass_rank(int32_t token, int r);    // one rank's walk (rank 0 on the caller's thread, rank 1 on a worker)
+    void nm_seq_alloc();                     // the pass's exchange sequences, the same for both ranks
+    void layer(int il);
+    bool run_attn(int il);
+    bool run_gdp(int il);
+    bool run_ffn(int il);
+    bool run_moe(int il);            // true: the fused kernel also wrote the hyper-connection streams (hc_ffn_*)
+    bool mffn_ok(int il) const;      // the fused MoE kernel (k_nm_ffn) applies to this layer
+    bool run_moe_fused(int il);
+    void nm_fts_print();             // G16: print k_nm_ffn's phase ticks of the profiled token
+    bool mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true,
+            const char * hc_mix = nullptr, const char * hc_wr = nullptr);
+    // the mixer's output projection (a column cut of the pair) + its sum + the hyper-connection write in one launch
+    bool mv_wo_hc(int il, const char * name, const float * x, void * xq, const char * hc_mix, const char * hc_wr);
+    void read_hc(int il, const char * hc, const char * norm, float * out, void * outq);
+    void write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2 = nullptr);
+    int slot_of(int side, int rank) const { return side * NG_ + rank; }
+    int cur_slot() const { return slot_of(LV().side_, LV().rank_); }
+    NmSlot & S() { return slots_[cur_slot()]; }
+    const NmSlot & S() const { return slots_[cur_slot()]; }
+    int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
+    int home_side() const { return nside_ - 1; }
+    const Weights & Wof(int il) const { return slots_[slot_of(side_of_layer(il), LV().rank_)].w; }
+    const DevMat & M(int il, const char * n) const { return Wof(il).mat("blk." + std::to_string(il) + "." + n); }
+    const float * V(int il, const char * n) const { return Wof(il).vec("blk." + std::to_string(il) + "." + n); }
+    const float * GV(int il, int k) const { return slots_[cur_slot()].gv[(size_t) il * 6 + k].as<float>(); }
+    const DevMat & lm() const { return slots_[cur_slot()].w.mat("output.weight"); }
+    const float * Gl(const char * n) const { return slots_[cur_slot()].w.vec(n); }   // a global vector (the head's)
+    int conv_dim_r() const { return HR_ * DL_ * (1 + SR_) + SR_ * HR_ * VG_; }      // the conv channels a rank runs
+
+    const GGUFFile & f_;
+    NemochonkConfig c_;
+    NemochonkOptions o_;
+    const TensorInfo * emb_ = nullptr;
+    int n_past_ = 0;
+    int E_ = 0, Hq_ = 0, HD_ = 0, G_ = 0, VG_ = 0, SR_ = 0, DL_ = 0, FD_ = 0;   // embd, q heads, head dim, groups, v head, steps, state, ff
+    int HQR_ = 0, HR_ = 0;                  // the q heads / ssm groups one rank runs
+    int NG_ = 1, nside_ = 0;                // cards a side, sides
+    bool paired_ = false;                   // a side is a pair: the row split
+    std::vector<int> cuts_;
+    std::vector<NmSlot> slots_;
+    std::vector<NmLive> live_;              // one a slot
+    std::vector<std::unique_ptr<NmComm>> comms_;
+    std::vector<unsigned> bar_next_;        // the fused expert kernel's barrier target, one a slot
+    std::vector<unsigned> fseq_, fseq2_;    // a layer's exchange sequences (the fused MoE kernel's, the mixer's)
+    std::exception_ptr werr_;               // rank 1's thread failed
+    int ffn_g_ = 0;                          // the fused MoE kernel's grid: the least CU count of the slots
+    float * lpin_ = nullptr;                // the logits' pinned stage (n_vocab floats)
+
 };
 
 } // namespace g9
