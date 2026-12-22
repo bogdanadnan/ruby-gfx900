@@ -1,6 +1,47 @@
 # Changelog
 
-Ruby 2.1: see the [release notes](https://github.com/G0ldd1/ruby-gfx906/releases) and the README.
+## 2.2.1
+
+- **Media security.** Ruby restricts FFmpeg and FFprobe input for uploads and files under `--video-dir`. Thanks to [Ranga-Prasath-22](https://github.com/ggml-org/llama.cpp/pull/35296) for the upstream buffer policy. Read the [security notice](docs/security-2.2.1.md). Video sent as a still image now returns HTTP 400 without leaving pipes or child processes behind.
+- **Image caching.** Adding or removing an image preserves the shared text prefix. Thanks to Nequrim for [#54](https://github.com/G0ldd1/ruby-gfx906/issues/54) and AIndoria for [#56](https://github.com/G0ldd1/ruby-gfx906/pull/56).
+- **Structured output.** Tool calls and `response_format` preserve exponent notation and long integers. Ruby bounds schema pattern compilation and rejects excessively nested Clef records.
+- **Qwen4.** Thanks to aberthondeleo for [#53](https://github.com/G0ldd1/ruby-gfx906/pull/53). Added the [six-task benchmark](bench/bench6.py), optional reply space with `G9_CTX_ROOM` and [opt-in kernels](docs/env.md#optional-qwen4-kernels). Q6 fusion remains disabled. Avoid combining R5 and R6 on Q5.
+- **Inkling.** AIndoria improved the residual mixer and attention bias reads and added cross-build logit checks in [#55](https://github.com/G0ldd1/ruby-gfx906/pull/55). All 102,429,696 values matched at eight slots across F16 and Q8 KV.
+- **Two GPUs.** Corrected DFlash2 row-split documentation and added a [disconnect test](tests/row_abort.py) for iskyun’s [#57](https://github.com/G0ldd1/ruby-gfx906/issues/57). The reported hang with built-in MTP remains open.
+
+## 2.2.0
+
+**Inkling 2 Mini.** [@AIndoria](https://github.com/AIndoria) shared work across active chat slots in the router, expert projections and top-k selection ([#40](https://github.com/G0ldd1/ruby-gfx906/pull/40)). Greedy replies matched solo runs at 2, 3, 4 and 8 slots over 64 tokens per slot.
+
+**Experimental models**
+
+- **[Flint 40B](models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+Ruby packs inputs for dense verification, writes small top-k results directly and combines the last row operations on Qwen4. Overall decode speeds stayed close to 2.1.3.
+
+**Tool calls.** Ruby tokenizes the rendered history together to avoid splitting a tool name differently
+when a client sends it back ([#48](https://github.com/G0ldd1/ruby-gfx906/issues/48), reported by @urani-dev).
+The parser accepts spaces before a closing tool tag, by @aberthondeleo
+([#43](https://github.com/G0ldd1/ruby-gfx906/pull/43)). Requests without `parallel_tool_calls` follow the
+template. The Qwen tool grammar checks required and duplicate arguments for tools with up to eight arguments.
+
+**Thinking.** @aberthondeleo added an optional thinking limit
+([#44](https://github.com/G0ldd1/ruby-gfx906/pull/44)). Ruby also reads Anthropic's `thinking.budget_tokens`
+when the limit is active. Qwen3.5 4B reserves room for structured JSON by default when thinking is on.
+[Settings](docs/clients.md#thinking-budgets)
+
+**Running several chats.** Qwen4 row split lets other slots run between prompt chunks. Qwen3.8-27B
+uses depth 3 with `--mtp auto` and its built-in head. [Qwen3.5 9B and 4B](models/qwen3.5/README.md)
+passed eight-slot tests at 8,192 tokens per slot with a 16 GiB software limit. Both passed image and video checks.
+
+[2.2.0 measurements and limits](bench/2.2.0.md) · [Release notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.2.0)
+
+## 2.1.3
+
+Faster Qwen4 prompt reading and row split, better handling of long requests and retries, pinned uploads
+and shared verification rows by @AIndoria, and live prefill gauges by @glock2how.
+[Full 2.1.3 notes](https://github.com/G0ldd1/ruby-gfx906/releases/tag/v2.1.3)
 
 ## 2.1.1
 

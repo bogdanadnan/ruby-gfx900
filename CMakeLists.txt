@@ -56,7 +56,7 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
 foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/gemm.hip src/core/model.cpp
-          src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip
+          src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip
           src/models/muse-glimmer/gl_w4.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
@@ -70,7 +70,7 @@ if (CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900" OR CMAKE_HIP_ARCHITECTURES STREQUA
 endif()
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
-target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/qwen3-embed src/models/muse-glimmer src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
+target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/models/muse-glimmer src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
@@ -118,6 +118,8 @@ function(g9_tool name)
 endfunction()
 
 g9_tool(g9-info)
+g9_tool(g9-clef-test)
+target_include_directories(g9-clef-test PRIVATE ${LCPP}/vendor)
 g9_tool(g9-loader-test)   # CPU only: crafted / truncated / corrupted GGUF headers, split parts, load checks (tests/lib.sh UNIT)
 g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
@@ -133,7 +135,9 @@ if (TARGET g9-lab)
 endif()
 g9_tool(g9-vkld g9text)   # image input quality gate vs llama.cpp (CPU reference)
 g9_tool(g9-video-test g9text)   # video layout + encoder rows vs llama.cpp mtmd (CPU)
+target_sources(g9core PRIVATE src/models/clef/clef.hip)
 g9_tool(g9-server g9text cpp-httplib)
+target_sources(g9-server PRIVATE tools/clef-server.cpp)
 if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
     target_link_libraries(g9-server PRIVATE vendor::hash)   # Muse Glimmer images: SHA-256 ids (stb_image comes with mtmd)
@@ -180,6 +184,10 @@ add_executable(g9-grammar-test EXCLUDE_FROM_ALL tools/g9-grammar-test.cpp src/te
 target_link_libraries(g9-grammar-test PRIVATE llama-common)
 target_include_directories(g9-grammar-test PRIVATE src/text)
 set_target_properties(g9-grammar-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(g9-flint-tools-test EXCLUDE_FROM_ALL tools/g9-flint-tools-test.cpp src/text/text.cpp)
+target_link_libraries(g9-flint-tools-test PRIVATE llama-common)
+target_include_directories(g9-flint-tools-test PRIVATE src/text)
+set_target_properties(g9-flint-tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON; built with the default target)
 #   test_glimmer_chat                  CPU only, no model file: the chat template, defer_loading cache, the reply parser
 #   test_dflash2 DRAFTER.gguf          CPU only (no HIP calls): the DFlash-2 drafter's manifest, TQ1 repack, shared kernel math

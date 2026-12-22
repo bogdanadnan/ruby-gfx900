@@ -39,6 +39,8 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "flint.h"
+#include "flint_spec.h"
 #include "text.h"
 #include "ckpt.h"
 #include "img_ident.h"
@@ -97,12 +99,16 @@ struct GenReq {
     std::shared_ptr<const common_chat_params> grammar;   // tools with tool_choice auto: its lazy tool-call grammar
     // Inkling, tool_choice required: a text block, or a second thinking block, opens a tool block instead
     int32_t ink_call = -1, ink_text = -1, ink_think = -1;   // <|content_invoke_tool_json|>, <|content_text|>, <|content_thinking|>
+    bool think_room = false, think_open = false;   // G9_THINK_ROOM: close the thinking early enough to leave room for the answer
+    int think_max = 0;           // the client's own thinking budget (0: none)
+    std::string think_msg;       // the sentence that closes the thinking (reasoning_budget_message, else G9_THINK_WRAP)
+    int32_t think_start = -1, think_end = -1;
     int sys_end = 0;             // --sys-checkpoint: prompt tokens of the system prompt and tools (0: none found)
     std::shared_ptr<std::atomic<bool>> gone;   // streaming: set once the client has left (KeepAlive)
 };
 
 // RFC 4648 base64 (padding optional, whitespace skipped); throws on other characters
-static std::string b64_decode(const std::string & s) {
+std::string b64_decode(const std::string & s) {
     std::string out;
     out.reserve(s.size() * 3 / 4);
     uint32_t acc = 0; int nb = 0;
@@ -287,6 +293,7 @@ static std::vector<int32_t> lookup_strip(const Text & tx, const std::vector<int3
 
 // One request: the HTTP thread that made it waits here and streams its text; the engine thread fills it in.
 struct Job {
+    std::unique_ptr<Sampler> resume_sampler;
     std::vector<int32_t> T;
     LookupIndex alt;                // the prompt's numbered lines without their numbers (lookup_strip), for LookupCtl
     const std::chrono::steady_clock::time_point t_in = std::chrono::steady_clock::now();
@@ -299,6 +306,11 @@ struct Job {
     std::atomic<bool> cancel{false};
     GenOut out;
     std::string err;
+    // G9_THINK_ROOM: the reply so far, and what the first part measured once the thinking was closed and the job continued
+    std::vector<int32_t> ids;
+    int think_budget = 0, n_think = 0, gen0 = 0, n_prompt0 = 0, n_reused0 = 0;
+    bool in_think = false, wrap = false;
+    double t_prompt0 = 0, t_gen0 = 0;
 };
 
 // Where a step of the engine thread that took too long spent its time (G9_SLOW_MS, default 250; 0: off). One log line:
@@ -629,28 +641,63 @@ private:
             m_->row_to_host(row, lg.data());
             out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), t, j.r.logprobs));
         }
+        const size_t before_piece = out.text.size();
         out.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
         ++out.n_gen;
         const int lsi = (int) (&S - S_.data());
         if (lsi >= 0 && lsi < (int) S_.size()) live_[lsi].n_decoded.store(out.n_gen, std::memory_order_relaxed);
-        for (auto & s : j.r.stop) {
-            const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-            const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-            if (p != std::string::npos) { out.text.resize(p); out.finish = "stop"; out.stop_word = s; S.done = true; return false; }
+        if (trim_new_stop(out.text, before_piece, j.r.stop, out.stop_word)) {
+            out.finish = "stop"; S.done = true; return false;
         }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; }
+        if (j.think_budget > 0) {
+            j.ids.push_back(t);
+            if (t == j.r.think_end) j.in_think = false;
+            else if (t == j.r.think_start) j.in_think = true;
+            else if (j.in_think) ++j.n_think;
+            if (!S.done && j.in_think && j.n_think >= j.think_budget && utf8_ok(out.text) == out.text.size()) { j.wrap = true; S.done = true; }
+        }
         // hold back a possible stop-string start and an unfinished UTF-8 character
         const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);
         return !S.done;
     }
 
+    // the thinking reached its budget: the reply so far and a closing sentence with </think> join the prompt, and the job goes
+    // back to the front of the queue; its slot holds all but the last token, so it answers at once. false: no room left
+    bool wrap_think(int s) {
+        Slot & S = S_[s];
+        std::shared_ptr<Job> jp = S.job;
+        Job & j = *jp;
+        GenOut & o = j.out;
+        j.wrap = false; j.think_budget = 0;
+        std::vector<int32_t> w = tx->tokenize("\n\n" + j.r.think_msg + "\n", false, false);
+        for (int32_t t : tx->tokenize("</think>\n\n", false, true)) w.push_back(t);
+        if (S.max_new - o.n_gen - (int) w.size() < 1 || (int) (j.T.size() + j.ids.size() + w.size()) + 9 > n_ctx_) return false;
+        fprintf(stderr, "g9-server: slot %d: thinking closed at %d tokens, %d left for the answer\n", s, j.n_think, S.max_new - o.n_gen - (int) w.size());
+        j.n_prompt0 = o.n_prompt; j.n_reused0 = o.n_reused; j.t_prompt0 = o.t_prompt;
+        j.t_gen0 = std::chrono::duration<double>(clk::now() - S.t1).count();
+        for (int32_t t : w) o.text += tx->piece(t, std::binary_search(j.r.keep.begin(), j.r.keep.end(), t));
+        o.n_gen += (int) w.size();
+        j.gen0 = o.n_gen;
+        for (int32_t t : w) S.smp->accept(t);
+        j.resume_sampler = std::move(S.smp);
+        S.job.reset();
+        S.used = ++tick_;
+        std::lock_guard<std::mutex> lk(qm_);
+        j.T.insert(j.T.end(), j.ids.begin(), j.ids.end());
+        j.T.insert(j.T.end(), w.begin(), w.end());
+        q_.push_front(jp);
+        return true;
+    }
+
     void finish(int s) {
         Slot & S = S_[s];
+        if (S.job->wrap) { if (wrap_think(s)) return; S.job->out.finish = "length"; }
         Job & j = *S.job;
-        j.out.t_gen = std::chrono::duration<double>(clk::now() - S.t1).count();
+        j.out.t_gen = j.t_gen0 + std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
-        const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt);
+        const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt - j.t_gen0);
         fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
                 s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
@@ -721,7 +768,14 @@ private:
         out.n_prompt = N;
         gone_check(s);   // before anything of the slot changes
         S.kept = 0;
-        S.max_new = std::min(j.r.max_tokens, n_ctx_ - N - 8);
+        S.max_new = j.gen0 + std::min(j.r.max_tokens - j.gen0, n_ctx_ - N - 8);
+        if (j.gen0) out.n_prompt = j.n_prompt0;
+        else if (j.r.think_room && j.r.think_end >= 0 && j.r.logprobs < 0) {
+            // Reserve half of short replies for closing and answering. Leave tiny caps alone.
+            j.think_budget = S.max_new >= 128 ? S.max_new - std::min(std::max(512, S.max_new / 4), S.max_new / 2) : 0;
+            if (j.r.think_max > 0) j.think_budget = j.think_budget ? std::min(j.think_budget, j.r.think_max) : j.r.think_max;
+            j.in_think = j.r.think_open; j.n_think = 0; j.ids.clear();
+        }
         S.maxstop = 0;
         for (auto & x : j.r.stop) S.maxstop = std::max(S.maxstop, x.size());
         S.done = false;
@@ -786,7 +840,7 @@ private:
             S.cur.assign(T.begin(), T.begin() + rr);
             L = rr;
         }
-        out.n_reused = (int) L;
+        out.n_reused = j.gen0 ? j.n_reused0 : (int) L;
         if (ckpt_drop_past()) S.ck->drop_after(L);   // after archive() took what chat resume keeps of them
         S.dirty = true;   // until the prompt is read
         auto & ls = live_[s];
@@ -854,7 +908,7 @@ private:
         G9_CK(hipStreamSynchronize(st));   // the stream is non-blocking: the prefill is done here, not just queued (prompt ms / decode tok/s)
         mark_pf(N);
         S.t1 = clk::now();
-        out.t_prompt = std::chrono::duration<double>(S.t1 - t0).count();
+        out.t_prompt = j.t_prompt0 + std::chrono::duration<double>(S.t1 - t0).count();
         return row;
     }
     // ---- the first token, from its logits row
@@ -866,8 +920,11 @@ private:
         m.use_slot(s);
         // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
         S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
-        S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
-        if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
+        if (j.resume_sampler) S.smp = std::move(j.resume_sampler);
+        else {
+            S.smp = std::make_unique<Sampler>(j.r.sp, m.n_vocab());
+            if (j.r.grammar) S.smp->set_tool_grammar(*tx, *j.r.grammar);
+        }
         S.bl_ok = mtp_d_ > 0;
         S.ctl = SpecCtl();
         S.copy = CopyCtl::Reply();
@@ -2076,6 +2133,7 @@ public:
                 smp.accept(y);
                 if (tx->is_eog(y)) { out.finish = "stop"; break; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+                const size_t before_piece = out.text.size();
                 out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
                 ++out.n_gen;
                 bool stopped = false;
@@ -2084,14 +2142,7 @@ public:
                 static const std::string TXB = "<|content_text|>";
                 const size_t tb = out.text.rfind("<|content_");
                 const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-                for (auto & s : r.stop) {
-                    const bool ctl = s.compare(0, 2, "<|") == 0;
-                    if (!ctl && !in_text) continue;
-                    size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-                    if (!ctl) from = std::max(from, tb + TXB.size());
-                    const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; stopped = true; break; }
-                }
+                stopped = trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos);
                 if (stopped) { out.finish = "stop"; break; }
                 if (out.n_gen >= max_new) break;
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
@@ -2137,6 +2188,272 @@ private:
     void ck_save(const std::vector<int32_t> & p, const std::vector<ImgKey> & req) { ck_->save(p, m_->stream(), img_ident(req, p.size())); }
     int n_ctx_;
     int dev_ = 0;   // the card (G9_INK_CARDS, ink_card)
+    std::mutex mu_;
+};
+
+// Flint (arch "flint"): one sequence, InkEngine's way without images or the greedy chain. Prefix reuse, else the longest
+// checkpoint (the sliding-window rings, Flint::state_regions) within the prefix the request shares with the state; the
+// full-attention rows below it are the state's own. Tokens and stop strings as Engine::emit (the template's preserved
+// control tokens printed into the reply).
+class FlintEngine : public GenEngine {
+public:
+    FlintEngine(const std::string & path, int n_ctx, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+        tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(dev));
+        f_.open(path);
+        mc_ = load_config(f_);
+        FlintOptions o; o.n_ctx = n_ctx; o.swa_keep = flint_swa_keep();
+        if (getenv("G9_FLINT_UB")) o.n_ubatch = atoi(getenv("G9_FLINT_UB"));
+        fs_.init(FLINT_SPEC_DEFAULT);   // G9_FLINT_SPEC: drafts copied from the context a cycle at most (0: off), flint_spec.h
+        fs_.dmax = std::max(0, std::min(fs_.dmax, o.n_ubatch - 1));
+        if (fs_.dmax > 0) o.spec_rows = fs_.dmax + 1;
+        m_ = std::make_unique<Flint>(f_, mc_.flint, o);
+        if (fs_.dmax > 0) fprintf(stderr, "g9-server: Flint: drafts copied from the context, up to %d a step (G9_FLINT_SPEC=0: off)\n", fs_.dmax);
+        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), flint_ckpt_vram(), ckpt_host_bytes());
+        warmup();
+    }
+    // VRAM checkpoints (G9_FLINT_CKPT_VRAM, default 0: host RAM only; a ring set is ~400 MB with the default keep)
+    static int flint_ckpt_vram() { return getenv("G9_FLINT_CKPT_VRAM") ? std::max(0, atoi(getenv("G9_FLINT_CKPT_VRAM"))) : 0; }
+    // G9_FLINT_SWA_KEEP (default 4096): extra sliding-window ring rows (~0.29 GB), so a new request that shares all but
+    // the last n_ubatch + keep tokens of the state (a reply's reasoning left out of the history, an edited last
+    // message) goes back without a checkpoint
+    static int flint_swa_keep() { return getenv("G9_FLINT_SWA_KEEP") ? std::max(0, atoi(getenv("G9_FLINT_SWA_KEEP"))) : 4096; }
+    // G9_WARMUP (default 1): one ubatch + 160 tokens and a decode step at load (the kernels' code objects load lazily:
+    // the first prefill paid ~0.9 s), then reset
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Flint & m = *m_;
+        const int n = std::min(m.n_ubatch() + 160, n_ctx_ - 64);
+        if (n < 2) return;
+        std::vector<int32_t> w(n);
+        for (int i = 0; i < n; ++i) w[i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        m.reset();
+        for (int a = 0; a < n - 1;) { const int k = std::min(m.n_ubatch(), n - 1 - a); m.forward(&w[a], k, false); a += k; }
+        m.forward(&w[n - 1], 1, false);
+        std::vector<float> lg(m.n_vocab());
+        m.logits_to_host(lg.data());
+        m.decode(w[0]);
+        m.logits_to_host(lg.data());
+        if (fs_.dmax > 0 && n >= fs_.dmax + 2) { m.forward(&w[1], fs_.dmax + 1, true); m.logits_to_host(lg.data(), fs_.dmax); }   // a verify's kernels
+        G9_CK(hipStreamSynchronize(m.stream()));
+        m.reset();
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return mc_.flint.n_embd; }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (!r.imgs.empty()) throw std::runtime_error("Flint takes text only");
+        std::lock_guard<std::mutex> lk(mu_);
+        if (dev_) G9_CK(hipSetDevice(dev_));
+        Flint & m = *m_;
+        GenOut out;
+        const int N = (int) T.size();
+        out.n_prompt = N;
+        auto t0 = clk::now();
+        size_t L = 0;
+        while (L < cur_.size() && L < T.size() && cur_[L] == T[L]) ++L;
+        L = std::min<size_t>(L, N - 1);   // at least the last prompt token is read (its logits)
+        if (L > 0 && L < cur_.size() && m.n_past() == (int) cur_.size() && (int) L >= m.rewind_min()) {
+            m.set_n_past((int) L);   // the rings still hold the window before L: back without a checkpoint
+            cur_.resize(L);
+        }
+        if (L < cur_.size() || m.n_past() != (int) cur_.size()) {
+            const std::vector<int32_t> pre(T.begin(), T.begin() + L);
+            size_t rr = ck_->restore_longest(pre, m.stream(), [](const std::vector<int32_t> &, const std::string &) { return true; });
+            if (rr == 0) m.reset();
+            m.set_restored((int) rr);
+            cur_.assign(T.begin(), T.begin() + rr);
+            L = rr;
+        }
+        if (ckpt_drop_past()) ck_->drop_after(L);
+        out.n_reused = (int) L;
+        try {
+            auto feed = [&](int a, int e) {
+                while (a < e) {
+                    const int n = std::min(m.n_ubatch(), e - a);
+                    m.forward(&T[a], n, false);
+                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                    a += n;
+                    if (a < N && ink_gone() && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
+                }
+            };
+            if (edit_checkpoint) {
+                ck_->prefill(T, (int) L, m.stream(), feed, [] {}, [](size_t) { return std::string(); });
+            } else if ((int) L < N - 1) {
+                feed((int) L, N - 1);
+                ck_->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream(), "");
+            }
+            feed(std::max((int) L, N - 1), N);
+            Sampler smp(r.sp, m.n_vocab());
+            if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
+            std::vector<float> lg(m.n_vocab());
+            m.logits_to_host(lg.data());
+            auto t1 = clk::now();
+            out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
+            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            size_t maxstop = 0;
+            for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
+            out.finish = "length";
+            // G9_THINK_ROOM (default on): the thinking closes at three quarters of max_tokens (at least 512 tokens left for
+            // the answer; a cap under 1024 is left as it is) or at the client's thinking budget, with a closing sentence and
+            // </think> read at once, so a reply that keeps thinking (a loop) still ends with an answer
+            int think_budget = 0, n_think = 0;
+            bool in_think = false, wrap_now = false;
+            std::vector<int32_t> wrap_toks;
+            if (r.think_room && r.think_end >= 0 && r.logprobs < 0) {
+                think_budget = max_new >= 1024 ? max_new - std::min(std::max(512, max_new / 4), max_new / 2) : 0;
+                if (r.think_max > 0) think_budget = think_budget ? std::min(think_budget, r.think_max) : r.think_max;
+                in_think = r.think_open;
+                if (think_budget > 0) {   // as the slots do: the sentence as plain text, then </think>
+                    wrap_toks = tx->tokenize("\n\n" + r.think_msg + "\n", false, false);
+                    // Flint's template puts the answer right after </think> (Qwen's puts "\n\n"): nothing more, or the
+                    // reply would start with a blank text (beside a tool call too)
+                    for (int32_t t : tx->tokenize("</think>", false, true)) wrap_toks.push_back(t);
+                }
+            }
+            // the sampler's token for a logits row (the tool grammar's pick when it refuses the plain one)
+            auto pick = [&]() {
+                int32_t y = smp.sample(lg.data());
+                if (!smp.allowed(y)) {
+                    int32_t ki[64]; float kv[64];
+                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
+                    if (n) y = smp.sample_topk(ki, kv, n);
+                }
+                return y;
+            };
+            // the reply takes token y (picked on lg): false when it ends there (out.finish set)
+            auto emit = [&](int32_t y) {
+                smp.accept(y);
+                fs_.tok(y);
+                if (tx->is_eog(y)) { out.finish = "stop"; return false; }
+                if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+                out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
+                ++out.n_gen;
+                for (auto & s : r.stop) {
+                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+                    const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
+                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; return false; }
+                }
+                if (out.n_gen >= max_new) return false;
+                if (think_budget > 0) {
+                    if (y == r.think_end) in_think = false;
+                    else if (y == r.think_start) in_think = true;
+                    else if (in_think) ++n_think;
+                    if (in_think && n_think >= think_budget && utf8_ok(out.text) == out.text.size()) wrap_now = true;
+                }
+                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
+                return true;
+            };
+            // speculative (fs_.dmax > 0): the pending token and the drafts copied from the context (flint_spec.h) in one
+            // forward; each row's pick is taken as one token a step would, while it is the next draft. Same text.
+            int32_t y = max_new > 0 ? pick() : 0;
+            // the thinking reached its budget (wrap_now): the tokens not yet in the cache (pre), the closing sentence and
+            // </think> in one forward, then the answer's first token. false: no room left, the reply goes on as it was
+            auto close_think = [&](const int32_t * pre, int npre) {
+                wrap_now = false;
+                const int k = (int) wrap_toks.size();
+                if (k == 0 || max_new - out.n_gen - k < 1) { think_budget = 0; return false; }
+                fprintf(stderr, "g9-server: Flint: thinking closed at %d tokens, %d left for the answer\n", n_think, max_new - out.n_gen - k);
+                think_budget = 0; in_think = false;
+                // the pending token first, as a decode step: the cache is then the one a draft's verify row leaves (the same
+                // arithmetic), so the text is the same with and without drafts
+                for (int i = 0; i < npre; ++i) { m.decode(pre[i]); cur_.push_back(pre[i]); }
+                const std::vector<int32_t> & v = wrap_toks;
+                for (int32_t t : wrap_toks) {
+                    smp.accept(t);
+                    fs_.tok(t);
+                    out.text += tx->piece(t, std::binary_search(r.keep.begin(), r.keep.end(), t));
+                    ++out.n_gen;
+                }
+                for (int a = 0; a < (int) v.size();) { const int n = std::min(m.n_ubatch(), (int) v.size() - a); m.forward(&v[a], n, false); a += n; }
+                cur_.insert(cur_.end(), v.begin(), v.end());
+                m.logits_to_host(lg.data());
+                y = pick();
+                return true;
+            };
+            long spec_drafts = 0, spec_kept = 0;
+            fs_.begin();
+            for (bool more = max_new > 0; more;) {
+                if (!emit(y)) break;
+                if (wrap_now && close_think(&y, 1)) continue;
+                int32_t dr[8], rows[8];
+                int nd = 0;
+                if (fs_.dmax > 0) {
+                    cur_.push_back(y);   // the text so far for the lookup (the pending token's cache row comes below)
+                    nd = fs_.choose(dr, std::min({fs_.find(cur_.data(), (int) cur_.size(), dr), max_new - out.n_gen, m.verify_rows(fs_.dmax + 1) - 1}));
+                    cur_.pop_back();
+                }
+                const auto ta = clk::now();
+                if (nd <= 0) {
+                    m.decode(y);
+                    cur_.push_back(y);
+                    m.logits_to_host(lg.data());
+                    y = pick();
+                    if (fs_.dmax > 0) fs_.time(0, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                    continue;
+                }
+                rows[0] = y;
+                std::copy(dr, dr + nd, rows + 1);
+                const int p0 = m.n_past();
+                m.forward(rows, nd + 1, true);
+                int j = 0;
+                for (;;) {
+                    m.logits_to_host(lg.data(), j);
+                    const int32_t u = pick();
+                    if (j < nd && u == dr[j]) {   // the draft is the sampler's own pick
+                        ++j;
+                        if (!emit(u)) { more = false; break; }
+                        if (wrap_now) break;
+                        continue;
+                    }
+                    y = u;
+                    break;
+                }
+                cur_.insert(cur_.end(), rows, rows + j + 1);   // the cache keeps the pending token and the drafts taken
+                m.set_n_past(p0 + j + 1);
+                spec_drafts += nd; spec_kept += j;
+                fs_.seen(nd, j);
+                if (more && wrap_now) {   // on a draft: its row is in the cache; with no room left, the next token from its row
+                    if (!close_think(nullptr, 0)) { m.logits_to_host(lg.data(), j); y = pick(); }
+                    continue;
+                }
+                if (more) fs_.time(nd, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+            }
+            if (spec_drafts > 0) fprintf(stderr, "g9-server: Flint drafts %ld, kept %ld (%.0f %%)\n", spec_drafts, spec_kept, 100.0 * spec_kept / spec_drafts);
+            out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
+        } catch (const ReadGone &) {
+            if (m.n_past() == (int) cur_.size() && cur_.size() > L) {
+                ck_->save(cur_, m.stream(), "");
+                G9_CK(hipStreamSynchronize(m.stream()));
+                fprintf(stderr, "g9-server: the client left while its prompt was read: the %zu tokens read so far are kept\n", cur_.size());
+            } else { m.reset(); cur_.clear(); }
+            out.finish = "cancelled";
+            out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
+        } catch (...) {
+            m.reset(); cur_.clear();
+            throw;
+        }
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
+                out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        on_text(out.text, true);
+        return out;
+    }
+private:
+    GGUFFile f_;
+    ModelConfig mc_;
+    std::unique_ptr<Flint> m_;
+    FlintSpec fs_;
+    // G9_FLINT_SPEC default 7, the draft count chosen a step by expected tokens a ms (MI50 UD-Q4, greedy 400 tokens, same
+    // text: proofreading 122 -> 220 tok/s, rewrite 122 -> 134, story 132 -> 132; proofreading at depth 8K 110 -> 167, 32K 93 -> 123)
+    static constexpr int FLINT_SPEC_DEFAULT = 7;
+    std::unique_ptr<CheckpointStore> ck_;
+    std::vector<int32_t> cur_;   // the tokens the state holds
+    int n_ctx_;
+    int dev_ = 0;
     std::mutex mu_;
 };
 
@@ -2267,20 +2584,14 @@ private:
         if (j.cancel || j.gone()) { j.cancel = true; out.finish = "cancelled"; S.done = true; return false; }
         if (tx->is_eog(y)) { out.finish = "stop"; S.done = true; return false; }
         if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+        const size_t before_piece = out.text.size();
         out.text += tx->piece(y, true);   // Inkling's reply blocks are control tokens (Text::inkling_parse)
         ++out.n_gen;
         // a request's stop string ends the reply in a text block only; the template's own stops ("<|...") anywhere
         static const std::string TXB = "<|content_text|>";
         const size_t tb = out.text.rfind("<|content_");
         const bool in_text = tb != std::string::npos && out.text.compare(tb, TXB.size(), TXB) == 0;
-        for (auto & s : r.stop) {
-            const bool ctl = s.compare(0, 2, "<|") == 0;
-            if (!ctl && !in_text) continue;
-            size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
-            if (!ctl) from = std::max(from, tb + TXB.size());
-            const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-            if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; S.done = true; return false; }
-        }
+        if (trim_new_stop(out.text, before_piece, r.stop, out.stop_word, in_text ? tb + TXB.size() : std::string::npos)) { out.finish = "stop"; S.done = true; return false; }
         if (out.n_gen >= S.max_new) { out.finish = "length"; S.done = true; return false; }
         const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), S.maxstop ? S.maxstop - 1 : 0)));
         publish(j, out.text.substr(0, safe), false);
@@ -2630,7 +2941,9 @@ static int ink_card(const std::string & cards_arg) {
     return c[0];
 }
 
+int clef_main(int argc, char ** argv);
 int main(int argc, char ** argv) {
+    if (argc>1 && std::string(argv[1])=="--clef") return clef_main(argc,argv);
     std::string cards_arg = getenv("G9_CARDS") ? getenv("G9_CARDS") : "";   // --cards A,B
     g9diag::log_init();   // stderr unchanged; its last 200 lines kept for /v1/diag
     if (const char * e = getenv("G9_EDIT_CHECKPOINT")) edit_checkpoint = atoi(e) != 0;   // --edit-checkpoint also turns it on
@@ -2717,6 +3030,7 @@ int main(int argc, char ** argv) {
     if (alias.empty()) { alias = argv[1]; alias = alias.substr(alias.find_last_of('/') + 1); }
     // embedding / reranker models first: the chat model's fit check then sees the VRAM they hold
     try { rag.load(); } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
+    bool small_schema_room = false;
     Arch arch = Arch::QWEN35;
     std::vector<int> cards;
     int ink_dev = 0;   // Inkling's card (ink_card)
@@ -2726,7 +3040,8 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
+        small_schema_room = arch == Arch::QWEN35 && !mc.qwen.moe && mc.qwen.n_embd == 2560 && mc.qwen.n_layer == 32;
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::FLINT) throw std::runtime_error("unsupported architecture");
         if (arch == Arch::GLIMMER) {
             if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
             n_slots = 1;
@@ -2749,6 +3064,18 @@ int main(int argc, char ** argv) {
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
             n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1]);
             mtp_d = dflash_path.empty() ? 0 : dfl_n_max;   // the log line's "mtp": DFlash-2 drafts a cycle
+        }
+        if (arch == Arch::FLINT) {
+            ink_dev = ink_card(cards_arg);
+            if (ink_dev) G9_CK(hipSetDevice(ink_dev));
+            if (n_slots > 1) fprintf(stderr, "g9-server: Flint: one slot\n");
+            n_slots = 1;
+            if (mtp_d > 0) fprintf(stderr, "g9-server: no MTP head: --mtp off\n");
+            mtp_d = 0;
+            if (kv_q8) fprintf(stderr, "g9-server: Flint: f16 KV cache only (--kv q8_0 ignored)\n");
+            kv_q8 = false;
+            n_ctx = fit_ctx(fit_flint(ff, mc.flint, getenv("G9_FLINT_UB") ? atoi(getenv("G9_FLINT_UB")) : FlintOptions().n_ubatch,
+                                      FlintEngine::flint_ckpt_vram(), FlintEngine::flint_swa_keep()), n_ctx, ctx_given, 1, argv[1]);
         }
         if (arch == Arch::INKLING) {
             ink_dev = ink_card(cards_arg);
@@ -2815,6 +3142,7 @@ int main(int argc, char ** argv) {
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
+        else if (arch == Arch::FLINT) engp = std::make_unique<FlintEngine>(argv[1], n_ctx, ink_dev);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -2844,11 +3172,10 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : "qwen35", kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::FLINT ? "flint" : "qwen35";
+    g9diag::Diag diag({argv[1], alias, arch_name, kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
-
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : "qwen35";
     const int64_t model_bytes = file_size(argv[1]);
     std::string digest;   // Ollama lists a sha256 digest: a stable stand-in from the path and size (no hashing of GBs)
     {
@@ -3161,7 +3488,13 @@ int main(int argc, char ** argv) {
         in.messages = common_chat_msgs_parse_oaicompat(common_json::parse(msgs.dump()));
         if (body.contains("tools") && !body["tools"].is_null()) in.tools = common_chat_tools_parse_oaicompat(common_json::parse(body["tools"].dump()));
         if (body.contains("tool_choice") && body["tool_choice"].is_string()) in.tool_choice = common_chat_tool_choice_parse_oaicompat(body["tool_choice"].get<std::string>());
-        in.parallel_tool_calls = body.value("parallel_tool_calls", false);
+        // parallel_tool_calls left out: what the template supports (the OpenAI default is true, and the Anthropic path
+        // sends true unless disable_parallel_tool_use). 2.1.3 took false, so a request without the field got a grammar
+        // that allows one call a turn. G9_PARALLEL_DEFAULT=0: false, as before
+        static const bool par_tmpl = !getenv("G9_PARALLEL_DEFAULT") || atoi(getenv("G9_PARALLEL_DEFAULT")) != 0;
+        const bool par_def = par_tmpl && common_chat_templates_get_caps(tx.templates()).value("supports_parallel_tool_calls", false);
+        in.parallel_tool_calls = body.contains("parallel_tool_calls") && !body["parallel_tool_calls"].is_null()
+                                     ? body["parallel_tool_calls"].get<bool>() : par_def;
         in.add_generation_prompt = true;
         in.use_jinja = true;
         in.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
@@ -3311,6 +3644,21 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (%s encoder), %zu prompt tokens, encode %.1f ms\n",
                     images.size(), images.size() == 1 ? "" : "s", hits, ems, vis->encoder_backend(), p.toks.size(), encode_ms);
         }
+        static const bool think_room = getenv("G9_THINK_ROOM") && atoi(getenv("G9_THINK_ROOM")) != 0;
+        // 4B can spend the whole response on reasoning before its JSON grammar starts.
+        // Keep explicit G9_THINK_ROOM=0 and all unstructured requests unchanged.
+        const bool reserve_json = small_schema_room && !getenv("G9_THINK_ROOM") && !schema.is_null() && in.enable_thinking;
+        if ((think_room || reserve_json) && !ink_chat) {
+            auto one = [&](const char * t) { const auto v = tx.tokenize(t, false, true); return v.size() == 1 ? v[0] : -1; };
+            g.think_room = true;
+            static const std::string msg = getenv("G9_THINK_WRAP") && *getenv("G9_THINK_WRAP") ? getenv("G9_THINK_WRAP") : "I have thought about this long enough; time to give my answer.";
+            g.think_msg = body.contains("reasoning_budget_message") && body["reasoning_budget_message"].is_string() && body["reasoning_budget_message"].get<std::string>().size() <= 2000 ? body["reasoning_budget_message"].get<std::string>() : msg;
+            g.think_start = one("<think>"); g.think_end = one("</think>");
+            const size_t a = cp.generation_prompt.rfind("<think>"), b = cp.generation_prompt.rfind("</think>");
+            g.think_open = a != std::string::npos && (b == std::string::npos || b < a);
+            for (const char * k : {"reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens"})
+                if (body.contains(k) && body[k].is_number_integer() && body[k].get<int64_t>() > 0) { g.think_max = (int) std::min<int64_t>(body[k].get<int64_t>(), 1 << 30); break; }
+        }
         p.stream = body.value("stream", false);
         sampler_from(body, g);
         for (auto & s : cp.additional_stops) g.stop.push_back(s);
@@ -3344,10 +3692,19 @@ int main(int argc, char ** argv) {
     // "compact the chat" and do not retry. 2.1.2 found it in the engine: a 500 (streams: a 200, then an error event),
     // which agents retry as a server fault. 0: as 2.1.2. The engine's own limit: the prompt and 8 tokens.
     static const bool ctx_400 = !getenv("G9_CTX_400") || atoi(getenv("G9_CTX_400")) != 0;
-    auto too_long = [&](const Prep & p) { return ctx_400 && (int) p.toks.size() + 8 > n_ctx; };
+    // G9_CTX_ROOM=N (default 0: off): with G9_CTX_400, a prompt that leaves fewer than N tokens for the reply (or fewer
+    // than its max_tokens, when that is smaller) gets the same 400. Without it a prompt that still fits by a few hundred
+    // tokens is taken and its reply is cut by the context: near the end of a long chat an agent gets turn after turn
+    // cut inside the thinking (`length`, no answer) until its prompt no longer fits at all. With it the agent compacts
+    // its chat at once. N is held to half the context.
+    static const int ctx_room = getenv("G9_CTX_ROOM") ? std::max(0, atoi(getenv("G9_CTX_ROOM"))) : 0;
+    auto reply_room = [&](const Prep & p) { return std::max(8, std::min({ctx_room, (int) n_ctx / 2, (int) p.g.max_tokens})); };
+    auto too_long = [&](const Prep & p) { return ctx_400 && (int) p.toks.size() + reply_room(p) > (int) n_ctx; };
     auto too_long_msg = [&](const Prep & p) {
-        fprintf(stderr, "g9-server: prompt of %zu tokens refused: the context holds %d (400)\n", p.toks.size(), n_ctx);
-        return "This model's maximum context length is " + std::to_string(n_ctx) + " tokens, and a reply needs at least 8 of them. However, your messages resulted in " +
+        fprintf(stderr, "g9-server: prompt of %zu tokens refused: the context holds %d and a reply needs %d of them (400)\n", p.toks.size(),
+                (int) n_ctx, reply_room(p));
+        return "This model's maximum context length is " + std::to_string(n_ctx) + " tokens, and a reply needs at least " + std::to_string(reply_room(p)) +
+               " of them. However, your messages resulted in " +
                std::to_string(p.toks.size()) + " tokens. Please reduce the length of the messages.";
     };
     auto oai_too_long = [&](httplib::Response & res, const Prep & p) {
@@ -3650,10 +4007,15 @@ int main(int argc, char ** argv) {
             if (o.contains("stop")) for (auto & s : o["stop"]) user_stops.push_back(s.get<std::string>());
             p = prepare(o);
         } catch (const std::exception & e) { anth_err(res, 400, e.what()); return; }
-        // G9_CTX_400 here keeps room for the reply too (g9api::anth_prompt_too_long): Claude Code compacts on this 400 and asks
-        // for its summary in what the maximum leaves; with only the engines' 8 tokens left the summary itself overflowed
-        // ("exceeded the 32000 output token maximum") and the chat could not go on. The OpenAI and Ollama routes keep too_long.
-        if (ctx_400) if (const std::string m = g9api::anth_prompt_too_long((int) p.toks.size(), n_ctx, p.g.max_tokens); !m.empty()) {
+        // G9_CTX_ROOM > 0 overrides reply room on all routes; when unset/0, /v1/messages still reserves min(max_tokens, 20000, n_ctx/4)
+        // via g9api::anth_prompt_too_long so Claude Code's compaction summary fits in what the reported maximum leaves.
+        if (ctx_room > 0) {
+            if (too_long(p)) {
+                too_long_msg(p);   // the log line
+                anth_err(res, 400, "prompt is too long: " + std::to_string(p.toks.size()) + " tokens > " + std::to_string((int) n_ctx - reply_room(p)) + " maximum");
+                return;
+            }
+        } else if (ctx_400) if (const std::string m = g9api::anth_prompt_too_long((int) p.toks.size(), n_ctx, p.g.max_tokens); !m.empty()) {
             fprintf(stderr, "g9-server: /v1/messages prompt of %zu tokens refused: %s (context %d, max_tokens %d) (400)\n", p.toks.size(), m.c_str(), n_ctx, p.g.max_tokens);
             anth_err(res, 400, m);
             return;

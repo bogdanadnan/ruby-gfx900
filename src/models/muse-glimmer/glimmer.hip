@@ -1162,7 +1162,7 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             return weight_layout(t);
         };
     }
-    w_.load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied); }, true, cut, comm_ ? rank_ : 0, lfn);
+    w_.load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied); }, true, cut, comm_ ? rank_ : 0, {}, lfn);
     lm_split_ = (comm_ != nullptr) && !tied && glimmer_ts_lm_on() && (c0_.n_vocab % 2 == 0);
     v_loc_ = lm_split_ ? c0_.n_vocab / 2 : c0_.n_vocab;
     v_off_ = (lm_split_ && rank_ == 1) ? v_loc_ : 0;
