@@ -75,7 +75,8 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + G16 phase ticks + every `nm_rg_mv`/`nm_rg_mvf` activation staged in shared memory | 49.9 | 0.1003 | 96.08 % |
 | + `k_nm_ffn` rework: a wave a row group in phase 3, the route with the whole block, code prefetch, one flag a rank in the pair exchanges | 53.1 | 0.0990 | 96.08 % |
 | + the top-k of the route on one wave (64 lanes x 8 scores, fully unrolled) | 52.8-53.1 | 0.0999 | 96.47 % |
-| + the hyper-connection reads one pass (`k_nm_read` 512 threads, the mixed values kept in registers; `k_nm_ffn` phase 0 the same) | **53.8** | 0.1007 | 96.47 % |
+| + the hyper-connection reads one pass (`k_nm_read` 512 threads, the mixed values kept in registers; `k_nm_ffn` phase 0 the same) | 53.8 | 0.1007 | 96.47 % |
+| + `write_hc` folded into the pair's all-reduce (`k_nm_ts_sum`) after the mixer's last matvec | **53.9** | 0.1002 | 96.47 % |
 
 ## 7. Progress log
 
@@ -167,6 +168,10 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 * the hyper-connection reads were two passes over the three streams (the second pass re-read 3 x E floats from one
   block): `k_nm_read` is 512 threads now and keeps the mixed float4s in registers (two chunks a thread), and so does
   `k_nm_ffn`'s phase 0. 52.8 -> 53.8 tok/s.
+* `write_hc` folded into the pair's sum: the mixer's last matvec (`attn_output.weight`, a column cut) ends in
+  `k_nm_ts_sum`, which now takes the hc mix/write vectors and updates the streams with the sum it just computed
+  (`NmComm::sum_hc`; `mv` returns whether it wrote the hc). One launch a layer gone (a modest 0.1 tok/s: a launch
+  is ~2-3 us of gap, not the ~10 us the event-based profiler suggested).
 * open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
   the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's phase 4 (a wave a row group like phase 3: the 8 blocks with a third unit are the tail), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
   (recorded graph, prefill), fusing the attention/GDP mixer launches.

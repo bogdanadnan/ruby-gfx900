@@ -594,7 +594,8 @@ constexpr int NMTS_FS = 16;                       // ints between flags (a cache
 constexpr size_t NMTS_FLOATS = (size_t) 1 << 14;  // floats a launch (64 KiB); longer sums take several
 
 __global__ void __launch_bounds__(256) k_nm_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
-        int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+        int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit,
+        float * __restrict__ st = nullptr, const float * __restrict__ mix = nullptr, const float * __restrict__ wr = nullptr, int E = 0) {
     const int sl = seq & 1;
     mine += sl * NMTS_FLOATS; other += sl * NMTS_FLOATS;
     f_mine += sl * (NMTS_NB * NMTS_FS); f_other += sl * (NMTS_NB * NMTS_FS);
@@ -615,6 +616,24 @@ __global__ void __launch_bounds__(256) k_nm_ts_sum(float * __restrict__ x, float
     }
     __syncthreads();
     __threadfence_system();
+    if (st) {   // the hyper-connection write folded in (the pair's sum of the mixer's output is its update vector)
+        const float m0 = mix[0], m1 = mix[1], m2 = mix[2], m3 = mix[3], m4 = mix[4], m5 = mix[5], m6 = mix[6], m7 = mix[7], m8 = mix[8];
+        const float w0 = wr[0], w1 = wr[1], w2 = wr[2];
+        float4 * s0 = (float4 *) st, * s1 = (float4 *) (st + E), * s2 = (float4 *) (st + 2 * E);
+        for (int i = gt; i < n4; i += gn) {
+            const float4 a = ((const float4 *) x)[i], b = ((const float4 *) other)[i];
+            const float4 u = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+            ((float4 *) x)[i] = u;
+            const float4 p0 = s0[i], p1 = s1[i], p2 = s2[i];
+            s0[i] = make_float4(m0 * p0.x + m1 * p1.x + m2 * p2.x + w0 * u.x, m0 * p0.y + m1 * p1.y + m2 * p2.y + w0 * u.y,
+                                m0 * p0.z + m1 * p1.z + m2 * p2.z + w0 * u.z, m0 * p0.w + m1 * p1.w + m2 * p2.w + w0 * u.w);
+            s1[i] = make_float4(m3 * p0.x + m4 * p1.x + m5 * p2.x + w1 * u.x, m3 * p0.y + m4 * p1.y + m5 * p2.y + w1 * u.y,
+                                m3 * p0.z + m4 * p1.z + m5 * p2.z + w1 * u.z, m3 * p0.w + m4 * p1.w + m5 * p2.w + w1 * u.w);
+            s2[i] = make_float4(m6 * p0.x + m7 * p1.x + m8 * p2.x + w2 * u.x, m6 * p0.y + m7 * p1.y + m8 * p2.y + w2 * u.y,
+                                m6 * p0.z + m7 * p1.z + m8 * p2.z + w2 * u.z, m6 * p0.w + m7 * p1.w + m8 * p2.w + w2 * u.w);
+        }
+        return;
+    }
     for (int i = gt; i < n4; i += gn) {
         const float4 a = ((const float4 *) x)[i], b = ((const float4 *) other)[i];
         ((float4 *) x)[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
@@ -764,6 +783,12 @@ struct NmComm {
             const int nb = std::max(1, std::min(NMTS_NB, (m + 255) / 256));
             k_nm_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r]);
         }
+    }
+    // the same sum with the hyper-connection write folded in (the whole vector in one launch, n <= NMTS_FLOATS)
+    void sum_hc(int r, float * x, size_t n, hipStream_t s, float * st, const float * mix, const float * wr, int E) {
+        const uint32_t q = ++seq[r];
+        const int nb = std::max(1, std::min(NMTS_NB, ((int) n + 255) / 256));
+        k_nm_ts_sum<<<nb, 256, 0, s>>>(x, dbuf[r][r], dbuf[r][r ^ 1], (int) n, dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r], st, mix, wr, E);
     }
     void check() const {
         if (*(volatile int *) err) {
@@ -1816,15 +1841,18 @@ void Nemochonk::reset() {
 
 static bool nm_nosum() { static const bool v = getenv("G9_NM_NOSUM") != nullptr; return v; }
 
-void Nemochonk::mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce) {
-    if (nm_no_mv()) return;
+bool Nemochonk::mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce, const char * hc_mix,
+                   const char * hc_wr) {
+    if (nm_no_mv()) return false;
     const DevMat & W = M(il, name);
     const int64_t K = W.L.K;   // the columns this rank multiplies
     const int cut = paired_ ? nm_cut_kind(c_, il, name) : NM_MIRROR;
+    const bool fuse = hc_mix && cut == NM_COLS && do_reduce && !nm_nosum() && W.L.N == E_;
     if (!W.quant()) {
         mv_f32(W, 0, x, K, out, W.L.N, 1, st_);
+        if (fuse) { S().comm->sum_hc(rank_, out, (size_t) W.L.N, st_, streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_); return true; }
         if (cut == NM_COLS && do_reduce && !nm_nosum()) S().comm->sum(rank_, out, (size_t) W.L.N, st_);
-        return;
+        return false;
     }
     if (!xq) { quantize_q8_1(x, (void *) aq8_.p, K, 1, st_); xq = aq8_.p; }
     const int ks = mv_splits(W);   // few row groups (a pair's half): split K so the card is filled
@@ -1834,7 +1862,9 @@ void Nemochonk::mv(int il, const char * name, const float * x, void * xq, float 
     } else {
         mv_q8(W, 0, xq, K / QK8, out, W.L.N, 1, st_);
     }
+    if (fuse) { S().comm->sum_hc(rank_, out, (size_t) W.L.N, st_, streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_); return true; }
     if (cut == NM_COLS && do_reduce && !nm_nosum()) S().comm->sum(rank_, out, (size_t) W.L.N, st_);
+    return false;
 }
 
 void Nemochonk::read_hc(int il, const char * hc, const char * norm, float * out, void * outq) {
@@ -1846,7 +1876,7 @@ void Nemochonk::write_hc(int il, const char * mix, const char * wr, const float 
     k_nm_write<<<(E_ + 255) / 256, 256, 0, st_>>>(streams_.as<float>(), V(il, mix), V(il, wr), upd, upd2, E_);
 }
 
-void Nemochonk::run_attn(int il) {
+bool Nemochonk::run_attn(int il) {
     const int p = n_past_;
     mv(il, "attn_q.weight", xa_.as<float>(), aq8_.p, qk_.as<float>());
     mv(il, "attn_k.weight", xa_.as<float>(), aq8_.p, kd_.as<float>());
@@ -1861,10 +1891,10 @@ void Nemochonk::run_attn(int il) {
     nm_dbg("attn_out", il, ao_.as<float>(), HQR_ * HD_);
     quantize_q8_1(ao_.as<float>(), ao8_.p, (int64_t) HQR_ * HD_, 1, st_);
     nm_tr("attn wo", il);
-    mv(il, "attn_output.weight", ao_.as<float>(), ao8_.p, out_.as<float>());
+    return mv(il, "attn_output.weight", ao_.as<float>(), ao8_.p, out_.as<float>(), true, "hc_attn_mix.weight", "hc_attn_write.weight");
 }
 
-void Nemochonk::run_gdp(int il) {
+bool Nemochonk::run_gdp(int il) {
     const int H = HR_, DL = DL_, VG = VG_, SR = SR_;
     const int D = conv_dim_r();
     float * qkv = qkv_.as<float>();
@@ -1897,7 +1927,7 @@ void Nemochonk::run_gdp(int il) {
     k_nm_gdn_norm<<<H, VG, 0, st_>>>(gdp_.as<float>(), ao_.as<float>(), GV(il, 5), (nm_q8_1 *) gdp8_.p, VG, c_.eps);
     nm_dbg("gdp_normed", il, gdp_.as<float>(), H * VG);
     nm_tr("gdp wo", il);
-    mv(il, "attn_output.weight", gdp_.as<float>(), gdp8_.p, out_.as<float>());
+    return mv(il, "attn_output.weight", gdp_.as<float>(), gdp8_.p, out_.as<float>(), true, "hc_attn_mix.weight", "hc_attn_write.weight");
 }
 
 void Nemochonk::run_ffn(int il) {
@@ -2223,10 +2253,10 @@ void Nemochonk::layer(int il) {
     read_hc(il, "hc_attn_read.weight", "attn_norm.weight", xa_.as<float>(), aq8_.p);
     nm_dbg("attn_norm", il, xa_.as<float>(), E_);
     nm_prof_mark(NM_MIXER, st_);
-    if (c_.is_recr[il]) run_gdp(il); else run_attn(il);
+    const bool mx_hc = c_.is_recr[il] ? run_gdp(il) : run_attn(il);   // the mixer's last sum may have written the hc
     nm_dbg("mixer_out", il, out_.as<float>(), E_);
     nm_prof_mark(NM_WRITE, st_);
-    write_hc(il, "hc_attn_mix.weight", "hc_attn_write.weight", out_.as<float>());
+    if (!mx_hc) write_hc(il, "hc_attn_mix.weight", "hc_attn_write.weight", out_.as<float>());
     if (c_.n_ff[il] || c_.n_ff_exp[il]) {
         nm_prof_mark(NM_FFN, st_);
         if (c_.n_ff_exp[il]) {

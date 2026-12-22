@@ -58,14 +58,15 @@ public:
 private:
     void pass(int32_t token);
     void layer(int il);
-    void run_attn(int il);
-    void run_gdp(int il);
+    bool run_attn(int il);
+    bool run_gdp(int il);
     void run_ffn(int il);
     bool run_moe(int il);            // true: the fused kernel also wrote the hyper-connection streams (hc_ffn_*)
     bool mffn_ok(int il) const;      // the fused MoE kernel (k_nm_ffn) applies to this layer
     bool run_moe_fused(int il);
     void nm_fts_print();             // G16: print k_nm_ffn's phase ticks of the profiled token
-    void mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true);
+    bool mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true,
+            const char * hc_mix = nullptr, const char * hc_wr = nullptr);
     void read_hc(int il, const char * hc, const char * norm, float * out, void * outq);
     void write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2 = nullptr);
     void go_slot(int si);
