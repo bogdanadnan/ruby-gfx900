@@ -86,17 +86,36 @@ public:
             tg.embed = DFlash2Target::embed_from(f_, f_.at("token_embd.weight"));
             Glimmer * g = m_.get();
             tg.lm_head = [g](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_raw(h, hq8, rows, lg, ld, st); };
+            if (g->tsplit() && g->lm_split()) {
+                tg.peer.dev0 = g->home_device();
+                tg.peer.dev1 = g->peer_device();
+                tg.peer.st1 = g->peer_stream();
+                tg.peer.lm_split = true;
+                tg.peer.v_loc0 = g->lm_local_vocab(0);
+                tg.peer.v_loc1 = g->lm_local_vocab(1);
+                tg.peer.v_off1 = g->lm_vocab_off(1);
+                tg.peer.ts_sum = [g](int r, float * x, size_t n, hipStream_t s) { g->ts_sum_rank(r, x, n, s); };
+                tg.peer.ts_exec = [g](const std::function<void()> & f0, const std::function<void()> & f1) { g->ts_exec(f0, f1); };
+                tg.peer.lm_head_local = [g](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local(r, h, hq8, rows, lg, ld, st); };
+                if (g->lm_w4_ok())
+                    tg.peer.lm_head_local_y = [g](int r, const uint32_t * ylg, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local_y(r, ylg, rows, lg, ld, st); };
+                tg.peer.tap_buffer_rank = [g](int r) { return g->tap_buffer_rank(r); };
+            }
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
             if (const char * e = getenv("G9_DFL_PMIN")) op.p_min = (float) atof(e);
             dft_ = std::make_unique<DFlash2Drafter>(dflash, m_->n_vocab(), tg, m_->stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft_->set_gemm(m_->gemm_ptr());   // the target's GEMM, same stream
-            dctx_.ring.alloc(DFlash2Ctx::bytes());
             dctx_.reset();
+            if (dft_->tsplit()) m_->set_tap_both(true);
             m_->set_tap_layers(std::vector<int>(dft_->taps(), dft_->taps() + dfl2::NTAP));
-            m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest(dctx_, rows, n, pos0); };
-            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB, up to %d drafts a cycle, taps %d/%d/%d/%d/%d)\n",
-                    dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4]);
+            if (dft_->tsplit())
+                m_->set_on_tap_rank([this](int r, const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest_rank(r, dctx_, rows, n, pos0); });
+            else
+                m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest(dctx_, rows, n, pos0); };
+            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle, taps %d/%d/%d/%d/%d%s)\n",
+                    dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4],
+                    dft_->tsplit() ? ", tensor-split" : "");
         }
         live_.n_ctx.store(n_ctx_, std::memory_order_relaxed);
         live_.speculative.store(dft_ != nullptr, std::memory_order_relaxed);

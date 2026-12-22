@@ -334,8 +334,10 @@ FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk,
     p.per_slot = (size_t) c.n_swa_layers() * (c.n_swa + T) * row + (size_t) c.n_swa * row;
     // pass buffers (T rows): residual x2, xn, t, q8, q / gate / ao, k / v, ffn gate / up; logits (NMAX rows, rank 0); taps;
     // attention partials; the prefill attention budget (G9_GL_ATTN_MB, 256); the GEMM's two weight slots (int8 + scales)
+    const bool lm_split = rank >= 0 && !tied && glimmer_ts_lm_on() && (c.n_vocab % 2 == 0);
+    const size_t lg_bytes = lm_split ? NMAX * (size_t) (c.n_vocab / 2) * 4 : (rank == 1 ? 0 : NMAX * (size_t) c.n_vocab * 4);
     const size_t q8 = (size_t) (std::max(E, F) / 32) * 36;
-    p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + (rank == 1 ? 0 : NMAX * (size_t) c.n_vocab * 4) +
+    p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
               T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
     if (rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
     return p;

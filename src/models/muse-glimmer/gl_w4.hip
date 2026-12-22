@@ -19,7 +19,7 @@ typedef uint32_t gl_u32x16 __attribute__((ext_vector_type(16)));
 typedef uint32_t gl_u32x2 __attribute__((ext_vector_type(2)));
 
 constexpr int GW_SMAX = 8;     // maximum waves a block (used for read-ahead scratch sizing)
-constexpr int GW_REC = 20;     // dwords an activation record: 16 int16 pairs, d, -(d * sum q), 2 pad (80 B: cuts K$ footprint 37.5%)
+constexpr int GW_REC = GLW4_REC;
 constexpr int GW_JOBS = GLW4_JOBS;
 constexpr int GW_NT = GLW4_NT;
 
@@ -86,25 +86,27 @@ static __device__ __forceinline__ void gl_w4_load(gl_u32x4 (&w)[9], const uint8_
     for (int q = 0; q < 9; ++q) w[q] = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (p + q * qst));
 }
 
-// S waves a block. NT <= 4: top-of-loop 9-quad prefetch hides full HBM2 latency (~380-417 GB/s on nt=1).
-// NT >= 6: staggered in-place prefetching avoids double-buffering 36 VGPRs, 2-col LDS reduction keeps LDS at 2-4 KiB.
+// S waves a block. NT <= 4: top-of-loop 9-quad prefetch hides full HBM2 latency (~390-438 GB/s on nt=1).
+// NT >= 6: streaming 12-VGPR loads (hdr + 2 qs quads at a time) drops VGPRs from 88 -> 63 (0 spills) and unlocks
+// 4 waves/EU (16 waves/CU), lifting ffngu +36%, attno +33%, lm_head +29%, qkvg +20%, ffndn +13%.
 template <int NT, int S>
 __global__ void __launch_bounds__(S * 64)
 #ifdef __HIP_DEVICE_COMPILE__
-__attribute__((amdgpu_waves_per_eu(S == 4 && NT >= 6 && NT <= 12 ? 3 : 2)))
+__attribute__((amdgpu_waves_per_eu(NT >= 6 ? 4 : 2)))
 #endif
 k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
     constexpr bool TOP_PREF = (NT <= 4);
     __shared__ float red[NT == 1 ? 1 : 2][S * 64];
     const int lane = threadIdx.x % 64, wv = __builtin_amdgcn_readfirstlane(threadIdx.x / 64);
-    int i = 0;
+    int i_v = 0;
 #pragma unroll
-    for (int z = 1; z < GW_JOBS; ++z) i += (int) blockIdx.x >= A.rg0[z];
+    for (int z = 1; z < GW_JOBS; ++z) i_v += (int) blockIdx.x >= A.rg0[z];
+    const int i = __builtin_amdgcn_readfirstlane(i_v);
     const uint8_t * Wm = A.j[i].W;
-    const int N = A.j[i].N, rg = blockIdx.x - A.rg0[i], row = rg * 64 + lane;
+    const int rg = __builtin_amdgcn_readfirstlane((int) blockIdx.x - A.rg0[i]);
     const uint8_t * lp;
     int64_t sbs, qst;
-    if (A.j[i].row) { lp = Wm + (int64_t) min(row, N - 1) * A.j[i].rowb; sbs = 144; qst = 16; }
+    if (A.j[i].row) { lp = Wm + (int64_t) min(rg * 64 + lane, A.j[i].N - 1) * A.j[i].rowb; sbs = 144; qst = 16; }
     else { lp = Wm + (int64_t) rg * A.j[i].rgb + lane * 16; sbs = 36 * 256; qst = 1024; }
     float acc[NT];
 #pragma unroll
@@ -115,67 +117,113 @@ k_gl_w4(GlW4A A, const uint32_t * __restrict__ ylg) {
         const GL_CAS uint32_t * q = (const GL_CAS uint32_t *) ylg + (int64_t) wv * SBR;
         gl_u32x16 n = *(const GL_CAS gl_u32x16 *) q;
         gl_u32x2 nd = *(const GL_CAS gl_u32x2 *) (q + 16);
-        gl_u32x4 wn[9];
-        gl_w4_load(wn, lp + wv * sbs, qst);
+        if constexpr (TOP_PREF) {
+            gl_u32x4 wn[9];
+            gl_w4_load(wn, lp + wv * sbs, qst);
 #pragma clang loop unroll(disable)
-        for (int j = wv; j < nsb; j += S) {
-            const uint8_t * lp_next = j + S < nsb ? lp + (j + S) * sbs : lp;   // branchless: single basic block
-            gl_u32x4 cur[TOP_PREF ? 9 : 1];
-            if constexpr (TOP_PREF) {
+            for (int j = wv; j < nsb; j += S) {
+                const uint8_t * lp_next = j + S < nsb ? lp + (j + S) * sbs : lp;
+                gl_u32x4 cur[9];
 #pragma unroll
                 for (int qq = 0; qq < 9; ++qq) cur[qq] = wn[qq];
                 if (j + S < nsb) gl_w4_load(wn, lp_next, qst);
-            }
-            const gl_u32x4 * wp = TOP_PREF ? cur : wn;
-            const float dx = __half2float(__ushort_as_half((unsigned short) (wp[0].x & 0xFFFFu)));
-            const float dy = __half2float(__ushort_as_half((unsigned short) (wp[0].x >> 16)));
+                const float dx = __half2float(__ushort_as_half((unsigned short) (cur[0].x & 0xFFFFu)));
+                const float dy = __half2float(__ushort_as_half((unsigned short) (cur[0].x >> 16)));
+                const uint32_t hr[4] = {cur[0].x, cur[0].y, cur[0].z, cur[0].w};
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t qs[8] = {cur[1 + 2 * p].x, cur[1 + 2 * p].y, cur[1 + 2 * p].z, cur[1 + 2 * p].w,
+                                            cur[2 + 2 * p].x, cur[2 + 2 * p].y, cur[2 + 2 * p].z, cur[2 + 2 * p].w};
 #pragma unroll
-                for (int u = 0; u < 2; ++u) {
-                    const int sb = 2 * p + u;
-                    const uint32_t hr[4] = {wp[0].x, wp[0].y, wp[0].z, wp[0].w};
-                    int sc, mm;
-                    glw4::scale_min(hr, sb, sc, mm);
-                    if constexpr (!TOP_PREF) {
-                        if (sb == 7) wn[0] = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) lp_next);
-                    }
-                    const float dsc = dx * (float) sc, dm = dy * (float) mm;
-                    const uint32_t qs[8] = {wp[1 + 2 * p].x, wp[1 + 2 * p].y, wp[1 + 2 * p].z, wp[1 + 2 * p].w,
-                                            wp[2 + 2 * p].x, wp[2 + 2 * p].y, wp[2 + 2 * p].z, wp[2 + 2 * p].w};
-                    uint32_t wq[16];
+                    for (int u = 0; u < 2; ++u) {
+                        const int sb = 2 * p + u;
+                        int sc, mm;
+                        glw4::scale_min(hr, sb, sc, mm);
+                        const float dsc = dx * (float) sc, dm = dy * (float) mm;
+                        uint32_t wq[16];
 #pragma unroll
-                    for (int c = 0; c < 8; ++c) {
-                        const uint32_t v = qs[c] >> (4 * u);
-                        wq[2 * c]     = v & 0x000F000Fu;
-                        wq[2 * c + 1] = (v >> 8) & 0x000F000Fu;
-                    }
-                    if constexpr (!TOP_PREF) {
-                        if (u == 1) {
-                            wn[1 + 2 * p] = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (lp_next + (1 + 2 * p) * qst));
-                            wn[2 + 2 * p] = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (lp_next + (2 + 2 * p) * qst));
+                        for (int c = 0; c < 8; ++c) {
+                            const uint32_t v = qs[c] >> (4 * u);
+                            wq[2 * c]     = v & 0x000F000Fu;
+                            wq[2 * c + 1] = (v >> 8) & 0x000F000Fu;
+                        }
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            gl_sync_s(q, n[15]); gl_sync_s(q, nd[1]);
+                            const gl_u32x16 y = n;
+                            const gl_u32x2 yd = nd;
+                            const int64_t nx = sb == 7 && t == NT - 1 ? S * SBR : (int64_t) (sb * NT + t + 1) * GW_REC;
+                            n = *(const GL_CAS gl_u32x16 *) (q + nx);
+                            nd = *(const GL_CAS gl_u32x2 *) (q + nx + 16);
+                            const float f = gl_dot16(wq, y);
+                            acc[t] = fmaf(__uint_as_float(yd[0]) * dsc, f, acc[t]);
+                            acc[t] = fmaf(__uint_as_float(yd[1]), dm, acc[t]);
                         }
                     }
-#pragma unroll
-                    for (int t = 0; t < NT; ++t) {
-                        gl_sync_s(q, n[15]); gl_sync_s(q, nd[1]);
-                        const gl_u32x16 y = n;
-                        const gl_u32x2 yd = nd;
-                        // the next record: this superblock's next, or (after the last) the next superblock of this wave's
-                        // (past the end: the scratch has GW_SMAX superblocks of room)
-                        const int64_t nx = sb == 7 && t == NT - 1 ? S * SBR : (int64_t) (sb * NT + t + 1) * GW_REC;
-                        n = *(const GL_CAS gl_u32x16 *) (q + nx);
-                        nd = *(const GL_CAS gl_u32x2 *) (q + nx + 16);
-                        const float f = gl_dot16(wq, y);
-                        acc[t] = fmaf(__uint_as_float(yd[0]) * dsc, f, acc[t]);
-                        acc[t] = fmaf(__uint_as_float(yd[1]), dm, acc[t]);
-                    }
-                    if constexpr (!TOP_PREF) __builtin_amdgcn_sched_barrier(0);
                 }
+                q += S * SBR;
             }
-            q += S * SBR;
+        } else {
+            const int is_row = __builtin_amdgcn_readfirstlane(A.j[i].row);
+            const uint8_t * base_p = is_row ? Wm : (Wm + (int64_t) rg * A.j[i].rgb);
+            const int64_t loff = is_row ? (int64_t) min(rg * 64 + lane, A.j[i].N - 1) * A.j[i].rowb : (int64_t) (lane << 4);
+            const int64_t sbs_u = __builtin_amdgcn_readfirstlane(sbs);
+            const int64_t qst_u = __builtin_amdgcn_readfirstlane(qst);
+            const int64_t step_u = (int64_t) S * sbs_u;
+            int64_t sb_off = (int64_t) wv * sbs_u;
+            gl_u32x4 hdr = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + sb_off + loff));
+            gl_u32x4 q0  = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + sb_off + 1 * qst_u + loff));
+            gl_u32x4 q1  = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + sb_off + 2 * qst_u + loff));
+#pragma clang loop unroll(disable)
+            for (int j = wv; j < nsb; j += S) {
+                const float dx = __half2float(__ushort_as_half((unsigned short) (hdr.x & 0xFFFFu)));
+                const float dy = __half2float(__ushort_as_half((unsigned short) (hdr.x >> 16)));
+                const uint32_t h1 = hdr.y, h2 = hdr.z, h3 = hdr.w;
+                const int64_t next_sb = j + S < nsb ? sb_off + step_u : sb_off;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const uint32_t qs[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+                    for (int u = 0; u < 2; ++u) {
+                        const int sb = 2 * p + u;
+                        const uint32_t hr[4] = {0u, h1, h2, h3};
+                        int sc, mm;
+                        glw4::scale_min(hr, sb, sc, mm);
+                        const float dsc = dx * (float) sc, dm = dy * (float) mm;
+                        uint32_t wq[16];
+#pragma unroll
+                        for (int c = 0; c < 8; ++c) {
+                            const uint32_t v = qs[c] >> (4 * u);
+                            wq[2 * c]     = v & 0x000F000Fu;
+                            wq[2 * c + 1] = (v >> 8) & 0x000F000Fu;
+                        }
+                        if (u == 1) {
+                            if (sb == 7) hdr = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + next_sb + loff));
+                            const int64_t nq = p < 3 ? sb_off + (int64_t) (1 + 2 * (p + 1)) * qst_u : next_sb + qst_u;
+                            q0 = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + nq + loff));
+                            q1 = __builtin_nontemporal_load((const GL_GAS gl_u32x4 *) (base_p + nq + qst_u + loff));
+                        }
+#pragma unroll
+                        for (int t = 0; t < NT; ++t) {
+                            gl_sync_s(q, n[15]); gl_sync_s(q, nd[1]);
+                            const gl_u32x16 y = n;
+                            const gl_u32x2 yd = nd;
+                            const int64_t nx = sb == 7 && t == NT - 1 ? S * SBR : (int64_t) (sb * NT + t + 1) * GW_REC;
+                            n = *(const GL_CAS gl_u32x16 *) (q + nx);
+                            nd = *(const GL_CAS gl_u32x2 *) (q + nx + 16);
+                            const float f = gl_dot16(wq, y);
+                            acc[t] = fmaf(__uint_as_float(yd[0]) * dsc, f, acc[t]);
+                            acc[t] = fmaf(__uint_as_float(yd[1]), dm, acc[t]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                }
+                sb_off = next_sb;
+                q += S * SBR;
+            }
         }
     }
+    const int N = A.j[i].N, row = rg * 64 + lane;
     float * const out = A.j[i].out;
     const int64_t os = A.j[i].os;
     if constexpr (NT == 1) {
@@ -229,7 +277,26 @@ static void launch_w4(int ntl, dim3 g, const GlW4A & a, const uint32_t * y, hipS
 }
 
 // columns a launch for cw real ones: 1, else even (the kernels instantiated)
-int ntl_of(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
+int ntl_of(int cw) { return gl_w4_ntl(cw); }
+
+static void build_w4_args(const DevMat * const * W, int nw, float * const * out, const int64_t * os, GlW4A & A, int & S) {
+    if (nw < 1 || nw > GW_JOBS) throw std::runtime_error("gl_w4_mv: 1 .. 4 matrices");
+    const int64_t K = W[0]->L.K;
+    A = GlW4A{};
+    A.nsb = (int) (K / 256);
+    A.rg0[0] = 0;
+    for (int j = 0; j < nw; ++j) {
+        const V4Layout & L = W[j]->L;
+        if (L.K != K) throw std::runtime_error("gl_w4_mv: K differs");
+        A.j[j] = GlW4Job{W[j]->mat(0), out[j], os[j], (int64_t) L.row_bytes, (int64_t) L.rg_bytes, (int) L.N, L.row ? 1 : 0};
+        A.rg0[j + 1] = A.rg0[j] + (int) ((L.N + 63) / 64);
+    }
+    for (int j = nw; j < GW_JOBS; ++j) A.rg0[j + 1] = A.rg0[nw];
+    // S depends only on the matrices' total row groups (never on nt), so decode (G9_GL_W4=1) and forward_n match bit for bit.
+    // Very wide matrices (lm_head: 1579..3157 rg) win with S=4; layer matrices (<= 624 rg) win with S=8.
+    static const int s_env = getenv("G9_GL_W4_S") ? atoi(getenv("G9_GL_W4_S")) : 0;
+    S = s_env == 4 ? 4 : s_env == 8 ? 8 : (A.rg0[GW_JOBS] >= 1024 ? 4 : 8);
+}
 
 } // namespace
 
@@ -244,24 +311,25 @@ size_t gl_w4_rec_bytes(int64_t K, int nt) {
     return (size_t) (K / 256 + GW_SMAX) * 8 * ntl_of(nt < GW_NT ? nt : GW_NT) * GW_REC * 4;
 }
 
-void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl) {
-    if (nw < 1 || nw > GW_JOBS) throw std::runtime_error("gl_w4_mv: 1 .. 4 matrices");
+void gl_w4_mv_y(const DevMat * const * W, int nw, const uint32_t * ylg, float * const * out, const int64_t * os, int nt, hipStream_t st) {
     if (nt < 1) return;
-    const int64_t K = W[0]->L.K, nb = K / 32, nsb = K / 256;
-    GlW4A A{};
-    A.nsb = (int) nsb;
-    A.rg0[0] = 0;
-    for (int j = 0; j < nw; ++j) {
-        const V4Layout & L = W[j]->L;
-        if (L.K != K) throw std::runtime_error("gl_w4_mv: K differs");
-        A.j[j] = GlW4Job{W[j]->mat(0), out[j], os[j], (int64_t) L.row_bytes, (int64_t) L.rg_bytes, (int) L.N, L.row ? 1 : 0};
-        A.rg0[j + 1] = A.rg0[j] + (int) ((L.N + 63) / 64);
-    }
-    for (int j = nw; j < GW_JOBS; ++j) A.rg0[j + 1] = A.rg0[nw];
-    // S depends only on the matrices' total row groups (never on nt), so decode (G9_GL_W4=1) and forward_n match bit for bit.
-    // Very wide matrices (lm_head: 3157 rg) win with S=4 (4.9 ms vs 5.5 ms); layer matrices (<= 624 rg) win with S=8 (12.6 ms vs 14.6 ms).
-    static const int s_env = getenv("G9_GL_W4_S") ? atoi(getenv("G9_GL_W4_S")) : 0;
-    const int S = s_env == 4 ? 4 : s_env == 8 ? 8 : (A.rg0[GW_JOBS] >= 1024 ? 4 : 8);
+    if (nt > GW_NT) throw std::runtime_error("gl_w4_mv_y: nt > GLW4_NT");
+    GlW4A A;
+    int S = 8;
+    build_w4_args(W, nw, out, os, A, S);
+    A.nt = nt;
+    const int ntl = ntl_of(nt);
+    const dim3 g((unsigned) A.rg0[GW_JOBS]);
+    if (S == 4) launch_w4<4>(ntl, g, A, ylg, st);
+    else        launch_w4<8>(ntl, g, A, ylg, st);
+}
+
+void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl) {
+    if (nt < 1) return;
+    GlW4A A;
+    int S = 8;
+    build_w4_args(W, nw, out, os, A, S);
+    const int64_t K = W[0]->L.K, nb = K / 32;
     const int nl = (nt + GW_NT - 1) / GW_NT;
     for (int l = 0, c0 = 0; l < nl; ++l) {
         const int cw = (nt - c0) / (nl - l), ntl = ntl_of(cw);

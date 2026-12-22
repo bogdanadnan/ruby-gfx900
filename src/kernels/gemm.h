@@ -40,10 +40,12 @@ public:
     // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
     // [nt][N_j] (ld N_j). All types must be dq_supported.
     void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
-    // W (the fp16 path's) on fp16 rows: out[nt][N] = x[nt][K] . W^T, both packed
-    void run_h(const DevMat & W, const void * x, void * out, int nt);
-    // nw (<= 4) matrices of the same K on packed fp16 rows x[nt][K]: concatenated packed fp16 out[nt][sum N_j]
-    void run_multi_h(const DevMat * const * W, int nw, const void * x, void * out, int nt);
+    // W (the fp16 path's) on fp16 rows: out[nt][N] = x[nt][K] . W^T, both packed (x_trans: x is already [K][nt] for NT)
+    void run_h(const DevMat & W, const void * x, void * out, int nt, bool x_trans = false);
+    // nw (<= 4) matrices of the same K on packed fp16 rows x[nt][K] (or [K][nt] when x_trans): concatenated packed fp16 out[nt][sum N_j]
+    void run_multi_h(const DevMat * const * W, int nw, const void * x, void * out, int nt, bool x_trans = false);
+    // true if run_h/run_multi_h for (N, K, nt) will run rocBLAS NT (so callers can pre-transpose x)
+    static bool wants_nt_h(int64_t N, int64_t K, int nt);
     // a new chunk: the matmuls will (probably) come in the order of the last chunk; weights of matmul i + 1 are
     // dequantised on a second stream while matmul i runs (G9_GEMM_SYNC=1: off). A different order falls back.
     void begin();

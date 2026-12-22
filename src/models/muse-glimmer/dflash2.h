@@ -242,6 +242,19 @@ struct DFlash2Host {
 
 // ---- the target's half of the deal ----
 
+// optional two-card tensor split hooks (from Glimmer's GlTsGroup when G9_TSPLIT is active)
+struct DFlash2Peer {
+    int dev0 = 0, dev1 = -1;
+    hipStream_t st1 = nullptr;
+    bool lm_split = false;
+    int64_t v_loc0 = 0, v_loc1 = 0, v_off1 = 0;
+    std::function<void(int rank, float * x, size_t n, hipStream_t st)> ts_sum;
+    std::function<void(const std::function<void()> &, const std::function<void()> &)> ts_exec;
+    std::function<void(int rank, const float * h, const void * hq8, int rows, float * logits, int64_t ld, hipStream_t st)> lm_head_local;
+    std::function<void(int rank, const uint32_t * ylg, int rows, float * logits, int64_t ld, hipStream_t st)> lm_head_local_y;
+    std::function<const float *(int rank)> tap_buffer_rank;
+};
+
 struct DFlash2Target {
     // the target's token_embd row of token id (E floats, unscaled), on the host
     std::function<void(int32_t id, float * row)> embed;
@@ -249,6 +262,7 @@ struct DFlash2Target {
     // drafter's output_norm rows (fp32, E floats apart), hq8: the same rows as q8_1 (E / 32 blocks apart). Queue it on
     // st (the drafter's stream) or order it after / before it. logits ld floats apart, on the drafter's card.
     std::function<void(const float * h, const void * hq8, int rows, float * logits, int64_t ld, hipStream_t st)> lm_head;
+    DFlash2Peer peer;
 
     // the usual ones: embed rows from the target's mmapped GGUF (embed_row); lm_head = one DevMat on the drafter's card
     static std::function<void(int32_t, float *)> embed_from(const GGUFFile & f, const TensorInfo & token_embd);
@@ -257,9 +271,11 @@ struct DFlash2Target {
 
 // a sequence's context: K / V of positions [lo, hi) in a ring, position p at row p % CAP
 struct DFlash2Ctx {
-    DevBuf ring;                           // f16 [NL][NKV][K, V][CAP][HD]
+    DevBuf ring;                           // f16 [NL][nkv][K, V][CAP][HD] on rank 0
+    DevBuf ring1;                          // rank 1's half of the ring under tensor split (empty on single card)
     int lo = 0, hi = 0;
-    void reset() { lo = hi = 0; }
+    int lo1 = 0, hi1 = 0;
+    void reset() { lo = hi = lo1 = hi1 = 0; }
     int n_past() const { return hi; }
     static size_t bytes() { return (size_t) dfl2::NL * dfl2::NKV * 2 * dfl2::CAP * dfl2::HD * 2; }
 };
@@ -292,11 +308,14 @@ public:
     void set_gemm(Gemm * g) { gemm_ = g; }
     bool packed() const { return pk_ || w4_; }   // the Q4_K products read each matrix once for up to 16 rows
     bool w4() const { return w4_; }               // ... on k_gl_w4 (gl_w4.h, G9_DFL_W4=1, the default), else mmqk_pk_items
+    bool tsplit() const { return ts_; }           // tensor-split across both cards (G9_DFL_TS=1 with G9_TSPLIT)
 
     // n tap rows [n][TW] fp32 on this card (layer taps[k]'s input at floats k * E of a row) at positions pos0 .. pos0 + n - 1.
     // pos0 < ctx.hi: positions from pos0 on are dropped first. pos0 > ctx.hi: a gap, the older context is dropped.
     // Only the last CAP rows of a long chunk are projected (the rest would leave the ring anyway). Queued on the stream.
     void ingest(DFlash2Ctx & ctx, const float * taps, int n, int pos0);
+    // per-rank ingest (called concurrently on rank 0 / rank 1 from Glimmer::on_tap_rank inside ts_run)
+    void ingest_rank(int rank, DFlash2Ctx & ctx, const float * taps, int n, int pos0);
     // keep positions < n_keep (the target rolled back / rejected tokens whose rows were ingested)
     static void trim(DFlash2Ctx & ctx, int n_keep);
     // ingest's bookkeeping (no GPU work): trims / drops for pos0, sets [lo, hi) to the state after the rows; n / pos0 become
@@ -316,13 +335,19 @@ public:
     const float * hidden() const { return xn_.as<float>(); }   // [T][E] output_norm rows of the last draft (device)
 
 private:
+    struct PeerInit { const GGUFFile * f; const DFlash2Spec * spec; const DFlash2Host * host; int rank, dev; };
+    DFlash2Drafter(const PeerInit & pi, DFlash2Target target, hipStream_t st, Opts o);
+    void init_rank(const GGUFFile & f, const DFlash2Host & h);
     void mvq(const std::string & name, const void * q8, int K, float * out, int nt);
     // nw (<= GLW4_JOBS) matrices of one K on the same q8_1 rows: one k_gl_w4 launch (a launch each when it is off)
     void mvq_n(const std::string * names, int nw, const void * q8, int K, float * const * out, int nt);
+    void mvq_y(const std::string & name, float * out, int nt);
+    void mvq_n_y(const std::string * names, int nw, int K, float * const * out, int nt);
     void smv(const std::string & name, const float * x, float * out, int nt);   // a BF16 / TQ1R small matrix on fp32 rows
     const DevMat & M(const std::string & n) const;
     const float * V(const std::string & n) const;
-    void ingest_rows(DFlash2Ctx & ctx, const float * taps, int n, int pos0);
+    void ingest_rows(DevBuf & ring, const float * taps, int n, int pos0);
+    void draft_rank(DevBuf & ring, int32_t id_last, int pos, int * cand_peer, float * cval_peer);
     void load_q4k(const GGUFFile & f);   // the Q4_K matrices in v4 layout (qm_), whatever pick_layout would choose
 
     // G9_DFL_PROF=N (N >= 1; default off): GPU time of every stage of every draft and ingest (hip events between the
@@ -336,6 +361,13 @@ private:
     Opts opt_;
     hipStream_t st_;
     Gemm * gemm_ = nullptr;
+    bool ts_ = false;
+    int rank_ = 0, dev_ = 0;
+    int nh_ = dfl2::NH, nkv_ = dfl2::NKV, f_ = dfl2::F;
+    int64_t v_loc_ = 0, v_off_ = 0;
+    std::unique_ptr<DFlash2Drafter> peer_;
+    hipEvent_t ev_r1_ = nullptr;
+    DevBuf tap_copy_;                       // rank 1 fallback if caller passes a non-mirrored taps pointer
     std::unique_ptr<Weights> w_;            // the F32 vectors (norms)
     std::map<std::string, DevMat> qm_;      // the Q4_K matrices, v4 layout (load_q4k)
     DevBuf q4_;                             // their arena
@@ -345,13 +377,14 @@ private:
     DevBuf items_;                          // mmqk_pk items for nt = 1 .. ING rows: [nt - 1][ING / 16][2] ints
     DevBuf smvp_;                           // k_smv split-K partials
     float lscale_ = 0, cap_pre_ = 0, cap_post_ = 0;
-    struct SmallDev { ggml_type type = GGML_TYPE_COUNT; int64_t K = 0, N = 0; const uint16_t * bf = nullptr; const uint32_t * codes = nullptr; const float * d = nullptr; };
+    struct SmallDev { ggml_type type = GGML_TYPE_COUNT; int64_t K = 0, N = 0; int k_off = 0, ldx = 0; const uint16_t * bf = nullptr; const uint32_t * codes = nullptr; const float * d = nullptr; };
     std::map<std::string, SmallDev> sm_;
     bool sel_tq1_ = false;
-    DevBuf sm_arena_, sel_, cbase_;
+    DevBuf sm_arena_, sel_, cbase_, rope_inv_;
     DevBuf x_, xn_, qa_, qb_, dyn_, q_, k_, v_, part_, g_, u_, mrow_;
     DevBuf fq_, fo_, fx_, fk_, fv_;          // ingest
     DevBuf logits_, cand_, cval_, lat_;      // head
+    DevBuf cand_peer_, cval_peer_;           // rank 0: receives rank 1's top-TOP candidates (P * TOP)
     DevBuf gate_;
     float * erow_h_ = nullptr;               // pinned: the anchor's embedding row
     dfl2::LatticeRow * lat_h_ = nullptr;     // pinned: the lattice of the last draft

@@ -18,6 +18,9 @@
 //   the columns into launches, gives the same bits (so decode and verify agree when both run here).
 #pragma once
 #include <hip/hip_runtime.h>
+#if defined(__HIPCC__) || defined(__HIP__)
+#include <hip/hip_fp16.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include "device.h"
@@ -33,6 +36,10 @@ namespace g9 {
 
 constexpr int GLW4_JOBS = 4;    // matrices a launch (one K, the same activations)
 constexpr int GLW4_NT = 16;     // columns a launch at most (more: several launches, each reads the weights once)
+constexpr int GLW4_REC = 20;    // dwords an activation record: 16 int16 pairs, d, -(d * sum q), 2 pad
+
+// columns a launch for cw real ones (<= GLW4_NT): 1, else even (the kernels instantiated)
+inline int gl_w4_ntl(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
 
 // Q4_K, one matrix, whole 256-weight superblocks, in ROW (ggml rows) or v4 with one block a superblock (g 1, W 36)
 bool gl_w4_ok(const DevMat & W);
@@ -41,6 +48,8 @@ size_t gl_w4_rec_bytes(int64_t K, int nt);
 // out[j][t * os[j] + row] = W[j] row . column t, for nw (1 .. GLW4_JOBS) matrices of one K on the same q8_1 columns xq
 // (K / 32 blocks a column, columns contiguous), nt >= 1 columns. yl: this stream's activation scratch.
 void gl_w4_mv(const DevMat * const * W, int nw, const void * xq, float * const * out, const int64_t * os, int nt, hipStream_t st, DevBuf & yl);
+// same, when yl already holds the pre-packed activation records for 1 <= nt <= GLW4_NT columns (skips k_gl_w4y)
+void gl_w4_mv_y(const DevMat * const * W, int nw, const uint32_t * ylg, float * const * out, const int64_t * os, int nt, hipStream_t st);
 
 namespace glw4 {
 
@@ -69,6 +78,65 @@ G9_GLW4_HD uint32_t rec_word(const int8_t * q, int w) {
     const int c = w >> 1, o = w & 1;
     return (uint32_t) (uint16_t) (int16_t) q[4 * c + o] | (uint32_t) (uint16_t) (int16_t) q[4 * c + o + 2] << 16;
 }
+
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
+// quantise 32 consecutive floats across 8 consecutive lanes (each lane c = 0..7 holds float4(4c..4c+3)) straight into
+// k_gl_w4's activation record (b * ntl + t) * GLW4_REC (bit-identical to gl_q8_store + k_gl_w4y; zero cross-lane packing).
+static __device__ __forceinline__ void store_f4(float4 v, uint32_t * __restrict__ ylg, int b, int t, int ntl, int nt, int c) {
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 8));
+    const float d = amax / 127.0f;
+    const int q0 = amax == 0.0f ? 0 : (int) (int8_t) roundf(v.x / d);
+    const int q1 = amax == 0.0f ? 0 : (int) (int8_t) roundf(v.y / d);
+    const int q2 = amax == 0.0f ? 0 : (int) (int8_t) roundf(v.z / d);
+    const int q3 = amax == 0.0f ? 0 : (int) (int8_t) roundf(v.w / d);
+    int sum = q0 + q1 + q2 + q3;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 8);
+    const float dh = __half2float(__float2half(d));
+    const uint32_t w0 = (uint32_t) (uint16_t) (int16_t) q0 | ((uint32_t) (uint16_t) (int16_t) q2 << 16);
+    const uint32_t w1 = (uint32_t) (uint16_t) (int16_t) q1 | ((uint32_t) (uint16_t) (int16_t) q3 << 16);
+    uint32_t * dst = ylg + (size_t) (b * ntl + t) * GLW4_REC;
+    ((uint2 *) dst)[c] = make_uint2(w0, w1);
+    if (c == 0) ((uint2 *) (dst + 16))[0] = make_uint2(__float_as_uint(dh), __float_as_uint(-(dh * (float) sum)));
+    if (t == nt - 1 && ntl > nt) {
+        uint32_t * pad = dst + GLW4_REC;
+        ((uint2 *) pad)[c] = make_uint2(0u, 0u);
+        if (c == 0) ((uint2 *) (pad + 16))[0] = make_uint2(0u, 0u);
+    }
+}
+
+// quantise 32 consecutive floats across 32 consecutive lanes (lane l = 0..31 holds element l) straight into k_gl_w4's
+// activation record (b * ntl + t) * GLW4_REC (bit-identical to gl_q8_store + k_gl_w4y).
+static __device__ __forceinline__ void store_lane(float v, uint32_t * __restrict__ ylg, int b, int t, int ntl, int nt, int l) {
+    float amax = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+    const float d = amax / 127.0f;
+    const int q = amax == 0.0f ? 0 : (int) (int8_t) roundf(v / d);
+    int sum = q;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 32);
+    const float dh = __half2float(__float2half(d));
+    const int q_hi = __shfl_xor(q, 2, 32);
+    uint32_t * dst = ylg + (size_t) (b * ntl + t) * GLW4_REC;
+    if ((l & 2) == 0) {
+        const int w = ((l >> 2) << 1) | (l & 1);
+        dst[w] = (uint32_t) (uint16_t) (int16_t) q | ((uint32_t) (uint16_t) (int16_t) q_hi << 16);
+    } else if (l == 2) {
+        dst[16] = __float_as_uint(dh);
+    } else if (l == 3) {
+        dst[17] = __float_as_uint(-(dh * (float) sum));
+    }
+    if (t == nt - 1 && ntl > nt) {
+        uint32_t * pad = dst + GLW4_REC;
+        if ((l & 2) == 0) pad[((l >> 2) << 1) | (l & 1)] = 0u;
+        else if (l == 2) pad[16] = 0u;
+        else if (l == 3) pad[17] = 0u;
+    }
+}
+#endif
 
 } // namespace glw4
 } // namespace g9

@@ -19,8 +19,8 @@
 
 constexpr int GTS_NB = 64;                        // blocks of the all-reduce kernel at most (each with its own flag)
 constexpr int GTS_FS = 16;                        // ints between flags (a cache line)
-constexpr size_t GTS_FLOATS = (size_t) 1 << 21;   // floats a launch (8 MiB); covers 512 x 6656 halves in 1 launch
-constexpr size_t GTS_HALVES = GTS_FLOATS * 2;     // halves a launch in the same 8 MiB slot (prefill fp16 all-reduce)
+constexpr size_t GTS_FLOATS = (size_t) 1 << 22;   // floats a launch (16 MiB); covers 1024 x 6656 halves in 1 launch
+constexpr size_t GTS_HALVES = GTS_FLOATS * 2;     // halves a launch in the same 16 MiB slot (prefill fp16 all-reduce)
 
 __global__ void __launch_bounds__(256) k_gl_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
         int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
@@ -88,6 +88,244 @@ __global__ void __launch_bounds__(256) k_gl_ts_sum_h(const __half * __restrict__
         ((float4 *) out)[2 * i + 1] = o1;
     }
     if (blockIdx.x == 0 && tid < n - 8 * n8) out[8 * n8 + tid] = __half2float(x_in[8 * n8 + tid]) + __half2float(other[8 * n8 + tid]);
+}
+
+// fused P2P fp32 all-reduce + post-norm + residual add + next-norm (decode & verify, nt <= GTS_NB, E % 32 == 0).
+// Keeps t_in in registers across the P2P sync (zero write/read of summed t_ in HBM, 1 launch instead of 2).
+// OUT_MODE: 0 = f32, 2 = f32 + q8_1, 3 = w4y direct.
+template <int OUT_MODE>
+__global__ void __launch_bounds__(MBS) k_gl_ts_mix_row4(
+        const float * __restrict__ xi, const float * __restrict__ t_in,
+        float * __restrict__ mine, const float * __restrict__ other,
+        int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit,
+        const float * __restrict__ wp, float eps1, float * __restrict__ xo,
+        const float * __restrict__ wn, float eps2, void * __restrict__ yv,
+        gl_q8_1 * __restrict__ yq, uint32_t * __restrict__ ylg, int n, int nt, int ntl) {
+    __shared__ float sh[MBS / 64];
+    const int sl = seq & 1;
+    mine += sl * GTS_FLOATS; other += sl * GTS_FLOATS; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
+    const int tk = blockIdx.x, tid = threadIdx.x;
+    const int n4 = n >> 2;
+    const int64_t ro4 = (int64_t) tk * n4;
+    const float4 * tf4 = (const float4 *) t_in + ro4;
+    float4 * m4 = (float4 *) mine + ro4;
+    const float4 * o4 = (const float4 *) other + ro4;
+    float4 buf[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i4 = tid + j * MBS;
+        if (i4 < n4) {
+            const float4 a = tf4[i4];
+            buf[j] = a;
+            m4[i4] = a;
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile int *) (f_mine + tk * GTS_FS) = seq;
+        __threadfence_system();
+        const volatile int * fo = f_other + tk * GTS_FS;
+        const unsigned long long t0 = wall_clock64();
+        while (*fo - seq < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+
+    float s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i4 = tid + j * MBS;
+        if (i4 < n4) {
+            const float4 b = o4[i4];
+            const float4 a = make_float4(buf[j].x + b.x, buf[j].y + b.y, buf[j].z + b.z, buf[j].w + b.w);
+            buf[j] = a;
+            s += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+        }
+    }
+    s = gl_block_sum<MBS>(s, sh);
+    const float r1 = rsqrtf(s / n + eps1);
+
+    const float4 * xi4 = (const float4 *) xi + ro4;
+    float4 * xo4 = (float4 *) xo + ro4;
+    const float4 * wp4 = (const float4 *) wp;
+    float s2 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i4 = tid + j * MBS;
+        if (i4 < n4) {
+            const float4 x = xi4[i4], w = wp4[i4];
+            const float4 v = make_float4(x.x + (buf[j].x * r1) * w.x, x.y + (buf[j].y * r1) * w.y,
+                                         x.z + (buf[j].z * r1) * w.z, x.w + (buf[j].w * r1) * w.w);
+            buf[j] = v;
+            xo4[i4] = v;
+            s2 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    }
+    s2 = gl_block_sum<MBS>(s2, sh);
+    const float r2 = rsqrtf(s2 / n + eps2);
+
+    const float4 * wn4 = (const float4 *) wn;
+    float4 * yf4 = (OUT_MODE == 0 || OUT_MODE == 2) ? (float4 *) yv + ro4 : nullptr;
+    if constexpr (OUT_MODE == 2) yq += (int64_t) tk * (n >> 5);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int i4 = tid + j * MBS;
+        if (i4 < n4) {
+            const float4 w = wn4[i4];
+            const float4 yi = make_float4((buf[j].x * r2) * w.x, (buf[j].y * r2) * w.y,
+                                          (buf[j].z * r2) * w.z, (buf[j].w * r2) * w.w);
+            if constexpr (OUT_MODE == 0 || OUT_MODE == 2) {
+                yf4[i4] = yi;
+                if constexpr (OUT_MODE == 2) {
+                    const int b = i4 >> 3, c = tid & 7;
+                    float amax = fmaxf(fmaxf(fabsf(yi.x), fabsf(yi.y)), fmaxf(fabsf(yi.z), fabsf(yi.w)));
+#pragma unroll
+                    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 8));
+                    const float d = amax / 127.0f;
+                    const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(yi.x / d);
+                    const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(yi.y / d);
+                    const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(yi.z / d);
+                    const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(yi.w / d);
+                    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#pragma unroll
+                    for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 8);
+                    gl_q8_1 * bq = yq + b;
+                    bq->qs[4 * c] = q0; bq->qs[4 * c + 1] = q1; bq->qs[4 * c + 2] = q2; bq->qs[4 * c + 3] = q3;
+                    if (c == 0) bq->ds = make_half2(d, d * sum);
+                }
+            } else if constexpr (OUT_MODE == 3) {
+                glw4::store_f4(yi, ylg, i4 >> 3, tk, ntl, nt, tid & 7);
+            }
+        }
+    }
+}
+
+// fused P2P fp16 all-reduce + post-norm + residual add + next-norm (prefill pf_f16, nt * E <= GTS_HALVES, E % 32 == 0).
+// Eliminates the intermediate fp32 t_ buffer (54 MB HBM traffic/call at nt=1024) and runs in 1 launch instead of 3.
+// OUT_MODE: 1 = fp16 xn_, 2 = f32 xn_ + q8_1 (final layer).
+template <int OUT_MODE>
+__global__ void __launch_bounds__(MBS) k_gl_ts_mix_h(
+        const float * __restrict__ xi, const __half * __restrict__ x_in,
+        __half * __restrict__ mine, const __half * __restrict__ other,
+        int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit,
+        const float * __restrict__ wp, float eps1, float * __restrict__ xo,
+        const float * __restrict__ wn, float eps2, void * __restrict__ yv,
+        gl_q8_1 * __restrict__ yq, int n, int nt, int ch) {
+    __shared__ float sh[MBS / 64];
+    const int sl = seq & 1;
+    mine += sl * GTS_HALVES; other += sl * GTS_HALVES; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
+    const int b = blockIdx.x, tid = threadIdx.x;
+    const int r0 = b * ch, r1_row = min(nt, r0 + ch);
+    const int n8 = n >> 3, n4 = n >> 2;
+    const int64_t lo8 = (int64_t) r0 * n8, hi8 = (int64_t) r1_row * n8;
+    for (int64_t i = lo8 + tid; i < hi8; i += MBS) ((uint4 *) mine)[i] = ((const uint4 *) x_in)[i];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile int *) (f_mine + b * GTS_FS) = seq;
+        __threadfence_system();
+        const volatile int * fo = f_other + b * GTS_FS;
+        const unsigned long long t0 = wall_clock64();
+        while (*fo - seq < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+
+    const float4 * wp4 = (const float4 *) wp;
+    const float4 * wn4 = (const float4 *) wn;
+    for (int tk = r0; tk < r1_row; ++tk) {
+        const int64_t ro4 = (int64_t) tk * n4;
+        const uint2 * ah4 = (const uint2 *) x_in + ro4;
+        const uint2 * bh4 = (const uint2 *) other + ro4;
+        float4 buf[4];
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i4 = tid + j * MBS;
+            if (i4 < n4) {
+                const uint2 ua = ah4[i4], ub = bh4[i4];
+                const float2 fa0 = __half22float2(__builtin_bit_cast(__half2, ua.x));
+                const float2 fa1 = __half22float2(__builtin_bit_cast(__half2, ua.y));
+                const float2 fb0 = __half22float2(__builtin_bit_cast(__half2, ub.x));
+                const float2 fb1 = __half22float2(__builtin_bit_cast(__half2, ub.y));
+                const float4 a = make_float4(fa0.x + fb0.x, fa0.y + fb0.y, fa1.x + fb1.x, fa1.y + fb1.y);
+                buf[j] = a;
+                s += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+            }
+        }
+        s = gl_block_sum<MBS>(s, sh);
+        const float r1 = rsqrtf(s / n + eps1);
+
+        const float4 * xi4 = (const float4 *) xi + ro4;
+        float4 * xo4 = (float4 *) xo + ro4;
+        float s2 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i4 = tid + j * MBS;
+            if (i4 < n4) {
+                const float4 x = xi4[i4], w = wp4[i4];
+                const float4 v = make_float4(x.x + (buf[j].x * r1) * w.x, x.y + (buf[j].y * r1) * w.y,
+                                             x.z + (buf[j].z * r1) * w.z, x.w + (buf[j].w * r1) * w.w);
+                buf[j] = v;
+                xo4[i4] = v;
+                s2 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+            }
+        }
+        s2 = gl_block_sum<MBS>(s2, sh);
+        const float r2 = rsqrtf(s2 / n + eps2);
+
+        if constexpr (OUT_MODE == 1) {
+            uint2 * yh4 = (uint2 *) yv + ro4;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int i4 = tid + j * MBS;
+                if (i4 < n4) {
+                    const float4 w = wn4[i4];
+                    const float4 yi = make_float4((buf[j].x * r2) * w.x, (buf[j].y * r2) * w.y,
+                                                  (buf[j].z * r2) * w.z, (buf[j].w * r2) * w.w);
+                    const __half2 h0 = __floats2half2_rn(yi.x, yi.y);
+                    const __half2 h1 = __floats2half2_rn(yi.z, yi.w);
+                    yh4[i4] = make_uint2(__builtin_bit_cast(uint32_t, h0), __builtin_bit_cast(uint32_t, h1));
+                }
+            }
+        } else if constexpr (OUT_MODE == 2) {
+            float4 * yf4 = (float4 *) yv + ro4;
+            gl_q8_1 * yqr = yq + (int64_t) tk * (n >> 5);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int i4 = tid + j * MBS;
+                if (i4 < n4) {
+                    const float4 w = wn4[i4];
+                    const float4 yi = make_float4((buf[j].x * r2) * w.x, (buf[j].y * r2) * w.y,
+                                                  (buf[j].z * r2) * w.z, (buf[j].w * r2) * w.w);
+                    yf4[i4] = yi;
+                    const int qb = i4 >> 3, c = tid & 7;
+                    float amax = fmaxf(fmaxf(fabsf(yi.x), fabsf(yi.y)), fmaxf(fabsf(yi.z), fabsf(yi.w)));
+#pragma unroll
+                    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 8));
+                    const float d = amax / 127.0f;
+                    const int8_t q0 = amax == 0.0f ? 0 : (int8_t) roundf(yi.x / d);
+                    const int8_t q1 = amax == 0.0f ? 0 : (int8_t) roundf(yi.y / d);
+                    const int8_t q2 = amax == 0.0f ? 0 : (int8_t) roundf(yi.z / d);
+                    const int8_t q3 = amax == 0.0f ? 0 : (int8_t) roundf(yi.w / d);
+                    int sum = (int) q0 + (int) q1 + (int) q2 + (int) q3;
+#pragma unroll
+                    for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor(sum, o, 8);
+                    gl_q8_1 * bq = yqr + qb;
+                    bq->qs[4 * c] = q0; bq->qs[4 * c + 1] = q1; bq->qs[4 * c + 2] = q2; bq->qs[4 * c + 3] = q3;
+                    if (c == 0) bq->ds = make_half2(d, d * sum);
+                }
+            }
+        }
+        if (tk + 1 < r1_row) __syncthreads();
+    }
 }
 
 // the pinned buffers: per rank 2 slots (a rank is at most one sum ahead of its peer: the next sum waits for the peer's
@@ -210,6 +448,30 @@ struct GlTsComm {
             k_gl_ts_sum_h<<<nb, 256, 0, s>>>(x_in + o, out + o, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1], m,
                                              dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r]);
         }
+    }
+    // fused fp32 all-reduce + mix_row4 (returns true if fused, false to fall back to sum + launch_mix)
+    template <int OUT_MODE>
+    bool sum_mix(int r, int nt, int E, const float * xi, const float * t_in, const float * wp, float eps1,
+                 float * xo, const float * wn, float eps2, void * yv, gl_q8_1 * yq, uint32_t * ylg, int ntl, hipStream_t s) {
+        if (nt > GTS_NB || (E & 31) != 0 || E > MBS * 16 || (size_t) nt * E > GTS_FLOATS) return false;
+        const uint32_t q = ++seq[r];
+        k_gl_ts_mix_row4<OUT_MODE><<<nt, MBS, 0, s>>>(xi, t_in, dbuf[r][r], dbuf[r][r ^ 1],
+            dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r],
+            wp, eps1, xo, wn, eps2, yv, yq, ylg, E, nt, ntl);
+        return true;
+    }
+    // fused fp16 all-reduce + mix_row4 (returns true if fused, false to fall back to sum_h + launch_mix)
+    template <int OUT_MODE>
+    bool sum_mix_h(int r, int nt, int E, const float * xi, const __half * x_in, const float * wp, float eps1,
+                   float * xo, const float * wn, float eps2, void * yv, gl_q8_1 * yq, hipStream_t s) {
+        if ((E & 31) != 0 || E > MBS * 16 || (size_t) nt * E > GTS_HALVES) return false;
+        const uint32_t q = ++seq[r];
+        const int ch = (nt + GTS_NB - 1) / GTS_NB;
+        const int nb = (nt + ch - 1) / ch;
+        k_gl_ts_mix_h<OUT_MODE><<<nb, MBS, 0, s>>>(xi, x_in, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1],
+            dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r],
+            wp, eps1, xo, wn, eps2, yv, yq, E, nt, ch);
+        return true;
     }
     void check() const {
         if (*(volatile int *) err) {
