@@ -69,6 +69,7 @@ struct NmLive {
     DevBuf moe_logits_, moe_ids_, moe_w_, bar_;
     DevBuf embd_d_;
     DevBuf xf_, xf8_, logits_;
+    DevBuf tkv_, tki_;                       // the top-K passes' candidates (values / ids)
 };
 
 class Nemochonk {
@@ -84,6 +85,9 @@ public:
     // one token at n_past; returns device logits (a pair's head splits the vocabulary: use logits_to_host), n_past + 1
     const float * decode(int32_t token);
     void logits_to_host(float * out) const;  // n_vocab floats, synchronous
+    // the K (1 .. 64) largest logits, largest first, the lower id on ties: a synchronous device top-K of each card's
+    // half of the vocabulary and a merge of the halves (no 1 MB row copy)
+    void topk_to_host(int K, int32_t * ids, float * vals) const;
 
 private:
     NmLive & LV() const;                      // this thread's live state: its rank's current slot

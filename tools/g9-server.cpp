@@ -2837,6 +2837,7 @@ int main(int argc, char ** argv) {
     print_vram_use("g9-server");
     Text & tx = *eng.tx;
     const bool ink_chat = tx.inkling_chat();   // Inkling-family reply blocks and reasoning_effort (Text::inkling_parse)
+    const bool mv_chat = tx.mistral_chat();    // Mistral v15 reply blocks: [THINK] .. [/THINK], [TOOL_CALLS] (Text::mistral_parse)
     std::unique_ptr<Vision> vis;   // --mmproj: image input; encoding is serialised (one mtmd context)
     std::mutex vis_mu;
     const bool glim = arch == Arch::GLIMMER;
@@ -3208,6 +3209,7 @@ int main(int argc, char ** argv) {
             if (!e.value.empty()) in.chat_template_kwargs["reasoning_effort"] = json(e.value).dump();
         }
         const bool ink_tools = ink_chat && !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
+        const bool mv_tools = mv_chat && !in.tools.empty() && in.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE;
         // tool_choice required (or one named function): the reply must be a call
         const bool need_call = !in.tools.empty() && in.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
         // Qwen: the template's required grammar lets text come before the call (and then the model cannot stop);
@@ -3331,8 +3333,9 @@ int main(int argc, char ** argv) {
         sampler_from(body, g);
         for (auto & s : cp.additional_stops) g.stop.push_back(s);
         const bool ic = ink_chat;
-        p.parse = [pp, ic, ink_tools](const std::string & text, bool partial) {
+        p.parse = [pp, ic, ink_tools, mv = mv_chat, mv_tools](const std::string & text, bool partial) {
             if (ic) return Text::inkling_parse(text, ink_tools, partial);
+            if (mv) return Text::mistral_parse(text, mv_tools, partial);
             return common_chat_parse(common_chat_input(text), partial, *pp);
         };
         // Inkling: where its last consumed <|end_message|> ends, so the final step never re-sends the delimiter

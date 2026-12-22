@@ -320,6 +320,22 @@ Order:
      predicts (top-1 96.47 %: a 6-step greedy path agrees 0.965^6 ~ 81 % of the time), so the text path is
      reference-consistent and the number to improve next is the KLD itself (Qwen4's gate is 0.0237, Inkling's 0.0064;
      G4's BF16 router copy alone moved it 0.0978 -> 0.1003).
+   - the reply parser: `Text::mistral_chat()` (the template's source: `[MODEL_SETTINGS]`, `[THINK]`,
+     `[TOOL_CALLS]`) and `Text::mistral_parse()`: the optional `[THINK]` .. `[/THINK]` block into reasoning, the content,
+     then `[TOOL_CALLS]NAME[ARGS]{json}` calls (a JSON object only; without tools a call block stays in the content;
+     partial as `inkling_parse`: a cut-off control token waits, a call shows once its `[ARGS]` is read and its arguments
+     grow). `tools/g9-mvtools-test` (CPU only, no weights) checks the samples and that streaming every byte prefix gives
+     diffs that add up to the final message; `g9-server`'s reply path uses it for this family. `--no-think` now maps to
+     the template's `reasoning_effort` `"low"` (the template accepts low / high / max: no off), verified in the
+     rendered prompt. Note: llama.cpp's own `common_chat_parse` returns these replies as content only (both the Nov-23
+     fork and the vendored Dec-20 tree: `chat_format` PEG_NATIVE, no reasoning, no calls).
+   - the logits path: `Nemochonk::topk_to_host(K, ids, vals)` (K 1..64, largest first, the lower id on ties): two passes
+     of `k_nm_topk` (Qwen35's / Inkling's two-pass block argmax) over each home-side rank's half of the vocabulary, then
+     the halves' tables merged on the host. `g9-gen` uses it when `Sampler::topk_needed() > 0` (greedy: 1) instead of
+     copying the whole 262144-float row (1 MB a token: ~2 ms). Verified: the greedy chat text is byte-identical to the
+     full-row path; decode **62.2 -> 71.5 tok/s** (94 tokens, 1.51 -> 1.32 s); sampled (`--temp 0.7 --top-k 40`) 69.6
+     tok/s. `logits_to_host` and `topk_to_host` now leave the current device at `LV().dev_` (a one-card side would have
+     left it on the other rank's card, and `set_live` would not have switched it back).
 2. prefill: multi-token MoE kernels (an expert's tokens grouped, Qwen4's prefill items / `k_ffm`), attention over a
    chunk, and a shape-keyed launch path (`PF_CLOSED`-like: the decode graphs are fixed-shape). Until then no prompt is
    usable, and MTP verify cannot run either.

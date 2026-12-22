@@ -65,6 +65,10 @@ public:
     // <|content_text|> closed by <|end_message|> (control tokens: print them with piece(t, true)), and thinking is set by
     // the template's reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
     bool inkling_chat() const;
+    // the Mistral v15 template (NemoChonk): [MODEL_SETTINGS]{"reasoning_effort": ..} on the first user turn, [INST]
+    // turns, an optional [THINK] .. [/THINK] block and [TOOL_CALLS]NAME[ARGS]{...} calls in the reply (mistral_parse),
+    // and the template reads reasoning_effort (low, high, max) rather than enable_thinking
+    bool mistral_chat() const;
     // reasoning_effort for a template that is not Inkling's: the values it takes (probed once by rendering a message with
     // each; Qwen4: xhigh high low off, Qwen3.8: xhigh medium low; empty: the template does not read it), and a client's
     // value (none minimal low medium high xhigh max) mapped to the nearest of them. Throws invalid_argument on any other.
@@ -79,6 +83,10 @@ public:
     // the reply-recovery step counts the text up to there as read, so it never re-sends the delimiter
     static common_chat_msg inkling_parse(const std::string & text, bool tools = false, bool partial = false,
                                          size_t * end_at = nullptr);
+    // a Mistral v15 reply (special tokens kept): an optional [THINK] .. [/THINK] reasoning block, the content, then any
+    // number of [TOOL_CALLS]NAME[ARGS]{json} blocks; partial as inkling_parse (a cut-off control token waits, a call
+    // shows once its [ARGS] is read and its arguments grow). Without tools a call block stays in the content as text.
+    static common_chat_msg mistral_parse(const std::string & text, bool tools = false, bool partial = false);
 
 private:
     llama_model * model_ = nullptr;

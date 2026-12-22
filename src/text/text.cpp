@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cctype>
+#include <cstring>
 #include "gguf.h"
 
 namespace g9 {
@@ -75,6 +76,7 @@ common_chat_params Text::chat_params(const std::vector<ChatMsg> & msgs, bool add
     in.use_jinja = true;
     in.enable_thinking = thinking;
     if (!thinking && inkling_chat()) in.chat_template_kwargs["reasoning_effort"] = "0";   // the template ignores enable_thinking
+    else if (!thinking && mistral_chat()) in.chat_template_kwargs["reasoning_effort"] = "\"low\"";   // its minimum (low, high, max: no off)
     return common_chat_templates_apply(tmpl_, in);
 }
 
@@ -124,6 +126,12 @@ EffortPick Text::effort_for(const std::string & want) const {
         if (best < 0 || std::abs(l - lv) < std::abs(best - lv) || (std::abs(l - lv) == std::abs(best - lv) && l > best)) { best = l; p.value = v; }
     }
     return p;
+}
+
+bool Text::mistral_chat() const {
+    const std::string s = common_chat_templates_source(tmpl_);
+    return s.find("[MODEL_SETTINGS]") != std::string::npos && s.find("[THINK]") != std::string::npos &&
+           s.find("[TOOL_CALLS]") != std::string::npos;
 }
 
 bool Text::inkling_chat() const {
@@ -248,6 +256,81 @@ common_chat_msg Text::inkling_parse(const std::string & text, bool tools, bool p
     }
     if (st == TOOL) close_tool(false);
     else if (st == HEAD && !partial) m.content += label;
+    return m;
+}
+
+// the longest k (1 .. strlen(tok) - 1) such that s ends with a prefix of tok of k bytes: a control token cut off in a
+// streaming prefix (0: no cut-off). `from`: the token cannot start before that offset
+static size_t mv_tail_prefix(const std::string & s, size_t from, const char * tok) {
+    const size_t n = strlen(tok);
+    if (s.size() <= from) return 0;
+    for (size_t k = std::min(n - 1, s.size() - from); k >= 1; --k)
+        if (s.compare(s.size() - k, k, tok, k) == 0) return k;
+    return 0;
+}
+
+common_chat_msg Text::mistral_parse(const std::string & text, bool tools, bool partial) {
+    static const char * const TH = "[THINK]", * const ETH = "[/THINK]", * const TC = "[TOOL_CALLS]", * const AR = "[ARGS]";
+    const std::string ETh = ETH, TCt = TC, ARt = AR;
+    common_chat_msg m;
+    m.role = "assistant";
+    size_t i = 0;
+    if (text.compare(0, strlen(TH), TH) == 0) {   // the reasoning block first, if the model wrote one
+        i = strlen(TH);
+        const size_t q = text.find(ETh, i);
+        if (q != std::string::npos) {
+            m.reasoning_content = text.substr(i, q - i);
+            i = q + ETh.size();
+        } else {   // still thinking (or no closing token at all)
+            const size_t hold = partial ? mv_tail_prefix(text, i, ETH) : 0;
+            m.reasoning_content = text.substr(i, text.size() - i - hold);
+            return m;
+        }
+    } else if (partial && mv_tail_prefix(text, 0, TH) == text.size()) {
+        return m;   // waiting for the rest of a leading [THINK]
+    }
+    while (i < text.size()) {
+        const size_t p = text.find(TCt, i);
+        if (p == std::string::npos) {   // the rest is content (a cut-off [TOOL_CALLS] at the end waits)
+            const size_t hold = partial ? mv_tail_prefix(text, i, TC) : 0;
+            m.content += text.substr(i, text.size() - i - hold);
+            break;
+        }
+        m.content += text.substr(i, p - i);
+        const size_t q = text.find(ARt, p + TCt.size());
+        if (q == std::string::npos || q == p + TCt.size()) {   // the call's name is not complete yet
+            if (partial) break;
+            m.content += text.substr(p);   // not a call after all
+            break;
+        }
+        std::string name = text.substr(p + TCt.size(), q - (p + TCt.size()));
+        while (!name.empty() && isspace((unsigned char) name.front())) name.erase(name.begin());
+        while (!name.empty() && isspace((unsigned char) name.back())) name.pop_back();
+        const size_t a = q + ARt.size();
+        if (!tools || name.empty()) {   // no tools: the block (its arguments too) stays in the content
+            m.content += text.substr(p, a - p);
+            i = a;
+            continue;
+        }
+        size_t ws = a;
+        while (ws < text.size() && isspace((unsigned char) text[ws])) ++ws;
+        const bool has = ws < text.size(), obj = has && text[ws] == '{';
+        if (has && !obj) {   // not a JSON object: the block is text (a streaming prefix waits for the rest)
+            if (partial) break;
+            m.content += text.substr(p);
+            break;
+        }
+        bool bad = false;
+        const size_t ae = obj ? ink_json_end(text, ws, &bad) : std::string::npos;
+        const bool complete = obj && ae != std::string::npos && !bad;
+        if (!complete && !has && partial) break;   // nothing after [ARGS] yet: wait for its first byte
+        common_chat_tool_call tc;
+        tc.name = name;
+        tc.arguments = complete ? text.substr(a, ae - a) : text.substr(a);   // a prefix: the arguments so far
+        m.tool_calls.push_back(tc);
+        if (!complete) break;
+        i = ae;
+    }
     return m;
 }
 

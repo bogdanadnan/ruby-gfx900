@@ -634,6 +634,48 @@ static inline void nm_tr(const char * a, int il, const char * b = "") {
     static const bool sy = getenv("G9_NM_SYNC") != nullptr;
     if (sy) { const hipError_t e = hipDeviceSynchronize(); if (e != hipSuccess) { fprintf(stderr, "nmtr FAULT %s %d %s\n", a, il, b); fflush(stderr); } G9_CK(e); }
 }
+// top-K of a logits half (two passes of one kernel, as Qwen35's / Inkling's k_topk): blocks of 1024 threads x P
+// values held in registers, K rounds of a block argmax (the lower id on ties), the winner knocked out each round.
+// Pass 1: 4096 logits a block -> K candidates a block; pass 2: one block over those.
+template <int P>
+__global__ void __launch_bounds__(1024) k_nm_topk(const float * __restrict__ x, const int * __restrict__ xi, int n, int K,
+                                                  float * __restrict__ ov, int * __restrict__ oi, int os) {
+    __shared__ float rv[16]; __shared__ int ri[16]; __shared__ int win;
+    const int t = threadIdx.x, base = blockIdx.x * 1024 * P;
+    float v[P]; int id[P];
+#pragma unroll
+    for (int p = 0; p < P; ++p) {
+        const int i = base + p * 1024 + t;
+        v[p] = i < n ? x[i] : -INFINITY;
+        id[p] = i < n ? (xi ? xi[i] : i) : 0x7fffffff;   // xi: the values' own ids (pass 2 reads candidates)
+    }
+    for (int k = 0; k < K; ++k) {
+        float bv = v[0]; int bi = id[0];
+#pragma unroll
+        for (int p = 1; p < P; ++p) if (v[p] > bv || (v[p] == bv && id[p] < bi)) { bv = v[p]; bi = id[p]; }
+#pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+            if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+        }
+        if ((t & 63) == 0) { rv[t >> 6] = bv; ri[t >> 6] = bi; }
+        __syncthreads();
+        if (t < 64) {
+            bv = t < 16 ? rv[t] : -INFINITY; bi = t < 16 ? ri[t] : 0x7fffffff;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float a = __shfl_xor(bv, o, 64); const int ai = __shfl_xor(bi, o, 64);
+                if (a > bv || (a == bv && ai < bi)) { bv = a; bi = ai; }
+            }
+            if (t == 0) { ov[blockIdx.x * K + k] = bv; oi[blockIdx.x * K + k] = bi; win = bi; }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int p = 0; p < P; ++p) if (id[p] == win) v[p] = -INFINITY;
+        __syncthreads();
+    }
+}
+
 // ------------------------------------------------------------------ the pair's all-reduce (through the pair's P2P link;
 // host memory when the cards cannot reach each other)
 
@@ -1783,7 +1825,7 @@ __global__ void __launch_bounds__(256) k_nm_rbf16(const uint8_t * __restrict__ s
 static std::vector<DevBuf *> nm_live_regs(NmLive & v) {
     return {&v.streams_, &v.xa_, &v.xb_, &v.aq8_, &v.bq8_, &v.out_, &v.qk_, &v.ao_, &v.ao8_, &v.kd_, &v.vd_, &v.qkv_, &v.galpha_, &v.gbeta_, &v.gg_,
             &v.gdp_, &v.gdp8_, &v.mid_, &v.mid8_, &v.sh_, &v.part_, &v.ou2_, &v.bar_, &v.lat_, &v.lat8_, &v.up10_, &v.up10_8_, &v.dn10_, &v.glat_,
-            &v.moe_logits_, &v.moe_ids_, &v.moe_w_, &v.embd_d_, &v.xf_, &v.xf8_, &v.logits_};
+            &v.moe_logits_, &v.moe_ids_, &v.moe_w_, &v.embd_d_, &v.xf_, &v.xf8_, &v.logits_, &v.tkv_, &v.tki_};
 }
 
 static thread_local NmLive * nm_tl_live = nullptr;   // this thread's slot
@@ -1920,7 +1962,9 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             (int64_t) std::max(NZ, 1) * mff_e * 4, (int64_t) std::max(NZ, 1) * (int64_t) q8_bytes(mff_e), (int64_t) std::max(NZ, 1) * c_.moe_latent * 4,
             (int64_t) (c_.n_expert + c_.moe_latent) * 4,
             (int64_t) std::max(c_.n_expert, 1) * 4, (int64_t) std::max(NZ, 1) * 4, (int64_t) std::max(NZ, 1) * 4,
-            (int64_t) E * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) (c_.n_vocab / NG_ + 64) * 4};
+            (int64_t) E * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) (c_.n_vocab / NG_ + 64) * 4,
+            (int64_t) ((c_.n_vocab / NG_ + 4095) / 4096 + 1) * 64 * 4,
+            (int64_t) ((c_.n_vocab / NG_ + 4095) / 4096 + 1) * 64 * 4};   // the top-K candidates: values, ids
         live_.resize(slots_.size());
         for (int si = 0; si < (int) slots_.size(); ++si) {
             NmSlot & T = slots_[si];
@@ -2770,6 +2814,41 @@ void Nemochonk::logits_to_host(float * out) const {
         G9_CK(hipMemcpy(lpin_ + (size_t) r * n, v.logits_.p, n * 4, hipMemcpyDeviceToHost));
     }
     memcpy(out, lpin_, (size_t) c_.n_vocab * 4);
+    G9_CK(hipSetDevice(LV().dev_));   // a one-card side: slot_of(0, 0) would not switch it back in set_live
+}
+
+void Nemochonk::topk_to_host(int K, int32_t * ids, float * vals) const {
+    if (K < 1 || K > 64) throw std::runtime_error("nemochonk: top-k 1..64");
+    if (NG_ > 8) throw std::runtime_error("nemochonk: top-k needs at most 8 cards a side");
+    const int hn = c_.n_vocab / NG_, nb = (hn + 4095) / 4096, m = nb * K;
+    if ((int64_t) (nb + 1) * 64 < m + K) throw std::runtime_error("nemochonk: top-k scratch too small");
+    float rv[8][64]; int32_t ri[8][64];
+    for (int r = 0; r < NG_; ++r) {
+        const NmLive & v = live_[slot_of(home_side(), r)];
+        G9_CK(hipSetDevice(v.dev_));
+        float * cv = v.tkv_.as<float>(); int * ci = v.tki_.as<int>();
+        k_nm_topk<4><<<dim3(nb, 1), 1024, 0, v.st_>>>(v.logits_.as<float>(), nullptr, hn, K, cv, ci, m);
+        float * fv = cv + m; int * fi = ci + m;
+        k_nm_topk<4><<<dim3(1, 1), 1024, 0, v.st_>>>(cv, ci, m, K, fv, fi, K);   // m <= 32 x 64, P = 4 holds 4096
+        G9_CK(hipMemcpyAsync(rv[r], fv, (size_t) K * 4, hipMemcpyDeviceToHost, v.st_));
+        G9_CK(hipMemcpyAsync(ri[r], fi, (size_t) K * 4, hipMemcpyDeviceToHost, v.st_));
+        G9_CK(hipStreamSynchronize(v.st_));
+    }
+    G9_CK(hipSetDevice(LV().dev_));   // as the caller's live slot expects
+    int pos[8] = {0};
+    for (int k = 0; k < K; ++k) {   // the halves' tables merged: the larger value first, the lower id on ties
+        int best = -1;
+        for (int r = 0; r < NG_; ++r) {
+            if (pos[r] >= K) continue;
+            if (best < 0) { best = r; continue; }
+            const float a = rv[r][pos[r]], b = rv[best][pos[best]];
+            if (a > b || (a == b && r * hn + ri[r][pos[r]] < best * hn + ri[best][pos[best]])) best = r;
+        }
+        if (best < 0) { ids[k] = -1; vals[k] = -INFINITY; continue; }
+        ids[k] = best * hn + ri[best][pos[best]];
+        vals[k] = rv[best][pos[best]];
+        ++pos[best];
+    }
 }
 
 } // namespace g9

@@ -428,9 +428,17 @@ int main(int argc, char ** argv) {
             const int V = m.n_vocab();
             Sampler smp(sp, V);
             std::vector<float> lg(V);
+            const int kn = smp.topk_needed();   // greedy: 1, top_k <= 64: top_k; 0: the whole row (penalties, no top-k)
+            std::vector<int32_t> tkid((size_t) std::max(kn, 1));
+            std::vector<float> tkval((size_t) std::max(kn, 1));
+            auto read_logits = [&]() {   // the device top-K when the sampler needs only that: the whole row is 1 MB a token
+                if (kn > 0) m.topk_to_host(kn, tkid.data(), tkval.data());
+                else m.logits_to_host(lg.data());
+            };
+            auto sample_next = [&]() { return kn > 0 ? smp.sample_topk(tkid.data(), tkval.data(), kn) : smp.sample(lg.data()); };
             auto t0 = clk::now();
             for (int32_t t : toks) m.decode(t);   // the prompt token by token: the decode path is the only one
-            m.logits_to_host(lg.data());
+            read_logits();
             for (int32_t t : toks) smp.accept(t);
             smp.begin_reply();
             auto t1 = clk::now();
@@ -438,13 +446,13 @@ int main(int argc, char ** argv) {
             fflush(stdout);
             int n = 0;
             for (; n < n_gen; ++n) {
-                const int32_t t = smp.sample(lg.data());
+                const int32_t t = sample_next();
                 smp.accept(t);
                 if (tx.is_eog(t)) break;
                 printf("%s", tx.piece(t).c_str());
                 fflush(stdout);
                 m.decode(t);
-                m.logits_to_host(lg.data());
+                read_logits();
             }
             auto t2 = clk::now();
             const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
