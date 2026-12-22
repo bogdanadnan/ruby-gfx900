@@ -78,7 +78,8 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + the hyper-connection reads one pass (`k_nm_read` 512 threads, the mixed values kept in registers; `k_nm_ffn` phase 0 the same) | 53.8 | 0.1007 | 96.47 % |
 | + `write_hc` folded into the pair's all-reduce (`k_nm_ts_sum`) after the mixer's last matvec | **53.9** | 0.1002 | 96.47 % |
 | same build, `G9_NM_NOMV=1` (every matvec skipped): the floor | 117.9 | - | - |
-| + `mv_q8_quad` for the GDP layer's four matvecs (q, k, v, gate) and `mv_q8_pair` for attention k + v | **54.8** | 0.1008 | 96.08 % |
+| + `mv_q8_quad` for the GDP layer's four matvecs (q, k, v, gate) and `mv_q8_pair` for attention k + v | 54.8 | 0.1008 | 96.08 % |
+| + the GDP mixer's six small kernels in one launch (`k_nm_gdp_mix`: conv + dot rows | l2norm + gates | delta steps | head norm + q8) | **56.9** | 0.1002 | 96.08 % |
 
 ## 7. Progress log
 
@@ -184,6 +185,12 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   launch (`blockIdx.z` the matrix: 24 + 72 + 36 + 12 row groups at once, against 6 launches with the split-K
   combines); `mv_q8_pair` does attention k + v (both 256 rows). 53.9 -> 54.8 tok/s. Both fall back to `mv` when the
   shapes do not fit (G9_PAIR=0 turns them off).
+* the GDP mixer's six kernels in one, `k_nm_gdp_mix` (grid = `ffn_g_` blocks of 256, the grid barrier between phases):
+  conv (strided over the blocks) and the alpha/beta dot rows (a row a block) | l2norm of q and k (a row a block) and
+  the gates (the first spare block, `n_dr + 1`) | the delta steps (a block a head) | the head norm + silu gate + q8_1
+  (a block a head). Same arithmetic as the six; a GDP layer is 13 launches before the last round, 4 now (quad,
+  this, `attn_output` + its sum with the hc write, the MoE kernel). `G9_NM_NOGDPMIX=1` keeps the six. 54.8 -> 56.9
+  tok/s.
 * open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
   the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's phase 4 (a wave a row group like phase 3: the 8 blocks with a third unit are the tail), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
   (recorded graph, prefill), fusing the attention/GDP mixer launches.

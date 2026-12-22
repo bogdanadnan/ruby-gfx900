@@ -1464,6 +1464,108 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
 #undef NM_TS
 }
 
+// the GDP mixer's six small kernels in one launch: conv (all blocks) and the alpha/beta rows (a row a block) | barrier |
+// the l2norm of q and k (a row a block) and the gates (a spare block) | barrier | the delta steps (a block a head) |
+// barrier | the head norm, its silu gate and q8_1 (a block a head). The same arithmetic as k_nm_conv / k_nm_dot_rows /
+// k_nm_l2norm / k_nm_gates / k_nm_gdp / k_nm_gdn_norm, with the block 256 threads and the grid every block resident
+struct NmGdpArgs {
+    float * qkv, * conv_st; const float * conv_w;
+    const float * xa, * W0, * W1, * dtb, * sa, * wnorm, * gatev;
+    float * ga, * gb, * gg, * ssm, * gdp;
+    nm_q8_1 * gdp8;
+    int E, H, H3, DL, VG, SR, D;
+    float eps, dmin, scale;
+    unsigned * bar; unsigned target; int * err; unsigned long long lim;
+};
+__global__ void __launch_bounds__(256) k_nm_gdp_mix(const NmGdpArgs A) {
+    __shared__ float sh[8];
+    const int b = blockIdx.x, G = gridDim.x, t = threadIdx.x, T = (int) blockDim.x;
+    const int n_dr = A.H + A.SR * A.H;
+    for (int c = b * T + t; c < A.D; c += G * T) {   // conv
+        float * s = A.conv_st + (size_t) c * 3;
+        const float xc = A.qkv[c];
+        const float v = s[0] * A.conv_w[c * 4] + s[1] * A.conv_w[c * 4 + 1] + s[2] * A.conv_w[c * 4 + 2] + xc * A.conv_w[c * 4 + 3];
+        A.qkv[c] = v / (1.0f + expf(-v));
+        s[0] = s[1]; s[1] = s[2]; s[2] = xc;
+    }
+    if (b < n_dr) {   // alpha / beta rows on xa
+        const float * wr = b < A.H ? A.W0 + (size_t) b * A.E : A.W1 + (size_t) (b - A.H) * A.E;
+        float s = 0.0f;
+        for (int i = t; i < A.E; i += T) s += wr[i] * A.xa[i];
+        s = nm_sum(s, sh);
+        if (t == 0) { if (b < A.H) A.ga[b] = s; else A.gb[b - A.H] = s; }
+    }
+    nm_grid_barrier(A.bar, A.target, A.err, A.lim);
+    if (b < n_dr) {   // l2norm of q (0..H-1) and k (H..n_dr-1)
+        float * xr = b < A.H ? A.qkv + (size_t) b * A.DL : A.qkv + (size_t) A.H * A.DL + (size_t) (b - A.H) * A.DL;
+        float s = 0.0f;
+        for (int i = t; i < A.DL; i += T) s += xr[i] * xr[i];
+        s = nm_sum(s, sh);
+        const float sc = rsqrtf(s / A.DL + 1e-6f / A.DL) * rsqrtf((float) A.DL);
+        for (int i = t; i < A.DL; i += T) xr[i] *= sc;
+    }
+    if (b == n_dr) {   // g = softplus(alpha + dt) * a, beta = sigmoid(beta)
+        if (t < A.H) {
+            const float x = A.ga[t] + A.dtb[t];
+            const float sp = x > 20.0f ? x : log1pf(expf(x));
+            float gg = sp * A.sa[t];
+            if (A.dmin < 0.0f) gg = fminf(fmaxf(gg, A.dmin), 0.0f);
+            A.gg[t] = gg;
+        }
+        for (int j = t; j < A.H3; j += T) A.gb[j] = 1.0f / (1.0f + expf(-A.gb[j]));
+    }
+    nm_grid_barrier(A.bar, A.target + (unsigned) G, A.err, A.lim);
+    if (b < A.H) {   // the delta steps, a block a head
+        constexpr int NC = 32;   // DL / 4
+        const int h = b, j = t >> 2, sub = t & 3;
+        float * row = A.ssm + ((size_t) h * 64 + j) * A.DL + sub * NC;
+        float m[NC];
+#pragma unroll
+        for (int i = 0; i < NC; ++i) m[i] = row[i];
+        const float eg = expf(A.gg[h]);
+        const float * q = A.qkv, * k = A.qkv + (size_t) A.H * A.DL, * v = A.qkv + (size_t) A.H * A.DL * (1 + A.SR);
+        for (int step = 0; step < A.SR; ++step) {
+            const float dec = step == 0 ? eg : 1.0f;
+            const float * ks = k + ((size_t) step * A.H + h) * A.DL + sub * NC;
+            float kv[NC];
+#pragma unroll
+            for (int i = 0; i < NC; ++i) kv[i] = ks[i];
+            float dot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) dot += m[i] * kv[i];
+            dot += __shfl_xor(dot, 1, 64); dot += __shfl_xor(dot, 2, 64);
+            const float vv = v[((size_t) step * A.H + h) * 64 + j];
+            const float delta = (vv - dec * dot) * A.gb[step * A.H + h];
+#pragma unroll
+            for (int i = 0; i < NC; ++i) m[i] = dec * m[i] + kv[i] * delta;
+        }
+        const float * qh = q + (size_t) h * A.DL + sub * NC;
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < NC; ++i) acc += m[i] * qh[i];
+        acc += __shfl_xor(acc, 1, 64); acc += __shfl_xor(acc, 2, 64);
+        if (sub == 0) A.gdp[h * 64 + j] = acc * A.scale;
+#pragma unroll
+        for (int i = 0; i < NC; ++i) row[i] = m[i];
+    }
+    nm_grid_barrier(A.bar, A.target + 2u * (unsigned) G, A.err, A.lim);
+    if (b < A.H) {   // y = out * silu(gate), the per-head rms * norm, and its q8_1
+        float * xr = A.gdp + (size_t) b * A.VG;
+        float y = 0.0f, s = 0.0f;
+        if (t < A.VG) {
+            const float gt = A.gatev[(size_t) b * A.VG + t];
+            y = xr[t] * (gt / (1.0f + expf(-gt)));
+            s = y * y;
+        }
+        s = nm_sum(s, sh);
+        if (t < A.VG) {
+            const float v = y * rsqrtf(s / A.VG + A.eps) * A.wnorm[(size_t) b * A.VG + t];
+            xr[t] = v;
+            nm_q8_store(v, (int64_t) b * A.VG + t, A.gdp8);
+        }
+    }
+}
+
 // host: the card's CU count (cached), the fused kernel's deadline (2 s in wall clocks)
 static int nm_cu(int dev) {
     static int cu[64] = {};
@@ -1920,25 +2022,44 @@ bool Nemochonk::run_gdp(int il) {
     }
     nm_tr("gdp conv", il);
     nm_dbg("qkv_raw", il, qkv, D);
-    k_nm_conv<<<(D + 255) / 256, 256, 0, st_>>>(GV(il, 0), qkv, S().convs[il].as<float>(), D);
-    nm_tr("gdp l2norm", il);
-    k_nm_l2norm<<<H + SR * H, DL, 0, st_>>>(qkv, H, qkv + ok, DL, 1e-6f);
-    nm_dbg("qkv_conv_norm", il, qkv, D);
-    nm_tr("gdp dot", il);
-    k_nm_dot_rows<<<H + SR * H, 256, 0, st_>>>(GV(il, 1), GV(il, 2), xa_.as<float>(), galpha_.as<float>(), gbeta_.as<float>(), H, E_);
-    nm_tr("gdp gates", il);
-    k_nm_gates<<<1, 128, 0, st_>>>(galpha_.as<float>(), GV(il, 3), GV(il, 4), gbeta_.as<float>(), gg_.as<float>(), H, SR * H, c_.decay_min);
-    nm_dbg("gdn_alpha", il, galpha_.as<float>(), H);
-    nm_dbg("gdn_beta", il, gbeta_.as<float>(), SR * H);
-    nm_dbg("gdn_decay", il, gg_.as<float>(), H);
-    nm_tr("gdp delta", il);
-    k_nm_gdp<<<H, 256, 0, st_>>>(S().ssm[il].as<float>(), qkv + oq, qkv + ok, qkv + ov, gg_.as<float>(), gbeta_.as<float>(),
-                                 gdp_.as<float>(), H, DL, SR, 1.0f / sqrtf((float) DL));
-    nm_dbg("gdp_out", il, gdp_.as<float>(), H * VG);
-    nm_dbg("gdp_gate", il, ao_.as<float>(), H * VG);
-    nm_tr("gdp gdn", il);
-    k_nm_gdn_norm<<<H, VG, 0, st_>>>(gdp_.as<float>(), ao_.as<float>(), GV(il, 5), (nm_q8_1 *) gdp8_.p, VG, c_.eps);
-    nm_dbg("gdp_normed", il, gdp_.as<float>(), H * VG);
+    const int n_dr = H + SR * H, G = ffn_g_;
+    static const bool nomix = getenv("G9_NM_NOGDPMIX") != nullptr;
+    if (!nomix && G > n_dr && G >= H && DL == 128) {   // the mixer's six small kernels in one launch
+        NmGdpArgs A{};
+        A.qkv = qkv; A.conv_st = S().convs[il].as<float>(); A.conv_w = GV(il, 0);
+        A.xa = xa_.as<float>(); A.W0 = GV(il, 1); A.W1 = GV(il, 2); A.dtb = GV(il, 3); A.sa = GV(il, 4);
+        A.wnorm = GV(il, 5); A.gatev = ao_.as<float>();
+        A.ga = galpha_.as<float>(); A.gb = gbeta_.as<float>(); A.gg = gg_.as<float>();
+        A.ssm = S().ssm[il].as<float>(); A.gdp = gdp_.as<float>(); A.gdp8 = (nm_q8_1 *) gdp8_.p;
+        A.E = E_; A.H = H; A.H3 = SR * H; A.DL = DL; A.VG = VG; A.SR = SR; A.D = D;
+        A.eps = c_.eps; A.dmin = c_.decay_min; A.scale = 1.0f / sqrtf((float) DL);
+        A.bar = bar_.as<unsigned>(); A.target = bar_next_[cur_slot()] + (unsigned) G;
+        A.err = (int *) bar_.as<unsigned>() + 1; A.lim = nm_lim2(dev_);
+        bar_next_[cur_slot()] += 3u * (unsigned) G;
+        k_nm_gdp_mix<<<G, 256, 0, st_>>>(A);
+        nm_dbg("qkv_conv_norm", il, qkv, D);
+        nm_dbg("gdn_alpha", il, galpha_.as<float>(), H);
+        nm_dbg("gdn_beta", il, gbeta_.as<float>(), SR * H);
+        nm_dbg("gdn_decay", il, gg_.as<float>(), H);
+        nm_dbg("gdp_out", il, gdp_.as<float>(), H * VG);
+        nm_dbg("gdp_gate", il, ao_.as<float>(), H * VG);
+        nm_dbg("gdp_normed", il, gdp_.as<float>(), H * VG);
+    } else {
+        k_nm_conv<<<(D + 255) / 256, 256, 0, st_>>>(GV(il, 0), qkv, S().convs[il].as<float>(), D);
+        k_nm_l2norm<<<n_dr, DL, 0, st_>>>(qkv, H, qkv + ok, DL, 1e-6f);
+        nm_dbg("qkv_conv_norm", il, qkv, D);
+        k_nm_dot_rows<<<n_dr, 256, 0, st_>>>(GV(il, 1), GV(il, 2), xa_.as<float>(), galpha_.as<float>(), gbeta_.as<float>(), H, E_);
+        k_nm_gates<<<1, 128, 0, st_>>>(galpha_.as<float>(), GV(il, 3), GV(il, 4), gbeta_.as<float>(), gg_.as<float>(), H, SR * H, c_.decay_min);
+        nm_dbg("gdn_alpha", il, galpha_.as<float>(), H);
+        nm_dbg("gdn_beta", il, gbeta_.as<float>(), SR * H);
+        nm_dbg("gdn_decay", il, gg_.as<float>(), H);
+        k_nm_gdp<<<H, 256, 0, st_>>>(S().ssm[il].as<float>(), qkv + oq, qkv + ok, qkv + ov, gg_.as<float>(), gbeta_.as<float>(),
+                                     gdp_.as<float>(), H, DL, SR, 1.0f / sqrtf((float) DL));
+        nm_dbg("gdp_out", il, gdp_.as<float>(), H * VG);
+        nm_dbg("gdp_gate", il, ao_.as<float>(), H * VG);
+        k_nm_gdn_norm<<<H, VG, 0, st_>>>(gdp_.as<float>(), ao_.as<float>(), GV(il, 5), (nm_q8_1 *) gdp8_.p, VG, c_.eps);
+        nm_dbg("gdp_normed", il, gdp_.as<float>(), H * VG);
+    }
     nm_tr("gdp wo", il);
     return mv(il, "attn_output.weight", gdp_.as<float>(), gdp8_.p, out_.as<float>(), true, "hc_attn_mix.weight", "hc_attn_write.weight");
 }
