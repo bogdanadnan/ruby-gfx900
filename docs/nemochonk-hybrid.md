@@ -44,7 +44,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | id | status | Qwen4 | Nemochonk | plan |
 |----|--------|-------|-----------|------|
 | G13 | [x] | rank 1's work on a **worker thread** (`TsWorker`), a complete per-rank object (`TsRankArg` / peer instance) | rank 1's enqueue on a `std::thread`, the live state (stream, pinned stage, 36 scratch buffers, the current card) per slot in `NmLive` and the current slot a `thread_local` pointer (`LV()` / `set_live()`), so both ranks enqueue at once; `pass()` hands out the pass's exchange sequences before the split | done: bit-identical (KLD 0.100246 / 96.08 %), 56.8 -> 57.1 tok/s |
-| G14 | [x] | `q4_graph.inc`: the forward replayed as a recorded graph with integer arguments (`QInt<...>`, `Q4Step`), `pf_reset()` / `PF_CLOSED` handshake so a rank that throws never leaves the peer waiting | a graph a card (its side's layers and the head), replayed by `DGraphs`; the step's per-token values on the card (`k_nm_step`: the position, the barrier and sequence bases) and the kernels' `DInt` offsets; `G9_NM_GRAPH=0` keeps every kernel launched one by one | done, 60.5-61.6 tok/s; open: a run-to-run nondeterminism of ~0.001 in mean KLD (see the log) |
+| G14 | [x] | `q4_graph.inc`: the forward replayed as a recorded graph with integer arguments (`QInt<...>`, `Q4Step`), `pf_reset()` / `PF_CLOSED` handshake so a rank that throws never leaves the peer waiting | a graph a card (its side's layers and the head), replayed by `DGraphs`; the step's per-token values on the card (`k_nm_step`: the position, the barrier and sequence bases) and the kernels' `DInt` offsets; `G9_NM_GRAPH=0` keeps every kernel launched one by one | done: 61.0 tok/s, bit-identical to the plain path (KLD 0.100098, same top 96.47 %) |
 
 ## 5. Robustness / telemetry
 
@@ -82,7 +82,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + the GDP mixer's six small kernels in one launch (`k_nm_gdp_mix`: conv + dot rows | l2norm + gates | delta steps | head norm + q8) | **56.9** | 0.1002 | 96.08 % |
 | + `k_nm_wo_hc` behind `G9_NM_WOHC=1` (output projection + pair sum + hc write in one launch): faster, less accurate | 57.6 | 0.1196 | 95.29 % |
 | + G13 (per-rank live state, rank 1 enqueued by a worker thread) | 57.1 | 0.1002 | 96.08 % |
-| + G14 (a recorded decode graph a card, the step's values read on the card) | **61.5** | 0.1002-0.1023 | 96.08-96.47 % |
+| + G14 (a recorded decode graph a card, the step's values read on the card) | **61.0** | 0.1001 | 96.47 % |
 
 ## 7. Progress log
 
@@ -224,9 +224,21 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   `nm_run_side` advances `bar_next_` / `NmComm::seq[r]` by the amounts the recorded pass did (`NmGraphs::bar_d/seq_d`).
   Each read of the step is by thread 0 and broadcast through shared memory (`nm_step_1/2`), so it cannot come from a
   stale line of the card's cache. `G9_NM_GRAPH=0` (or `G9_GRAPH=0`, or any of the debug knobs, which read or record
-  inside a pass) launches every kernel one by one; `G9_GRAPH_STAT=1` prints the captures and replays. 57.1 -> 60.5-61.6
-  tok/s (the launch gaps: ~240 launches a card a token at 2.05 us each, 1.5 us inside a graph).
-  Open: the mean KLD is not deterministic run to run (0.1002-0.1024 with the same binary, same top 96.08-96.47 %),
-  which the G13 build was not: a race of some kind, to be bisected (G13 first).
-* open, in order: the nondeterminism above, the attention layers' three small kernels (kv_store, attn, quantize - 8 layers), k_nm_ffn's phase 4 tail (the 8 blocks with a third unit need a cross-block partial), G3 (mirror the
+  inside a pass) launches every kernel one by one; `G9_GRAPH_STAT=1` prints the captures and replays. 57.1 -> 61.0
+  tok/s (the launch gaps: ~240 launches a card a token at 2.05 us each, 1.5 us inside a graph) and the replay is
+  bit-identical to the plain path (KLD 0.100098, same top 96.47 %, 61.0 tok/s with graphs, 56.1 without).
+* the race the first G14 build showed (mean KLD wandering 0.0999-0.1024 run to run while the plain path was
+  deterministic) and what it was: `k_nm_ffn`'s merged phase 5+6 wrote `A.lat` as float4 (thread t: floats 4t..4t+3) in
+  the pair exchange's read loop and read it back as floats (thread t: t, t + 512, ...) in the rmsnorm right after, with
+  no `__syncthreads()` between: a cross-thread dependency inside block 0, hidden by the launch gaps, a race once the
+  graph ran the block's phases back to back. Bisected with debug masks: graphs without pair communication
+  (`G9_NM_NOSUM`) identical, without the fused kernel's exchanges (`G9_NM_NOXCH`) identical, with only the per-block
+  exchange on (`G9_NM_XOFF=1`) varying, with the phase 5 latent exchange off (`G9_NM_XOFF=2`) identical. Fixed: one
+  `__syncthreads()`. Two other things from the hunt that stayed: the hop's blocking `hipMemcpy` (the legacy stream)
+  fails with "operation would make the legacy stream depend on a capturing stream" while the *other* rank's thread is
+  inside `hipStreamBeginCapture` (now stream-relative `hipMemcpyAsync` + stream sync); the exchange flags are
+  system-scope `__hip_atomic_store/load` with RELEASE/ACQUIRE (as qwen4's `xswap`, were volatile) and the exchange
+  number advances per kind (`3 * il + 0/1/2`, the mixer after `3 * n_layer`) so a plane alternates between layers
+  instead of being reused by the next one.
+* open, in order: the attention layers' three small kernels (kv_store, attn, quantize - 8 layers), k_nm_ffn's phase 4 tail (the 8 blocks with a third unit need a cross-block partial), G3 (mirror the
   router), G8 (split-K partials summed by the same kernel as the cross-card sum), G5 (prefill columns).

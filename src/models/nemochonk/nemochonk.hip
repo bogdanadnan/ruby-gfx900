@@ -650,11 +650,10 @@ __global__ void __launch_bounds__(256) k_nm_ts_sum(float * __restrict__ x, float
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile int *) (f_mine + blockIdx.x * NMTS_FS) = seq;
-        __threadfence_system();
-        const volatile int * fo = f_other + blockIdx.x * NMTS_FS;
+        __hip_atomic_store(f_mine + blockIdx.x * NMTS_FS, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const int * fo = f_other + blockIdx.x * NMTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (__hip_atomic_load(fo, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - seq < 0) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
         }
@@ -1207,12 +1206,11 @@ static __device__ __forceinline__ void nm_xchg(const NmFfnArgs & A, const float 
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile int *) fm = (int) seq;
-        __threadfence_system();
+        __hip_atomic_store(fm, (int) seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         if (!A.xns) {
-            const volatile int * fov = fo;
+            const int * fov = fo;
             const unsigned long long t0 = wall_clock64();
-            while (*fov - (int) seq < 0) {
+            while (__hip_atomic_load(fov, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - (int) seq < 0) {
                 __builtin_amdgcn_s_sleep(2);
                 if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) seq; break; }
             }
@@ -1404,8 +1402,8 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     // whole 768 floats in the block-0 plane) and the routed rmsnorm + q8_1. The per-block flags of the old phases 5
     // and 7 put 48-55 pollers a rank on the P2P link; the flags then took 28-36 us to be seen, the data 2.7 us
     if (b == 0) {
-        float * mine = A.two ? A.mine + nm_xoff(1, sq, 0) : nullptr;
-        const float * other = A.two ? A.other + nm_xoff(1, sq, 0) : nullptr;
+        float * mine = A.two ? A.mine + nm_xoff(1, sq + 1, 0) : nullptr;
+        const float * other = A.two ? A.other + nm_xoff(1, sq + 1, 0) : nullptr;
         for (int j = threadIdx.x; j < A.L; j += T) {
             float s = 0.0f;
             for (int z = 0; z < A.NZ; ++z) s += A.wts[z] * A.dn[(size_t) z * A.L + j];
@@ -1420,14 +1418,13 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             __threadfence_system();
             __syncthreads();
             if (threadIdx.x == 0) {
-                *(volatile int *) (A.fm + nm_xfoff(1, sq, 0)) = (int) sq;
-                __threadfence_system();
+                __hip_atomic_store(A.fm + nm_xfoff(1, sq + 1, 0), (int) (sq + 1), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 if (!A.xns) {
-                    const volatile int * fov = A.fo + nm_xfoff(1, sq, 0);
+                    const int * fov = A.fo + nm_xfoff(1, sq + 1, 0);
                     const unsigned long long t0 = wall_clock64();
-                    while (*fov - (int) sq < 0) {
+                    while (__hip_atomic_load(fov, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - (int) (sq + 1) < 0) {
                         __builtin_amdgcn_s_sleep(2);
-                        if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) sq; break; }
+                        if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) (sq + 1); break; }
                     }
                 }
             }
@@ -1438,6 +1435,7 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
                 float4 v = ((float4 *) A.lat)[i];
                 ((float4 *) A.lat)[i] = make_float4(v.x + o.x, v.y + o.y, v.z + o.z, v.w + o.w);
             }
+            __syncthreads();   // the rmsnorm below reads A.lat as floats what this loop wrote as float4s
         }
         NM_TS(22);
         __shared__ float sh[8];
@@ -1458,7 +1456,7 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     // peer once (one flag a rank, the whole 3072 floats in the block-0 plane), then the hyper-connection write
     {
         const int lrg = A.E / 64;
-        float * mine = A.two ? A.mine + nm_xoff(2, sq, 0) : nullptr;
+        float * mine = A.two ? A.mine + nm_xoff(2, sq + 2, 0) : nullptr;
         for (int rg = b; rg < lrg; rg += G) {
             nm_rg_mv<GGML_TYPE_Q8_0>(A.lu.d + (size_t) rg * A.lu.rg, (const block_q8_1 *) A.lat8 + (size_t) A.rank * (A.KL / 32), A.lu.nsb, A.lu.rem,
                                      A.lu.Wt, S, wave, lane, red, dst, ybuf);
@@ -1480,20 +1478,19 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
             NM_TS(19);
             if (b == 0 && threadIdx.x == 0) {
-                *(volatile int *) (A.fm + nm_xfoff(2, sq, 0)) = (int) sq;
-                __threadfence_system();
+                __hip_atomic_store(A.fm + nm_xfoff(2, sq + 2, 0), (int) (sq + 2), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 if (!A.xns) {
-                    const volatile int * fov = A.fo + nm_xfoff(2, sq, 0);
+                    const int * fov = A.fo + nm_xfoff(2, sq + 2, 0);
                     const unsigned long long t0 = wall_clock64();
-                    while (*fov - (int) sq < 0) {
+                    while (__hip_atomic_load(fov, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - (int) (sq + 2) < 0) {
                         __builtin_amdgcn_s_sleep(2);
-                        if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) sq; break; }
+                        if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) (sq + 2); break; }
                     }
                 }
             }
             nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
             NM_TS(20);
-            const float * other = A.other + nm_xoff(2, sq, 0);
+            const float * other = A.other + nm_xoff(2, sq + 2, 0);
             // mine is in the peer's VRAM (an uncached remote read: 12 KB read back cost 18 us), so the hc write takes
             // this rank's own value from dst (still in shared) and only reads the peer's plane, which is local.
             for (int rg = b; rg < lrg; rg += G) {
@@ -1550,11 +1547,10 @@ __global__ void __launch_bounds__(512) k_nm_wo_hc(const NmWoArgs A) {
     __threadfence_system();
     nm_grid_barrier(A.bar, tgt, A.err, A.lim);
     if (b == 0 && threadIdx.x == 0) {
-        *(volatile int *) A.fm = (int) sq;
-        __threadfence_system();
-        const volatile int * fov = A.fo;
+        __hip_atomic_store(A.fm, (int) sq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const int * fov = A.fo;
         const unsigned long long t0 = wall_clock64();
-        while (*fov - (int) sq < 0) {
+        while (__hip_atomic_load(fov, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - (int) sq < 0) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) sq; break; }
         }
@@ -2069,7 +2065,7 @@ bool Nemochonk::mv_wo_hc(int il, const char * name, const float * x, void * xq, 
             NmComm & C = *S().comm;
             A.mine = C.xb[LV().rank_][LV().rank_]; A.other = C.xb[LV().rank_][LV().rank_ ^ 1];
             A.fm = C.xf[LV().rank_][LV().rank_]; A.fo = C.xf[LV().rank_][LV().rank_ ^ 1];
-            A.seq = DInt::rel(2 * il + 1);   // the mixer's output projection: an offset from the step's exchange base
+            A.seq = DInt::rel(3 * c_.n_layer + il);   // the mixer's output projection: after the MoE blocks' numbers
             A.bar = LV().bar_.as<unsigned>(); A.target = nm_off(bar_next_[cur_slot()] + (unsigned) G, bar_base_[cur_slot()]);
             A.err = (int *) LV().bar_.as<unsigned>() + 1; A.lim = nm_lim2(LV().dev_);
             bar_next_[cur_slot()] += 2u * (unsigned) G;
@@ -2278,7 +2274,7 @@ bool Nemochonk::run_moe_fused(int il) {
     { static const char * e = getenv("G9_NM_NOSPIN"); A.xns = e && *e && atoi(e) ? 1 : 0; }
     A.err = (int *) LV().bar_.as<unsigned>() + 1;
     A.lim = nm_lim2(LV().dev_);
-    A.seq = DInt::rel(2 * il);   // the fused MoE block's exchanges: an offset from the step's exchange base
+    A.seq = DInt::rel(3 * il);   // the fused MoE block's exchanges: kinds 0, 1, 2 at +0, +1, +2 of a stride-3 base
     A.bar = LV().bar_.as<unsigned>();
     A.target = nm_off(bar_next_[cur_slot()] + (unsigned) G, bar_base_[cur_slot()]);
     bar_next_[cur_slot()] += (two ? 8u : 6u) * (unsigned) G;   // paired: 8 barriers, unpaired: 6
@@ -2538,14 +2534,14 @@ void Nemochonk::layer(int il) {
 }
 
 // the pass's bases, read on the card by k_nm_step: the barrier counter of a slot, the all-reduce sequence of a pair
-// (a rank) and the exchange sequence block of a side (2 a layer: the fused MoE kernel's then the mixer's). Both ranks
+// (a rank) and the exchange sequence block of a side (the fused MoE kernel's 3 a layer, then the mixer's). Both ranks
 // of a pair must run with the same exchange numbers, and the parent hands them out before the two enqueue threads
 void Nemochonk::nm_seq_alloc() {
     for (int si = 0; si < (int) slots_.size(); ++si) bar_base_[si] = bar_next_[si];
     for (auto & c : comms_) { c->seq_base[0] = c->seq[0]; c->seq_base[1] = c->seq[1]; }
     for (int s = 0; s < nside_; ++s) {
         NmComm * C = slots_[slot_of(s, 0)].comm;
-        xbase_[s] = C ? C->xseq_next(2u * (unsigned) c_.n_layer) : 0u;
+        xbase_[s] = C ? C->xseq_next(4u * (unsigned) c_.n_layer) : 0u;
     }
 }
 
@@ -2666,9 +2662,12 @@ void Nemochonk::pass_rank(int32_t token, int r) {
             nm_tr("hop", s);
             set_live(slot_of(s - 1, r));
             nm_prof_mark(NM_HOP, LV().st_);
+            // stream-relative copies only: a blocking hipMemcpy (the legacy stream) while the other rank's thread
+            // captures its graph makes HIP fail ("the legacy stream would depend on a capturing stream")
             G9_CK(hipStreamSynchronize(LV().st_));
             float * xf = LV().xfer_ + (size_t) (s - 1) * 3 * E_;
-            G9_CK(hipMemcpy(xf, LV().streams_.p, (size_t) 3 * E_ * 4, hipMemcpyDeviceToHost));
+            G9_CK(hipMemcpyAsync(xf, LV().streams_.p, (size_t) 3 * E_ * 4, hipMemcpyDeviceToHost, LV().st_));
+            G9_CK(hipStreamSynchronize(LV().st_));
             set_live(slot_of(s, r));
             G9_CK(hipMemcpyAsync(LV().streams_.p, xf, (size_t) 3 * E_ * 4, hipMemcpyHostToDevice, LV().st_));
         }
