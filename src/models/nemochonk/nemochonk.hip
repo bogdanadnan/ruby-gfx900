@@ -1464,6 +1464,61 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
 #undef NM_TS
 }
 
+// the mixer's output projection, its sum with the peer and the hyper-connection write in one launch: a row group a
+// block (nm_rg_mv, the S waves split K), the pair's partials into the peer's plane (kind 2, its own sequence), one
+// flag a rank, then `other` (local) + the hc write
+struct NmWoArgs {
+    const uint8_t * W; const block_q8_1 * y;
+    int nsb, Wt, n_rg, N;
+    size_t rg;
+    float * out;
+    float * mine; const float * other; int * fm; const int * fo;
+    float * streams; const float * mix, * wr;
+    int E, two;
+    unsigned seq;
+    unsigned * bar; unsigned target; int * err; unsigned long long lim;
+};
+static __device__ __forceinline__ void nm_hc_w(float * st, const float * mix, const float * wr, int E, int j, float u) {
+    const float s0 = st[j], s1 = st[E + j], s2 = st[2 * E + j];
+    st[j] = mix[0] * s0 + mix[1] * s1 + mix[2] * s2 + wr[0] * u;
+    st[E + j] = mix[3] * s0 + mix[4] * s1 + mix[5] * s2 + wr[1] * u;
+    st[2 * E + j] = mix[6] * s0 + mix[7] * s1 + mix[8] * s2 + wr[2] * u;
+}
+__global__ void __launch_bounds__(512) k_nm_wo_hc(const NmWoArgs A) {
+    extern __shared__ float red[];
+    const int S = (int) blockDim.x / 64, wave = (int) threadIdx.x / 64, lane = (int) threadIdx.x % 64, G = gridDim.x, b = blockIdx.x;
+    float * dst = red + S * 64, * ybuf = dst + 64;
+    const bool act = b < A.n_rg;   // the rows past the matrix's last row group do nothing (the grid may be wider)
+    if (act) nm_rg_mv<GGML_TYPE_Q8_0>(A.W + (size_t) b * A.rg, A.y, A.nsb, 0, A.Wt, S, wave, lane, red, dst, ybuf);
+    const int j = b * 64 + lane;
+    if (!A.two) {
+        if (act && wave == 0) {
+            A.out[j] = dst[lane];
+            nm_hc_w(A.streams, A.mix, A.wr, A.E, j, dst[lane]);
+        }
+        return;
+    }
+    if (act && wave == 0) A.mine[j] = dst[lane];
+    __threadfence_system();
+    nm_grid_barrier(A.bar, A.target, A.err, A.lim);
+    if (b == 0 && threadIdx.x == 0) {
+        *(volatile int *) A.fm = (int) A.seq;
+        __threadfence_system();
+        const volatile int * fov = A.fo;
+        const unsigned long long t0 = wall_clock64();
+        while (*fov - (int) A.seq < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > A.lim) { *(volatile int *) A.err = (int) A.seq; break; }
+        }
+    }
+    nm_grid_barrier(A.bar, A.target + (unsigned) G, A.err, A.lim);
+    if (act && wave == 0) {
+        const float u = dst[lane] + A.other[j];
+        A.out[j] = u;
+        nm_hc_w(A.streams, A.mix, A.wr, A.E, j, u);
+    }
+}
+
 // the GDP mixer's six small kernels in one launch: conv (all blocks) and the alpha/beta rows (a row a block) | barrier |
 // the l2norm of q and k (a row a block) and the gates (a spare block) | barrier | the delta steps (a block a head) |
 // barrier | the head norm, its silu gate and q8_1 (a block a head). The same arithmetic as k_nm_conv / k_nm_dot_rows /
@@ -1942,11 +1997,50 @@ void Nemochonk::reset() {
         G9_CK(hipDeviceSynchronize());
     }
     G9_CK(hipSetDevice(dev_));
-    fseq_il_ = -1; fseq_tok_ = -1;   // a fresh exchange sequence block for the next MoE layer (the flags keep counting)
+    fseq_il_ = fseq_tok_ = -1; fseq2_il_ = fseq2_tok_ = -1;   // fresh exchange sequences (the flags keep counting)
     n_past_ = 0;
 }
 
 static bool nm_nosum() { static const bool v = getenv("G9_NM_NOSUM") != nullptr; return v; }
+
+unsigned Nemochonk::nm_fseq2(int il) {
+    if (fseq2_il_ != il || fseq2_tok_ != n_past_) { fseq2_il_ = il; fseq2_tok_ = n_past_; fseq2_ = S().comm->xseq_next(1); }
+    return fseq2_;
+}
+
+// the mixer's output projection (a column cut of the pair: K is this rank's half) + the pair's sum + the hc write, one
+// launch; false: the caller runs mv() (which sums and writes through sum_hc)
+bool Nemochonk::mv_wo_hc(int il, const char * name, const float * x, void * xq, const char * hc_mix, const char * hc_wr) {
+    const DevMat & W = M(il, name);
+    const int G = ffn_g_;
+    const bool two = paired_ && !nm_nosum();
+    // Opt-in (G9_NM_WOHC=1): the matvec here is nm_rg_mv's ggml vecdotq accumulation, not mv_fast's Fast<Q8_0>, and
+    // over all 40 layers' output projections that rounding moves mean KLD 0.1002 -> 0.1196 (same top 96.08 -> 95.29)
+    static const bool on = getenv("G9_NM_WOHC") && atoi(getenv("G9_NM_WOHC")) != 0;
+    if (on && !nm_no_mv() && W.quant() && !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.N == E_ && W.L.rem == 0 &&
+        W.L.nsb_full > 0 && W.L.n_rg == (E_ + 63) / 64 && W.L.n_rg <= G && G >= 2) {
+        NmWoArgs A{};
+        A.W = W.d; A.y = (const block_q8_1 *) xq; A.nsb = (int) W.L.nsb_full; A.Wt = W.L.W_tail; A.rg = W.L.rg_bytes;
+        A.n_rg = (int) W.L.n_rg; A.N = (int) W.L.N;
+        A.out = out_.as<float>();
+        A.streams = streams_.as<float>(); A.mix = V(il, hc_mix); A.wr = V(il, hc_wr); A.E = E_;
+        A.two = two ? 1 : 0;
+        if (two) {
+            NmComm & C = *S().comm;
+            A.mine = C.xb[rank_][rank_]; A.other = C.xb[rank_][rank_ ^ 1];
+            A.fm = C.xf[rank_][rank_]; A.fo = C.xf[rank_][rank_ ^ 1];
+            A.seq = nm_fseq2(il);
+            A.bar = bar_.as<unsigned>(); A.target = bar_next_[cur_slot()] + (unsigned) G;
+            A.err = (int *) bar_.as<unsigned>() + 1; A.lim = nm_lim2(dev_);
+            bar_next_[cur_slot()] += 2u * (unsigned) G;
+        }
+        const int64_t yneed = (int64_t) (W.L.K / 32) * 9;
+        const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (yneed + 32) * 4;
+        k_nm_wo_hc<<<G, 512, sm, st_>>>(A);
+        return true;
+    }
+    return mv(il, name, x, xq, out_.as<float>(), true, hc_mix, hc_wr);
+}
 
 bool Nemochonk::mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce, const char * hc_mix,
                    const char * hc_wr) {
@@ -2000,7 +2094,7 @@ bool Nemochonk::run_attn(int il) {
     nm_dbg("attn_out", il, ao_.as<float>(), HQR_ * HD_);
     quantize_q8_1(ao_.as<float>(), ao8_.p, (int64_t) HQR_ * HD_, 1, st_);
     nm_tr("attn wo", il);
-    return mv(il, "attn_output.weight", ao_.as<float>(), ao8_.p, out_.as<float>(), true, "hc_attn_mix.weight", "hc_attn_write.weight");
+    return mv_wo_hc(il, "attn_output.weight", ao_.as<float>(), ao8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
 }
 
 bool Nemochonk::run_gdp(int il) {
@@ -2061,10 +2155,10 @@ bool Nemochonk::run_gdp(int il) {
         nm_dbg("gdp_normed", il, gdp_.as<float>(), H * VG);
     }
     nm_tr("gdp wo", il);
-    return mv(il, "attn_output.weight", gdp_.as<float>(), gdp8_.p, out_.as<float>(), true, "hc_attn_mix.weight", "hc_attn_write.weight");
+    return mv_wo_hc(il, "attn_output.weight", gdp_.as<float>(), gdp8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
 }
 
-void Nemochonk::run_ffn(int il) {
+bool Nemochonk::run_ffn(int il) {
     const int F = (int) M(il, "ffn_up.weight").L.N;   // the rows this rank holds
     read_hc(il, "hc_ffn_read.weight", "ffn_norm.weight", xa_.as<float>(), aq8_.p);
     nm_dbg("ffn_in", il, xa_.as<float>(), E_);
@@ -2074,8 +2168,9 @@ void Nemochonk::run_ffn(int il) {
     k_nm_relu2<<<(F + 255) / 256, 256, 0, st_>>>(mid_.as<float>(), (nm_q8_1 *) mid8_.p, F, c_.relu_clamp);
     nm_dbg("ffn_relu2", il, mid_.as<float>(), F);
     nm_tr("ffn down", il);
-    mv(il, "ffn_down.weight", mid_.as<float>(), mid8_.p, out_.as<float>());
+    const bool wrote = mv_wo_hc(il, "ffn_down.weight", mid_.as<float>(), mid8_.p, "hc_ffn_mix.weight", "hc_ffn_write.weight");
     nm_dbg("ffn_down", il, out_.as<float>(), E_);
+    return wrote;
 }
 
 // the fused MoE block applies to this layer: every FFN matrix in the v4 layout with the shapes the kernel expects
@@ -2398,10 +2493,10 @@ void Nemochonk::layer(int il) {
             nm_prof_mark(NM_WRITE, st_);
             if (!wrote) write_hc(il, "hc_ffn_mix.weight", "hc_ffn_write.weight", ou2_.as<float>(), ou2_.as<float>() + E_);
         } else {
-            run_ffn(il);
+            const bool ff_hc = run_ffn(il);
             nm_dbg("ffn_out", il, out_.as<float>(), E_);
             nm_prof_mark(NM_WRITE, st_);
-            write_hc(il, "hc_ffn_mix.weight", "hc_ffn_write.weight", out_.as<float>());
+            if (!ff_hc) write_hc(il, "hc_ffn_mix.weight", "hc_ffn_write.weight", out_.as<float>());
         }
     }
     nm_prof_mark(NM_READ, st_);

@@ -60,13 +60,16 @@ private:
     void layer(int il);
     bool run_attn(int il);
     bool run_gdp(int il);
-    void run_ffn(int il);
+    bool run_ffn(int il);
     bool run_moe(int il);            // true: the fused kernel also wrote the hyper-connection streams (hc_ffn_*)
     bool mffn_ok(int il) const;      // the fused MoE kernel (k_nm_ffn) applies to this layer
     bool run_moe_fused(int il);
     void nm_fts_print();             // G16: print k_nm_ffn's phase ticks of the profiled token
     bool mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true,
             const char * hc_mix = nullptr, const char * hc_wr = nullptr);
+    // the mixer's output projection (a column cut of the pair) + its sum + the hyper-connection write in one launch
+    bool mv_wo_hc(int il, const char * name, const float * x, void * xq, const char * hc_mix, const char * hc_wr);
+    unsigned nm_fseq2(int il);
     void read_hc(int il, const char * hc, const char * norm, float * out, void * outq);
     void write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2 = nullptr);
     void go_slot(int si);
@@ -102,6 +105,8 @@ private:
     int ffn_g_ = 0;                          // the fused MoE kernel's grid: the least CU count of the slots
     uint32_t fseq_ = 0;                      // the fused MoE kernel's exchange sequence of the current layer
     int fseq_il_ = -1, fseq_tok_ = -1;       // the (layer, position) fseq_ was taken for (both ranks share it)
+    uint32_t fseq2_ = 0;                    // the mixer's output-projection exchange sequence, the same way
+    int fseq2_il_ = -1, fseq2_tok_ = -1;
     std::vector<DevBuf *> reg_;             // the current scratch, in NmSlot::reg's order
     float * xfer_ = nullptr;                // the hop's pinned stage: (nside - 1) x 3 x E floats
     float * lpin_ = nullptr;                // the logits' pinned stage (n_vocab floats)

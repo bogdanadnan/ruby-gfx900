@@ -80,6 +80,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | same build, `G9_NM_NOMV=1` (every matvec skipped): the floor | 117.9 | - | - |
 | + `mv_q8_quad` for the GDP layer's four matvecs (q, k, v, gate) and `mv_q8_pair` for attention k + v | 54.8 | 0.1008 | 96.08 % |
 | + the GDP mixer's six small kernels in one launch (`k_nm_gdp_mix`: conv + dot rows | l2norm + gates | delta steps | head norm + q8) | **56.9** | 0.1002 | 96.08 % |
+| + `k_nm_wo_hc` behind `G9_NM_WOHC=1` (output projection + pair sum + hc write in one launch): faster, less accurate | 57.6 | 0.1196 | 95.29 % |
 
 ## 7. Progress log
 
@@ -191,6 +192,14 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   (a block a head). Same arithmetic as the six; a GDP layer is 13 launches before the last round, 4 now (quad,
   this, `attn_output` + its sum with the hc write, the MoE kernel). `G9_NM_NOGDPMIX=1` keeps the six. 54.8 -> 56.9
   tok/s.
+* the output projection + the pair sum + the hc write in one launch, `k_nm_wo_hc` (a row group a block with
+  `nm_rg_mv`, the partial into the peer's plane, one flag a rank, then local `other` + the hc write): 56.8 -> 57.6
+  tok/s, but the matvec there is `nm_rg_mv`'s ggml `vecdotq` accumulation rather than `mv_fast`'s `Fast<Q8_0>`, and
+  over all 40 layers' output projections that rounding drifts the state: mean KLD 0.1002 -> 0.1196, same top
+  96.08 -> 95.29 %. Opt-in (`G9_NM_WOHC=1`, off by default, verified default 56.8 tok/s / KLD 0.100245 / 96.08 %); to
+  keep it the matvec would have to reproduce `Fast<Q8_0>::block`'s arithmetic bit for bit.
 * open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
-  the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's phase 4 (a wave a row group like phase 3: the 8 blocks with a third unit are the tail), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
-  (recorded graph, prefill), fusing the attention/GDP mixer launches.
+  the one set of live buffers, so the enqueue cannot be split), G14 (recorded decode graph: the trunk as one replay a
+  card, the per-token values on the device), the attention layers' three small kernels (kv_store, attn, quantize -
+  8 layers), k_nm_ffn's phase 4 tail (the 8 blocks with a third unit need a cross-block partial), G3 (mirror the
+  router), G8 (split-K partials summed by the same kernel as the cross-card sum), G5 (prefill columns).
