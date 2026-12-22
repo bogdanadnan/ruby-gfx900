@@ -65,6 +65,16 @@ __global__ void k_hc_post(float * __restrict__ R, const float * __restrict__ bo,
     }
 }
 
+// MTP consumes just the final residual. Write each of its streams directly
+// to the persistent draft buffer after the KV updates for all rows.
+__global__ void k_hc_post_last(const float * __restrict__ residual, const float * __restrict__ block,
+        const float * __restrict__ inj, float * __restrict__ dst, int E) {
+    const int i = blockIdx.x * 256 + threadIdx.x, s = blockIdx.y;
+    if (i >= E) return;
+    const float w = 2.0f * (1.0f / (1.0f + expf(-inj[s])));
+    dst[s * E + i] = residual[s * E + i] + block[i] * w;
+}
+
 // the residual at the first layer: every stream a copy of the token's embedding row. Grid ((E + 255) / 256, nt).
 __global__ void k_hc_bcast(const float * __restrict__ e, float * __restrict__ R, int E, int hc) {
     const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;

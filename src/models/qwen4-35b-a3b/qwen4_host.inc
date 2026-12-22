@@ -152,8 +152,9 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
             }
         };
         static const bool hf = !getenv("G9_HC_F") || atoi(getenv("G9_HC_F")) != 0;   // one column: k_q4_hcf (one launch); G9_HC_F=0 off
-        // one card only (layer split and tensor split keep the two launches: not tested with k_q4_hcf)
-        if (hf && !card_shared && nt == 1 && m == 3 && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
+        // Opt in on layer splits, keeping shared streams on the existing path.
+        static const bool layer_hc = getenv("G9_LAYER_HC") && atoi(getenv("G9_LAYER_HC")) != 0;
+        if (hf && !card_shared && nt == 1 && m == 3 && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg * 12 >= Q4_E / 64 && Wd.L.n_rg * 12 <= 60) {
             if (hcw >= 1 && inject && Wd.L.n_rg == 5) {
                 run_w(1, 0, HcCs{});
                 hinj_p_ ^= 1;
@@ -191,7 +192,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 }
                 fprintf(stderr, "hcf-ts dev %d, %llu calls (us: min/mean/max over blocks):%s\n", ts_dev_, h[7], l.c_str());
             }
-        } else if (const bool fnk = nt <= q4_hc_fn() && inject && !card_shared && split_ == 0 && (!comm_ || rs_) && Wd.L.n_rg == 5;
+        } else if (const bool fnk = nt <= q4_hc_fn() && inject && !card_shared && (split_ == 0 || layer_hc) && (!comm_ || rs_) && Wd.L.n_rg == 5;
                    q4_cols() && nt > 1 && m == 3 && q4_hc_b() && (nt <= 8 || (nt <= 16 && fnk) || (nt <= NMAX && fnk && q4_hc_x() && q4_hc_cs() >= 4 && nt >= q4_hc_cs() && rs_ && comm_))) {
             // q4-slotsmax: the down half for all B columns at once (k_hc_norm_b + k_hc_down_b, qwen4_slots.inc), then k_q4_hcup
             // (2 .. 8 columns; 9 .. NMAX: k_hcfn only, else the C-column launches below)
@@ -650,6 +651,45 @@ const float * Qwen35::q4_decode(int token, const float * embd, const int * pos4i
     return logits_.as<float>();
 }
 
+// Hidden extraction based on @tolylee's Clef-2 prototype (discussion #46).
+void Qwen35::clef_append(int n) {
+    if (n > clef_left_) throw std::runtime_error("Clef hidden row overflow");
+    const size_t cells = (size_t)n * c_.n_embd;
+    G9_CK(hipMemcpyAsync(clef_dst_, xn_.p, cells * sizeof(float), hipMemcpyDeviceToDevice, st_));
+    clef_left_ -= n;
+    clef_dst_ += cells;
+}
+
+void Qwen35::clef_rows(const clef::Record & record, float * device_rows) {
+    const int n = (int)record.ids.size();
+    const int32_t * ids = record.ids.data();
+    if (f_.arch() != "clef2" || split_ || comm_ || n < 1 || n > o_.n_ctx || !device_rows || clef_dst_)
+        throw std::runtime_error("Clef requires one card and one complete record");
+    reset();
+    clef_dst_ = device_rows;
+    clef_left_ = n;
+    try {
+        int offset = 0;
+        for (const auto & im : record.images) {
+            const int64_t count = (int64_t)im.nx * im.ny;
+            if (im.at < offset || im.nx < 1 || im.ny < 1 || count > n - im.at ||
+                im.rows.size() != size_t(count) * c_.n_embd)
+                throw std::runtime_error("invalid Clef vision span");
+            if (offset < im.at) q4_prefill(ids + offset, im.at-offset, false, nullptr);
+            q4_prefill_image(im.rows.data(), im.nx, im.ny, false);
+            offset = im.at + int(count);
+        }
+        if (offset < n) q4_prefill(ids + offset, n-offset, false, nullptr);
+        G9_CK(hipStreamSynchronize(st_));
+        if (clef_left_) throw std::runtime_error("incomplete Clef hidden rows");
+    } catch (...) {
+        clef_dst_ = nullptr;
+        hipStreamSynchronize(st_);
+        throw;
+    }
+    clef_dst_ = nullptr;
+}
+
 void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     const QwenConfig & c = c_;
     const int E = c.n_embd;
@@ -666,8 +706,9 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     int pos4[4] = {pp0, pp0, pp0, pp0};
     {
         HcCols hc(hcc_, q4_hc_cv());
-        q4_body(n, pos4, n_past_, 1, true);
+        q4_body(n, pos4, n_past_, 1, !clef_dst_);
     }
+    if (clef_dst_) clef_append(n);
     last_n_ = n;
 }
 
@@ -692,7 +733,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
                 G9_CK(hipStreamSynchronize(st_));
             }
             commit(k);
-            if (s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
+            if (!clef_dst_ && s + k == n && k > 1) G9_CK(hipMemcpyAsync(logits_.p, logits_n(k - 1), (size_t) V * 4, hipMemcpyDeviceToDevice, st_));
             if (mtp_on_ && mtp_pairs) pairs(h_n(0), k, toks + s, p0);
             s += k;
         }
@@ -717,6 +758,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
         const int pp0 = n_past_ + pos_off_;
         int pos4[4] = {pp0, pp0, pp0, pp0};
         q4_body(P, pos4, n_past_, 2);
+        if (clef_dst_) clef_append(P);
         if (c.ple_layer >= 0) ple_commit(toks + s, P);
         if (all_logits)
             for (int r = 0; r < P; r += NMAX) {
@@ -726,7 +768,7 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
                 else if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) (s + r) * V, logits_.p, (size_t) k * V * 4, hipMemcpyDeviceToHost, st_));
                 G9_CK(hipStreamSynchronize(st_));
             }
-        if (s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
+        if (!clef_dst_ && s + P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
         if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), P, toks + s, n_past_);
         if (n - s - P < 2048) dfl_feed(0, P, n_past_);   // a chunk whose rows all leave the drafter's window: skipped
         n_past_ += P;
@@ -771,9 +813,16 @@ const float * Qwen35::q4_mtp(const float * h, const int32_t * toks, int n, int p
     hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), n, true, t_.as<float>());
     layer_moe(il, n);
     ts_sum(t_.as<float>(), (size_t) n * E);
-    hc_post(n);
     float * hl = hres_.as<float>() + (size_t) (n - 1) * HW;
-    G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+    static const bool last_only = !getenv("G9_DIRECT_COMBO") || atoi(getenv("G9_DIRECT_COMBO"));
+    if (last_only) {
+        k_hc_post_last<<<dim3((E + 255) / 256, c.hc), 256, 0, st_>>>(
+            hl, t_.as<float>() + (size_t) (n - 1) * E, q4_inj() + (size_t) (n - 1) * c.hc, mtph_.as<float>(), E);
+        hl = mtph_.as<float>();
+    } else {
+        hc_post(n);
+        G9_CK(hipMemcpyAsync(mtph_.p, hl, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+    }
     if (!want_logits || (ts_rank_ && !rs_)) return nullptr;
     hc_pre(nx + "hc_head_", hl, 1, false);   // -> xn_ row 0
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));

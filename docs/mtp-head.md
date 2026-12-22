@@ -54,8 +54,8 @@ this head is in use; each one can be overridden:
 | Adaptive depth gap | 4: draft k+1 only while draft k's top-1 logit leads its top-2 by at least 4 | `--mtp-gap G`, `G9_MTP_GAP` (0 = always draft to depth D) |
 | Draft vocab | 65536: the draft scores the first 65536 token ids only | `--draft-vocab N`, `G9_MTP_VOCAB` (0 = full) |
 
-The docker image passes `--mtp auto`: the head file's depth, else 1 (Qwen4: 2, see below), as before. A model's
-built-in head keeps the old defaults (depth 1 in docker, Qwen4 2; `--mtp` off in g9-server and g9-gen unless given). In g9-gen the head's depth
+The docker image passes `--mtp auto`: the head file's depth, else 1 (Qwen4: 2, see below; Qwen3.8-27B: 3, with gap 2). A model's
+built-in head keeps the same defaults (depth 1 in docker, Qwen4 2, Qwen3.8-27B 3; `--mtp` off in g9-server and g9-gen unless given). In g9-gen the head's depth
 applies to greedy runs (`--temp 0`), since its MTP path is greedy only. g9-server drafts with MTP for sampled
 requests too; the gap applies to greedy requests.
 
