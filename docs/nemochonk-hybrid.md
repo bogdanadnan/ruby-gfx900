@@ -253,14 +253,25 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
     changes the summation order: mean KLD 0.100098 -> 0.100106.
   - the phase profile of `k_nm_ffn` after these (layer 20, 168 us): p0 6.2 | p1 33.9 | p2 19.3 | p3 27.6 + barrier 11.3 |
     p4 40.1 | p56 13.0 | p7 12.7.
+* `k_nm_ffn` phase 3's wave utilisation, tried and closed (both slower, the wave a row group kept):
+  - a block a row group with the block's 8 waves splitting its K (the partials in `red` before the relu^2 + q8_1):
+    59.9 tok/s against 61.6, mean KLD 0.099229 / 96.47 %. The expert-up K is 768 = 6 superblocks, so 2 of the 8 waves
+    idle and the block's 5-6 row groups run one after the other: the same 6 round trips a warp, plus two barrier rounds
+    a row group.
+  - two superblocks in flight in the superblock loop (`nm_rg_sum`, shared by `nm_rg_mv` and `nm_rg_mv1`, two
+    `load_sb`s before the dots): profiled `k_nm_ffn` 168.4 -> 175.7 us (p3 27.6+11.3 -> 30.4+9.2, p56 13.0 -> 19.6,
+    p2 19.3 -> 21.5, regs 95 -> 94), 60.2 tok/s, mean KLD 0.098742 / 96.08 %. Reverted.
+  - so the phase is not short of in-flight loads. `p3 27.6 b 11.3` is an artefact of the ticks: phase 3 has no
+    trailing `__syncthreads()`, so thread 0's wave ends at 27.6 us and the block's slowest wave at 38.9 (the barrier
+    proper is the 1.2-1.3 us it shows elsewhere). At 38.9 us the phase is ~210 GB/s a die, p4's 202, against p1's 249.
 * noted, not done: `k_nm_wo_hc` (opt-in) has **no gain now**: G14 removed the launch it saved (60.3 vs 60.4 tok/s
   measured); its numbers also differ from the default path because `nm_rg_mv`'s Q8_0 rounding is `block_dot`'s (2
   roundings a block) and not `Fast<Q8_0>::block`'s (4) - making it match measured no change in KLD and no clear speed
   change, so the experiment was reverted and the path stays opt-in (or can be dropped).
 * open, in order:
-  1. `k_nm_ffn` phase 3's wave utilisation: 320 row groups over 448 wave slots (56 blocks x 8 waves) leaves 71 % of the
-     waves busy and the barrier waiting 11.3 us a layer (10 % of the kernel). A 4-way K split of each row group would
-     give 1280 units over 448 slots (95 %), but the partial sums must meet before the relu^2 + q8_1: a scratch of 320 x
-     64 floats and one more pass (a phase), ~6 us a layer to gain.
+  1. `k_nm_ffn` phase 3's wave utilisation is closed (both tries slower, above): a K split of the row groups has to cut
+     the block's slowest wave's 6 serial superblock round trips without adding one a row group, and the phase is already
+     within 5 % of p4's bandwidth. Nothing else in the layer-20 profile is queueable inside one block a CU: p1/p3/p4
+     are at the die's read bandwidth, p0/p7/p56 are exchange and barrier bound.
   2. G3 mirroring the router, only if the phase-1 critical path ever moves off the shared-up blocks.
   3. G5 (prefill columns) stays out of scope.
