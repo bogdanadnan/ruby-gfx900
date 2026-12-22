@@ -19,18 +19,20 @@
 
 constexpr int GTS_NB = 64;                        // blocks of the all-reduce kernel at most (each with its own flag)
 constexpr int GTS_FS = 16;                        // ints between flags (a cache line)
-constexpr size_t GTS_FLOATS = (size_t) 1 << 20;   // floats a launch (4 MiB); longer sums take several
+constexpr size_t GTS_FLOATS = (size_t) 1 << 21;   // floats a launch (8 MiB); covers 512 x 6656 halves in 1 launch
+constexpr size_t GTS_HALVES = GTS_FLOATS * 2;     // halves a launch in the same 8 MiB slot (prefill fp16 all-reduce)
 
 __global__ void __launch_bounds__(256) k_gl_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
         int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
     const int sl = seq & 1;
     mine += sl * GTS_FLOATS; other += sl * GTS_FLOATS; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
-    const int gt = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256, n4 = n / 4;
-    for (int i = gt; i < n4; i += gn) ((float4 *) mine)[i] = ((const float4 *) x)[i];
-    if (gt < n - 4 * n4) mine[4 * n4 + gt] = x[4 * n4 + gt];
+    const int n4 = n / 4, ch = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int lo = (int) blockIdx.x * ch, hi = min(n4, lo + ch), tid = threadIdx.x;
+    for (int i = lo + tid; i < hi; i += 256) ((float4 *) mine)[i] = ((const float4 *) x)[i];
+    if (blockIdx.x == 0 && tid < n - 4 * n4) mine[4 * n4 + tid] = x[4 * n4 + tid];
     __threadfence_system();
     __syncthreads();
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
         *(volatile int *) (f_mine + blockIdx.x * GTS_FS) = seq;
         __threadfence_system();
         const volatile int * fo = f_other + blockIdx.x * GTS_FS;
@@ -42,11 +44,50 @@ __global__ void __launch_bounds__(256) k_gl_ts_sum(float * __restrict__ x, float
     }
     __syncthreads();
     __threadfence_system();
-    for (int i = gt; i < n4; i += gn) {
+    for (int i = lo + tid; i < hi; i += 256) {
         const float4 a = ((const float4 *) x)[i], b = ((const float4 *) other)[i];
         ((float4 *) x)[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
     }
-    if (gt < n - 4 * n4) x[4 * n4 + gt] += other[4 * n4 + gt];
+    if (blockIdx.x == 0 && tid < n - 4 * n4) x[4 * n4 + tid] += other[4 * n4 + tid];
+}
+
+// prefill fp16 all-reduce: transfers x_in (__half, half the PCIe bytes of fp32) in contiguous per-block PCIe bursts
+// and writes the exact fp32 sum into out. Exact for fp16 GEMM outputs, no fp16 overflow on the sum, bit-identical.
+__global__ void __launch_bounds__(256) k_gl_ts_sum_h(const __half * __restrict__ x_in, float * __restrict__ out,
+        __half * __restrict__ mine, const __half * __restrict__ other,
+        int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
+    const int sl = seq & 1;
+    mine += sl * GTS_HALVES; other += sl * GTS_HALVES; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
+    const int n8 = n / 8, ch = (n8 + (int) gridDim.x - 1) / (int) gridDim.x;
+    const int lo = (int) blockIdx.x * ch, hi = min(n8, lo + ch), tid = threadIdx.x;
+    for (int i = lo + tid; i < hi; i += 256) ((uint4 *) mine)[i] = ((const uint4 *) x_in)[i];
+    if (blockIdx.x == 0 && tid < n - 8 * n8) mine[8 * n8 + tid] = x_in[8 * n8 + tid];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile int *) (f_mine + blockIdx.x * GTS_FS) = seq;
+        __threadfence_system();
+        const volatile int * fo = f_other + blockIdx.x * GTS_FS;
+        const unsigned long long t0 = wall_clock64();
+        while (*fo - seq < 0) {
+            __builtin_amdgcn_s_sleep(2);
+            if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int i = lo + tid; i < hi; i += 256) {
+        const uint4 a = ((const uint4 *) x_in)[i], b = ((const uint4 *) other)[i];
+        const __half2 * ah = (const __half2 *) &a, * bh = (const __half2 *) &b;
+        float4 o0, o1;
+        { const float2 fa = __half22float2(ah[0]), fb = __half22float2(bh[0]); o0.x = fa.x + fb.x; o0.y = fa.y + fb.y; }
+        { const float2 fa = __half22float2(ah[1]), fb = __half22float2(bh[1]); o0.z = fa.x + fb.x; o0.w = fa.y + fb.y; }
+        { const float2 fa = __half22float2(ah[2]), fb = __half22float2(bh[2]); o1.x = fa.x + fb.x; o1.y = fa.y + fb.y; }
+        { const float2 fa = __half22float2(ah[3]), fb = __half22float2(bh[3]); o1.z = fa.x + fb.x; o1.w = fa.y + fb.y; }
+        ((float4 *) out)[2 * i]     = o0;
+        ((float4 *) out)[2 * i + 1] = o1;
+    }
+    if (blockIdx.x == 0 && tid < n - 8 * n8) out[8 * n8 + tid] = __half2float(x_in[8 * n8 + tid]) + __half2float(other[8 * n8 + tid]);
 }
 
 // the pinned buffers: per rank 2 slots (a rank is at most one sum ahead of its peer: the next sum waits for the peer's
@@ -155,8 +196,19 @@ struct GlTsComm {
         for (size_t o = 0; o < n; o += GTS_FLOATS) {
             const int m = (int) std::min(GTS_FLOATS, n - o);
             const uint32_t q = ++seq[r];
-            const int nb = std::max(1, std::min(GTS_NB, (m + 255) / 256));
+            const int cap = m <= 16384 ? 8 : GTS_NB;
+            const int nb = std::max(1, std::min(cap, (m + 1023) / 1024));
             k_gl_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r]);
+        }
+    }
+    // fp16 transfer (half the PCIe bytes) -> fp32 sum in out[0, n) (x_in must not alias out)
+    void sum_h(int r, const __half * x_in, float * out, size_t n, hipStream_t s) {
+        for (size_t o = 0; o < n; o += GTS_HALVES) {
+            const int m = (int) std::min(GTS_HALVES, n - o);
+            const uint32_t q = ++seq[r];
+            const int nb = std::max(1, std::min(GTS_NB, (m + 2047) / 2048));
+            k_gl_ts_sum_h<<<nb, 256, 0, s>>>(x_in + o, out + o, (__half *) dbuf[r][r], (const __half *) dbuf[r][r ^ 1], m,
+                                             dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r]);
         }
     }
     void check() const {

@@ -94,7 +94,7 @@ public:
             dctx_.ring.alloc(DFlash2Ctx::bytes());
             dctx_.reset();
             m_->set_tap_layers(std::vector<int>(dft_->taps(), dft_->taps() + dfl2::NTAP));
-            m_->on_tap = [this](const float * rows, int n, int pos0) { dft_->ingest(dctx_, rows, n, pos0); };
+            m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest(dctx_, rows, n, pos0); };
             fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB, up to %d drafts a cycle, taps %d/%d/%d/%d/%d)\n",
                     dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4]);
         }
@@ -228,12 +228,15 @@ public:
             }
         } live_guard{live_, cur_, true};
         try {
-            // T[a .. e) into the state, committed, in chunks; a chunk with image rows goes in as embedding rows
+            // T[a .. e) into the state, committed, in chunks; a chunk with image rows goes in as embedding rows.
+            // Skip DFlash-2 tap copies & ingest for chunks that will leave the CAP-row ring before the prompt ends.
+            struct TapGuard { Glimmer & m; bool & d; ~TapGuard() { m.set_tap_enabled(true); d = false; } } tap_guard{m, defer_tap_};
             std::vector<float> rows;
             auto feed = [&](int a, int e) {
                 const int ch = m.pchunk();
                 while (a < e) {
                     const int n = std::min(ch, e - a);
+                    if (dft_) m.set_tap_enabled(a + n > e - dfl2::CAP);
                     bool img = false;
                     for (auto & im : r.imgs) if (im.at < a + n && a < im.at + im.nx) img = true;
                     if (img) {
@@ -256,6 +259,7 @@ public:
                 }
             };
             feed((int) L, N);
+            m.set_tap_enabled(true);
             live_guard.pf_open = false;
             g_pf.end(0);
             cur_imgs_ = req;
@@ -264,21 +268,27 @@ public:
             const int V = m.n_vocab();
             Sampler smp(r.sp, V);
             const bool lp = r.logprobs >= 0;
-            const bool greedy = smp.topk_needed() == 1 && !lp;
+            const int tkK = !lp ? smp.topk_needed() : 0;   // 1: greedy, 2..64: GPU top-k, 0: full logits
+            const bool greedy = tkK == 1;
             const int spec = lp ? 0 : spec_mode;
-            std::vector<float> lg(V);
+            std::vector<float> lg(tkK > 0 ? 0 : V);
+            std::vector<int32_t> ki(tkK > 1 ? (size_t) Glimmer::NMAX * tkK : 0);
+            std::vector<float> kv(tkK > 1 ? (size_t) Glimmer::NMAX * tkK : 0);
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX];
             static const int lk_n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : Glimmer::NMAX - 1));
-            // the token row i of the last pass gives: greedy the argmax (ids, all rows at once), else the sampler on the row
+            // the token row i of the last pass gives: full-logit fallback when tkK == 0
             auto draw = [&](int i) {
+                if ((int) lg.size() < V) lg.resize(V);
                 m.row_to_host(m.logits_n(i), lg.data());
                 const int32_t y = smp.sample(lg.data());
                 if (lp && !glimmer_end(y)) out.lps.push_back(token_logprob(lg.data(), V, y, r.logprobs));
                 return y;
             };
             int32_t pend;
-            if (greedy) m.argmax_rows(1, &pend); else pend = draw(0);
+            if (greedy) m.argmax_rows(1, &pend);
+            else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); pend = smp.sample_topk(ki.data(), kv.data(), tkK); }
+            else pend = draw(0);
             smp.accept(pend);
             const auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
@@ -341,7 +351,13 @@ public:
                 if (nd == 0) src = 0;
                 in[0] = pend;
                 for (int k = 0; k < nd; ++k) in[1 + k] = d[k];
-                if (nd == 0) m.decode(pend); else m.forward_n(in.data(), 1 + nd);
+                if (nd == 0) {
+                    defer_tap_ = false;
+                    m.decode(pend);
+                } else {
+                    defer_tap_ = true;   // ingest only the 1 + a accepted rows after verify
+                    m.forward_n(in.data(), 1 + nd);
+                }
                 // verify: drafts 0 .. a - 1 equal the tokens drawn from the rows before them
                 int a = 0;
                 int32_t next;
@@ -351,6 +367,15 @@ public:
                     next = ids[a];
                     for (int j = 0; j < a; ++j) smp.accept(in[1 + j]);
                     smp.accept(next);
+                } else if (tkK > 1) {
+                    m.topk_rows(m.logits_n(0), 1 + nd, tkK, ki.data(), kv.data());
+                    for (int i = 0;; ++i) {
+                        const int32_t y = smp.sample_topk(&ki[(size_t) i * tkK], &kv[(size_t) i * tkK], tkK);
+                        smp.accept(y);
+                        if (i < nd && y == in[1 + i] && !glimmer_end(y)) { ++a; continue; }
+                        next = y;
+                        break;
+                    }
                 } else {
                     for (int i = 0;; ++i) {
                         const int32_t y = draw(i);
@@ -360,7 +385,11 @@ public:
                         break;
                     }
                 }
-                if (nd > 0) m.commit(1 + a);
+                if (nd > 0) {
+                    m.commit(1 + a);
+                    defer_tap_ = false;
+                    if (dft_) dft_->ingest(dctx_, m.tap_buffer(), 1 + a, m.tap_pos0());
+                }
                 cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
                 ix_.extend(cur_);
                 if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
@@ -413,6 +442,7 @@ private:
     LookupIndex ix_;                // cur_, for lookup drafts
     GlLookGate gate_;               // lookup vs DFlash-2
     int n_ctx_, dev_ = 0;
+    bool defer_tap_ = false;
     LiveSlot live_;
     std::mutex mu_;
 };

@@ -99,6 +99,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         G9_CK(hipSetDevice(m.home_device()));
         std::unique_ptr<DFlash2Drafter> dft;
         DFlash2Ctx dctx;
+        bool defer_tap = false;
         if (!dflash.empty()) {
             DFlash2Target tg;
             tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
@@ -108,7 +109,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             dft = std::make_unique<DFlash2Drafter>(dflash, m.n_vocab(), tg, m.stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft->set_gemm(m.gemm_ptr());
             m.set_tap_layers(std::vector<int>(dft->taps(), dft->taps() + dfl2::NTAP));
-            m.on_tap = [&](const float * rows, int n, int pos0) { dft->ingest(dctx, rows, n, pos0); };
+            m.on_tap = [&](const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest(dctx, rows, n, pos0); };
             fprintf(stderr, "g9-gen: DFlash-2 drafter %s, up to %d drafts a cycle\n", dflash.c_str(), op.n_max);
         }
         print_vram_use("g9-gen");
@@ -164,12 +165,29 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             return bad ? 2 : 0;
         }
         Sampler smp(sp, V);
-        std::vector<float> lg(V);
+        const int tkK = smp.topk_needed();
+        std::vector<float> lg(tkK > 0 ? 0 : V);
+        std::vector<int32_t> ki(tkK > 0 ? tkK : 0);
+        std::vector<float> kv(tkK > 0 ? tkK : 0);
         auto t0 = clk::now();
-        m.prefill(toks.data(), (int) toks.size());
+        const int ntok = (int) toks.size();
+        if (dft && ntok > dfl2::CAP) {
+            const int ch = m.pchunk();
+            for (int a = 0; a < ntok; a += ch) {
+                const int cnt = std::min(ch, ntok - a);
+                m.set_tap_enabled(a + cnt > ntok - dfl2::CAP);
+                m.prefill(toks.data() + a, cnt);
+            }
+            m.set_tap_enabled(true);
+        } else {
+            m.prefill(toks.data(), ntok);
+        }
         for (int32_t t : toks) smp.accept(t);
         smp.begin_reply();
-        m.logits_to_host(lg.data());
+        int32_t first_tok = -1;
+        if (tkK == 1) m.argmax_rows(1, &first_tok);
+        else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); first_tok = smp.sample_topk(ki.data(), kv.data(), tkK); }
+        else { m.logits_to_host(lg.data()); first_tok = smp.sample(lg.data()); }
         auto t1 = clk::now();
         if (!chat && !pfile) printf("%s", prompt.c_str());
         fflush(stdout);
@@ -178,7 +196,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         double dfl_ms = 0;
         if (lookup || dft) {   // greedy: pending token + drafts (lookup first, else DFlash-2) through forward_n; keep the agreed ones
             std::vector<int32_t> hist(toks.begin(), toks.end());
-            int32_t pend = (int32_t) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+            int32_t pend = first_tok;
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t dd[dfl2::P];
             while (n < n_gen && !is_end(pend)) {
@@ -194,12 +212,14 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                     std::copy(dd, dd + nd, in.begin() + 1);
                     src = nd > 0 ? 2 : 0;
                 }
+                defer_tap = (dft != nullptr);
                 m.forward_n(in.data(), 1 + nd);
                 m.argmax_rows(1 + nd, ids.data());
                 int a = 0;
                 while (a < nd && ids[a] == in[1 + a]) ++a;   // drafts 0 .. a - 1 verified
                 m.commit(1 + a);
-                if (dft) DFlash2Drafter::trim(dctx, m.n_past());   // the verify's rows past the kept ones
+                defer_tap = false;
+                if (dft) dft->ingest(dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
                 ++cycles; drafted += nd; accepted += a;
                 if (src == 1) { ++c_lk; a_lk += a; } else if (src == 2) { ++c_dfl; a_dfl += a; }
                 bool eog = false;
@@ -211,16 +231,20 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 if (eog) break;
                 pend = ids[a];
             }
-        } else
+        } else {
+            int32_t t = first_tok;
             for (; n < n_gen; ++n) {
-                const int32_t t = smp.sample(lg.data());
                 smp.accept(t);
                 if (is_end(t)) break;
                 printf("%s", tx.piece(t).c_str());
                 fflush(stdout);
+                if (n + 1 >= n_gen) { ++n; break; }
                 m.decode(t);
-                m.logits_to_host(lg.data());
+                if (tkK == 1) m.argmax_rows(1, &t);
+                else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); t = smp.sample_topk(ki.data(), kv.data(), tkK); }
+                else { m.logits_to_host(lg.data()); t = smp.sample(lg.data()); }
             }
+        }
         auto t2 = clk::now();
         const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
         fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
