@@ -275,3 +275,38 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
      are at the die's read bandwidth, p0/p7/p56 are exchange and barrier bound.
   2. G3 mirroring the router, only if the phase-1 critical path ever moves off the shared-up blocks.
   3. G5 (prefill columns) stays out of scope.
+
+## 7. Roadmap: from a decode bench to an inference engine (against Qwen4)
+
+The engine scores logits (`g9-kld`) and has never produced text: no tokenizer, template, sampler, prefill, slots or
+server. A "real inference engine" in this repo means what Qwen4 has: `g9-gen` + `g9-server`, prefill, a context past
+the dense limit, slots and the gates in `tests/full.sh`.
+
+| area | Qwen4 (`qwen35`) | Nemochonk now |
+|------|------------------|---------------|
+| tools | `g9-gen` (plain, `--chat`, sampling, greedy chain, `--mtp`, `--check-pf`, `--check-n`), `g9-server` (OpenAI API, slots, streaming, tool grammar, vision), `g9-kld`, `g9-info` | `g9-kld`, `g9-info` only: `g9-gen` has no branch (unsupported architecture), `g9-server` whitelists qwen35/inkling/glimmer |
+| prefill | chunked GEMM, 950-1250 tok/s (590 at 1M ctx), `forward_n` (CMAX 8 columns) for MTP verify | none, one token a step (`g9-kld --prefill` refuses): a prompt is N decode steps, 1k tokens ~16 s, 2k ~33 s |
+| context | QSA indexer (block top-2048), dense <= 2051, VRAM or host KV, KV q8_0, measured to 1M | dense only, `n_past + 1 > idx_topk` (2048) throws - the model is trained to 1M; KV f16 sized `n_ctx` (8 KiB/token); never run past 512 positions (the KLD base is c=512) |
+| slots / batch | `n_slots`, `use_slot`, park, `decode_batch` (B <= 8), begin/end two groups, server scheduler | one sequence an engine: `NmLive` is per card/rank; no batch decode. A sequence is 56.8 MB GDP state + KV, so slots are cheap state |
+| MTP | built-in head, depth, verify via `forward_n`, DFlash2, n-gram lookup, `spec_ctl`, text-equality gates | none; the head file exists (`mtp-NemoChonk-...-Q8_0.gguf`: `blk.40` `nextn.eh_proj/enorm/hnorm/shared_head_norm` + a MoE block + indexer) and llama.cpp's `nemochonk.cpp` implements it |
+| prompt cache | `CheckpointStore`, `state_regions` / `seq_regions`, chat resume | `reset()` only |
+| logits | `topk_to_host` (K <= 64), `argmax_async` chain, MTP-aware sampling, `Sampler` + tool grammar | `logits_to_host` copies the full 262144-float row (1 MB) synchronously a token; no device top-K / argmax |
+| chat | templates, tools, reasoning effort, vision, `nested_read` gate | the GGUF's template is Mistral v15 shaped (`[INST]`, `[SYSTEM_PROMPT]`, `[THINK]`, `[AVAILABLE_TOOLS]` / `[TOOL_CALLS]`, media markers); no reply parser for it in `src/text`, no mmproj for this model |
+| fit / planner | `fit.cpp` plans cards/splits and VRAM, kv-host, rsplit / tsplit | hand-written `G9_SPLIT`; no planner entry, no VRAM accounting |
+| gates | `tests/full.sh` + `gate.conf`: KLD bound, greedy text vs the previous release, short prompts, server nested-read, `--check-n`, `--mtp 3` text == greedy | one KLD chunk (255 scored positions), graph == plain bit for bit, determinism by hand; not in `gate.conf` / `full.sh`, no golden text, no unit tests |
+
+Order:
+
+1. the text path: a `g9-gen` branch (like Inkling's): `Text` tokenizer + template, `Sampler`, EOG, greedy; compare the
+   greedy text with llama.cpp-latest's `nemochonk.cpp` (the reference the KLD base comes from). This is also the first
+   test of the tokenizer / template / sampling path at all.
+2. prefill: multi-token MoE kernels (an expert's tokens grouped, Qwen4's prefill items / `k_ffm`), attention over a
+   chunk, and a shape-keyed launch path (`PF_CLOSED`-like: the decode graphs are fixed-shape). Until then no prompt is
+   usable, and MTP verify cannot run either.
+3. context past 2048: the lightning indexer's top-2048 selection (llama.cpp's, the same job as Qwen4's QSA work) and a
+   KV policy (f16 in VRAM to 2048 is 16 MB; longer needs host KV like Qwen4's `--kv-host`).
+4. slots + a batch decode + a `g9-server` engine class (as `InkEngine` / `InkSlots`), streaming, chat resume.
+5. MTP: the nextn block (MoE + hc streams) and verify through `forward_n`, then n-gram drafts. Qwen4 gains 30-40 % on
+   decode from it.
+6. `fit.cpp` entry, a `gate.conf` row, golden greedy text, a long-context KLD base. Device top-K / argmax instead of
+   the 1 MB logits copy (Qwen4 and Inkling both have it) belongs with step 1.
