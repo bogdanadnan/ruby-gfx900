@@ -817,8 +817,16 @@ static __device__ __forceinline__ void nm_grid_barrier(unsigned * c, unsigned ta
 // dst[lane] (shared). The same block_dot order as mv_q8_body (the generic decode the MXFP4 experts already use).
 template <ggml_type T>
 static __device__ __forceinline__ void nm_rg_mv(const uint8_t * __restrict__ base, const block_q8_1 * __restrict__ y, int nsb_full, int rem,
-        int W_tail, int S, int wave, int lane, float * red, float * dst) {
+        int W_tail, int S, int wave, int lane, float * red, float * dst, void * ysh) {
     constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
+    // the activation into shared: its global reads between the weight loads stall every vmcnt(0) in the decode (a
+    // ~5 us fixed cost a unit)
+    {
+        const int nw = (nsb_full * G + rem) * BPQ * 9;
+        for (int i = threadIdx.x; i < nw; i += blockDim.x) ((int *) ysh)[i] = ((const int *) y)[i];
+        __syncthreads();
+        y = (const block_q8_1 *) ysh;
+    }
     float acc = 0.0f;
     for (int j = wave; j < nsb_full; j += S) {
         uint32_t wv[W];
@@ -853,12 +861,12 @@ __global__ void __launch_bounds__(512) k_nm_experts(const uint8_t * __restrict__
         unsigned long long lim, float clampv, const float * __restrict__ wts, float * __restrict__ lat, unsigned target2) {
     extern __shared__ float red[];
     const int S = blockDim.x / 64, wave = threadIdx.x / 64, lane = threadIdx.x % 64, G = gridDim.x, b = blockIdx.x;
-    float * dst = red + S * 64;
+    float * dst = red + S * 64, * ybuf = dst + 64;
     const int urg = F / 64, drg = (L + 63) / 64;
     // phase 1: up, relu^2, q8_1 (hq: nz x F/32 blocks)
     for (int unit = b; unit < nz * urg; unit += G) {
         const int z = unit / urg, rg = unit % urg;
-        nm_rg_mv<T>(Wu + (size_t) ids[z] * ub + (size_t) rg * rgu, ylat, nu, remu, Wtu, S, wave, lane, red, dst);
+        nm_rg_mv<T>(Wu + (size_t) ids[z] * ub + (size_t) rg * rgu, ylat, nu, remu, Wtu, S, wave, lane, red, dst, ybuf);
         if (wave == 0) {
             const float x0 = dst[lane];
             float v = clampv * tanhf(x0 / clampv);
@@ -872,7 +880,7 @@ __global__ void __launch_bounds__(512) k_nm_experts(const uint8_t * __restrict__
     // phase 2: down (dn: nz x L)
     for (int unit = b; unit < nz * drg; unit += G) {
         const int z = unit / drg, rg = unit % drg;
-        nm_rg_mv<T>(Wd + (size_t) ids[z] * db + (size_t) rg * rgd, hq + (size_t) z * (F / 32), nd, remd, Wtd, S, wave, lane, red, dst);
+        nm_rg_mv<T>(Wd + (size_t) ids[z] * db + (size_t) rg * rgd, hq + (size_t) z * (F / 32), nd, remd, Wtd, S, wave, lane, red, dst, ybuf);
         if (wave == 0) {
             const int row = rg * 64 + lane;
             if (row < L) dn[(size_t) z * L + row] = dst[lane];
@@ -900,9 +908,9 @@ __global__ void __launch_bounds__(512) k_nm_shexp(const uint8_t * __restrict__ W
         float clampv) {
     extern __shared__ float red[];
     const int S = blockDim.x / 64, wave = threadIdx.x / 64, lane = threadIdx.x % 64, G = gridDim.x, b = blockIdx.x;
-    float * dst = red + S * 64;
+    float * dst = red + S * 64, * ybuf = dst + 64;
     for (int rg = b; rg < F / 64; rg += G) {
-        nm_rg_mv<T>(Wu + (size_t) rg * rgu, y, nu, remu, Wtu, S, wave, lane, red, dst);
+        nm_rg_mv<T>(Wu + (size_t) rg * rgu, y, nu, remu, Wtu, S, wave, lane, red, dst, ybuf);
         if (wave == 0) {
             float v = clampv * tanhf(dst[lane] / clampv);
             v = v > 0.0f ? v : 0.0f;
@@ -912,7 +920,7 @@ __global__ void __launch_bounds__(512) k_nm_shexp(const uint8_t * __restrict__ W
     }
     nm_grid_barrier(bar, target, err, lim);
     for (int rg = b; rg < (N + 63) / 64; rg += G) {
-        nm_rg_mv<T>(Wd + (size_t) rg * rgd, hq, nd, remd, Wtd, S, wave, lane, red, dst);
+        nm_rg_mv<T>(Wd + (size_t) rg * rgd, hq, nd, remd, Wtd, S, wave, lane, red, dst, ybuf);
         if (wave == 0) {
             const int row = rg * 64 + lane;
             if (row < N) out[row] = dst[lane];
@@ -948,6 +956,8 @@ struct NmFfnArgs {
     int two, bias_on_logits;
     float eps, clampv, wscale;
     NmMatL shu, shd, gate, ld, lu, xu, xd;
+    const uint8_t * gate16;                   // G4: this rank's router rows as v4 BF16 (null: the fp32 rows in gate)
+    int gate16_nsb; size_t gate16_rg;
     const float * hc_ffn, * ffn_norm, * hc_moe, * pre_norm, * gate_x, * bias, * rnorm, * mix, * wr;
     float * streams, * xa, * xb, * glat, * dn, * lat, * ou, * wts;
     nm_q8_1 * aq8, * bq8, * shq, * lat8, * hq;
@@ -957,13 +967,20 @@ struct NmFfnArgs {
     int * err; unsigned long long lim;
     unsigned seq, target;                     // first exchange sequence; the grid barrier's target of the first barrier
     unsigned * bar;
+    unsigned long long * ts;                  // G16 (G9_NM_FTS): per-phase wall clocks, 16 a block, null: off
 };
 
 // one 64-row group of a v4 float matrix (F32 router): the mv_f32 / k_mv_f mapping, LDS-reduced over the S waves
 template <ggml_type T>
 static __device__ __forceinline__ void nm_rg_mvf(const uint8_t * __restrict__ base, const float * __restrict__ x, int nsb_full, int rem,
-        int W_tail, int S, int wave, int lane, float * red, float * dst) {
+        int W_tail, int S, int wave, int lane, float * red, float * dst, float * ysh) {
     constexpr int W = 32, E = FT<T>::E;
+    {
+        const int nf = nsb_full * E + rem;
+        for (int i = threadIdx.x; i < nf; i += blockDim.x) ysh[i] = x[i];
+        __syncthreads();
+        x = ysh;
+    }
     float acc = 0.0f;
     for (int j = wave; j < nsb_full; j += S) {
         uint32_t wv[W];
@@ -1041,8 +1058,10 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     extern __shared__ float red[];
     const int S = blockDim.x / 64, wave = threadIdx.x / 64, lane = threadIdx.x % 64, G = gridDim.x, b = blockIdx.x;
     const int T = (int) blockDim.x;
-    float * dst = red + S * 64;
+    float * dst = red + S * 64, * ybuf = dst + 64;
     unsigned tb = A.target;
+#define NM_TS(ph) do { if (A.ts && threadIdx.x == 0) A.ts[(size_t) b * 16 + (ph)] = wall_clock64(); } while (0)
+    NM_TS(0);
     // ---- phase 0: the two hyper-connection reads (blocks 0 and 1)
     if (b < 2) {
         __shared__ float sh[8];
@@ -1074,13 +1093,16 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             nm_q8_store4(o, i, yq);
         }
     }
+    NM_TS(1);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+    NM_TS(2);
     // ---- phase 1: shared expert up | router | latent down
     {
         const int n1 = A.n_shu + A.n_rt + A.n_ld;
         for (int unit = b; unit < n1; unit += G) {
             if (unit < A.n_shu) {
-                nm_rg_mv<GGML_TYPE_Q8_0>(A.shu.d + (size_t) unit * A.shu.rg, (const block_q8_1 *) A.aq8, A.shu.nsb, A.shu.rem, A.shu.Wt, S, wave, lane, red, dst);
+                nm_rg_mv<GGML_TYPE_Q8_0>(A.shu.d + (size_t) unit * A.shu.rg, (const block_q8_1 *) A.aq8, A.shu.nsb, A.shu.rem, A.shu.Wt,
+                                         S, wave, lane, red, dst, ybuf);
                 if (wave == 0) {
                     float v = A.clampv * tanhf(dst[lane] / A.clampv);
                     v = v > 0.0f ? v : 0.0f;
@@ -1089,28 +1111,35 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
                 __syncthreads();
             } else if (unit < A.n_shu + A.n_rt) {
                 const int rg = unit - A.n_shu;
-                nm_rg_mvf<GGML_TYPE_F32>(A.gate.d + (size_t) rg * A.gate.rg, A.gate_x, A.gate.nsb, A.gate.rem, A.gate.Wt, S, wave, lane, red, dst);
+                if (A.gate16)
+                    nm_rg_mvf<GGML_TYPE_BF16>(A.gate16 + (size_t) rg * A.gate16_rg, A.gate_x, A.gate16_nsb, 0, 0, S, wave, lane, red, dst, ybuf);
+                else
+                    nm_rg_mvf<GGML_TYPE_F32>(A.gate.d + (size_t) rg * A.gate.rg, A.gate_x, A.gate.nsb, A.gate.rem, A.gate.Wt, S, wave, lane, red,
+                                            dst, ybuf);
                 if (A.two) nm_xchg(A, dst, dst, 64, A.seq, 0, b);
                 if (wave == 0) A.glat[rg * 64 + lane] = dst[lane];
                 __syncthreads();
             } else {
                 const int rg = unit - A.n_shu - A.n_rt;
                 nm_rg_mv<GGML_TYPE_Q8_0>(A.ld.d + (size_t) rg * A.ld.rg, (const block_q8_1 *) A.bq8 + (size_t) A.rank * (A.K1 / 32), A.ld.nsb, A.ld.rem,
-                                         A.ld.Wt, S, wave, lane, red, dst);
+                                         A.ld.Wt, S, wave, lane, red, dst, ybuf);
                 if (A.two) nm_xchg(A, dst, dst, 64, A.seq, 0, b);
                 if (wave == 0) A.glat[A.NE + rg * 64 + lane] = dst[lane];
                 __syncthreads();
             }
         }
     }
+    NM_TS(3);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+    NM_TS(4);
     // ---- phase 2: the route (block 0) and the shared expert's down (the other blocks)
     if (b == 0) {
         if (threadIdx.x < 32)
             nm_route_body(A.glat, A.bias, A.ids, A.wts, A.NE, A.NZ, A.wscale, A.bias_on_logits, A.glat + A.NE, A.lat8, A.L);
     } else {
         for (int rg = b - 1; rg < A.n_shd; rg += G - 1) {
-            nm_rg_mv<GGML_TYPE_Q8_0>(A.shd.d + (size_t) rg * A.shd.rg, (const block_q8_1 *) A.shq, A.shd.nsb, A.shd.rem, A.shd.Wt, S, wave, lane, red, dst);
+            nm_rg_mv<GGML_TYPE_Q8_0>(A.shd.d + (size_t) rg * A.shd.rg, (const block_q8_1 *) A.shq, A.shd.nsb, A.shd.rem, A.shd.Wt, S, wave, lane, red,
+                                     dst, ybuf);
             if (wave == 0) {
                 const int row = rg * 64 + lane;
                 if (row < A.E) A.ou[A.E + row] = dst[lane];
@@ -1118,14 +1147,16 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             __syncthreads();
         }
     }
+    NM_TS(5);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+    NM_TS(6);
     // ---- phase 3: the routed experts' up + relu^2 + q8_1
     {
         const int urg = A.FR / 64, n = A.NZ * urg;
         for (int unit = b; unit < n; unit += G) {
             const int z = unit / urg, rg = unit % urg;
             nm_rg_mv<GGML_TYPE_MXFP4>(A.xu.d + (size_t) A.ids[z] * A.xu.mat + (size_t) rg * A.xu.rg, (const block_q8_1 *) A.lat8, A.xu.nsb, A.xu.rem, A.xu.Wt,
-                                      S, wave, lane, red, dst);
+                                      S, wave, lane, red, dst, ybuf);
             if (wave == 0) {
                 float v = A.clampv * tanhf(dst[lane] / A.clampv);
                 v = v > 0.0f ? v : 0.0f;
@@ -1134,14 +1165,16 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             __syncthreads();
         }
     }
+    NM_TS(7);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+    NM_TS(8);
     // ---- phase 4: the routed experts' down
     {
         const int drg = A.L / 64, n = A.NZ * drg;
         for (int unit = b; unit < n; unit += G) {
             const int z = unit / drg, rg = unit % drg;
             nm_rg_mv<GGML_TYPE_MXFP4>(A.xd.d + (size_t) A.ids[z] * A.xd.mat + (size_t) rg * A.xd.rg, (const block_q8_1 *) A.hq + (size_t) z * (A.FR / 32),
-                                      A.xd.nsb, A.xd.rem, A.xd.Wt, S, wave, lane, red, dst);
+                                      A.xd.nsb, A.xd.rem, A.xd.Wt, S, wave, lane, red, dst, ybuf);
             if (wave == 0) {
                 const int row = rg * 64 + lane;
                 if (row < A.L) A.dn[(size_t) z * A.L + row] = dst[lane];
@@ -1149,7 +1182,9 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             __syncthreads();
         }
     }
+    NM_TS(9);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+    NM_TS(10);
     // ---- phase 5: the weighted sum over the experts; this block's slice of the latent exchanged with the peer
     {
         const int chunk = max(1, (A.L + G - 1) / G);
@@ -1162,7 +1197,9 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
         }
         if (A.two) nm_xchg(A, A.lat + j0, A.lat + j0, n, A.seq, 1, b);
     }
+    NM_TS(11);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+    NM_TS(12);
     // ---- phase 6: the routed latent's rmsnorm + q8_1 (block 0)
     if (b == 0) {
         __shared__ float sh[8];
@@ -1176,13 +1213,15 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             nm_q8_store(yi, i, A.lat8);
         }
     }
+    NM_TS(13);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
+    NM_TS(14);
     // ---- phase 7: the latent up (this rank's K half), exchanged with the shared half, and the hyper-connection write
     {
         const int lrg = A.E / 64;
         for (int rg = b; rg < lrg; rg += G) {
             nm_rg_mv<GGML_TYPE_Q8_0>(A.lu.d + (size_t) rg * A.lu.rg, (const block_q8_1 *) A.lat8 + (size_t) A.rank * (A.KL / 32), A.lu.nsb, A.lu.rem,
-                                     A.lu.Wt, S, wave, lane, red, dst);
+                                     A.lu.Wt, S, wave, lane, red, dst, ybuf);
             const int j = rg * 64 + lane;
             if (A.two) {
                 const unsigned q = A.seq;
@@ -1213,6 +1252,8 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             }
         }
     }
+    NM_TS(15);
+#undef NM_TS
 }
 
 // host: the card's CU count (cached), the fused kernel's deadline (2 s in wall clocks)
@@ -1235,6 +1276,37 @@ static unsigned long long nm_lim2(int dev) {
         l[dev] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 2ull;
     }
     return l[dev];
+}
+
+// G4: the router's fp32 rows copied to BF16 once per (slot, layer): half the bytes k_nm_ffn phase 1 reads (Qwen4's
+// k_bf16_pack; a rounding copy here, the router's fp32 values are not BF16-exact). A v4 F32 superblock is 32 floats
+// and a v4 BF16 one 64 values: the same 32 dwords and 8192 bytes, so the quads map 2:1. G9_NM_RB16=0: no copies (the
+// fused kernel reads the fp32 rows).
+static bool nm_rb16_on() { static const bool on = !getenv("G9_NM_RB16") || atoi(getenv("G9_NM_RB16")) != 0; return on; }
+static int nm_fts_pos() { static const char * e = getenv("G9_NM_FTS"); static const int v = e && *e ? atoi(e) : -1; return v; }
+static bool nm_fts_on() { return nm_fts_pos() >= 0; }
+static __device__ __forceinline__ uint32_t nm_bf16x2(float a, float b) {
+    uint32_t ua = __float_as_uint(a), ub = __float_as_uint(b);
+    if ((ua & 0x7F800000u) != 0x7F800000u) ua += 0x7FFFu + ((ua >> 16) & 1u);
+    if ((ub & 0x7F800000u) != 0x7F800000u) ub += 0x7FFFu + ((ub >> 16) & 1u);
+    return (ua >> 16) | ((ub >> 16) << 16);
+}
+__global__ void __launch_bounds__(256) k_nm_rbf16(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, int nb32) {
+    const int rg = blockIdx.x, lane = threadIdx.x & 63, wv = threadIdx.x >> 6, nb16 = nb32 / 2;
+    const uint8_t * s = src + (size_t) rg * (size_t) nb32 * 8192;
+    uint8_t * d = dst + (size_t) rg * (size_t) nb16 * 8192;
+    for (int jb = wv; jb < nb16; jb += 4)
+        for (int h = 0; h < 8; ++h) {   // bf16 quad h: 0..3 from fp32 superblock 2 jb, 4..7 from 2 jb + 1
+            const int sb = 2 * jb + (h >> 2), q0 = (h & 3) * 2;
+            const uint8_t * p = s + (size_t) sb * 8192 + (size_t) lane * 16;
+            const uint4 a = *(const uint4 *) (p + (size_t) q0 * 1024), b = *(const uint4 *) (p + (size_t) (q0 + 1) * 1024);
+            uint4 o;
+            o.x = nm_bf16x2(__uint_as_float(a.x), __uint_as_float(a.y));
+            o.y = nm_bf16x2(__uint_as_float(a.z), __uint_as_float(a.w));
+            o.z = nm_bf16x2(__uint_as_float(b.x), __uint_as_float(b.y));
+            o.w = nm_bf16x2(__uint_as_float(b.z), __uint_as_float(b.w));
+            *(uint4 *) (d + (size_t) jb * 8192 + (size_t) h * 1024 + (size_t) lane * 16) = o;
+        }
 }
 
 // ------------------------------------------------------------------ construction
@@ -1398,9 +1470,21 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
         NmSlot & T = slots_[si];
         G9_CK(hipSetDevice(T.dev));
         T.kvk.resize(c_.n_layer); T.kvv.resize(c_.n_layer); T.ssm.resize(c_.n_layer); T.convs.resize(c_.n_layer);
+        T.rt.resize(c_.n_layer);
         T.gv.resize((size_t) c_.n_layer * 6);
+        if (nm_fts_on()) T.tsb.alloc((size_t) c_.n_layer * 64 * 16 * 8);   // G16: k_nm_ffn phase ticks
         for (int il = 0; il < c_.n_layer; ++il) {
             if (side_of_layer(il) != T.side) continue;
+            if (c_.n_ff_exp[il] && nm_rb16_on()) {   // G4: the router's BF16 copy (its fp32 rows stay for the fallback)
+                const DevMat * Wg = T.w.find_mat("blk." + std::to_string(il) + ".ffn_gate_inp.weight");
+                if (Wg && !Wg->L.row && Wg->L.type == GGML_TYPE_F32 && Wg->L.W == 32 && Wg->L.rem == 0 && Wg->L.nsb_full > 1 &&
+                    Wg->L.nsb_full % 2 == 0) {
+                    DevBuf & b = T.rt[il];
+                    b.alloc((size_t) Wg->L.n_rg * (size_t) (Wg->L.nsb_full / 2) * 8192);
+                    k_nm_rbf16<<<(unsigned) Wg->L.n_rg, 256, 0, T.st>>>(Wg->d, b.as<uint8_t>(), (int) Wg->L.nsb_full);
+                    G9_CK(hipStreamSynchronize(T.st));
+                }
+            }
             if (!c_.is_recr[il]) {
                 T.kvk[il].alloc((size_t) o_.n_ctx * HD_ * 2);
                 T.kvv[il].alloc((size_t) o_.n_ctx * HD_ * 2);
@@ -1499,6 +1583,8 @@ Nemochonk::~Nemochonk() {
             for (auto & b : T.reg) b.release();
         }
         for (size_t il = 0; il < T.kvk.size(); ++il) { T.kvk[il].release(); T.kvv[il].release(); T.ssm[il].release(); T.convs[il].release(); }
+        for (auto & b : T.rt) b.release();
+        T.tsb.release();
         for (auto & b : T.gv) b.release();
     }
     G9_CK(hipSetDevice(slots_[0].dev));
@@ -1708,6 +1794,11 @@ bool Nemochonk::run_moe_fused(int il) {
     A.shq = (nm_q8_1 *) mid8_.p; A.lat8 = (nm_q8_1 *) lat8_.p; A.hq = (nm_q8_1 *) up10_8_.p;
     A.glat = glat_.as<float>(); A.dn = dn10_.as<float>(); A.lat = lat_.as<float>(); A.ou = ou2_.as<float>();
     A.wts = moe_w_.as<float>(); A.ids = moe_ids_.as<int>();
+    if (il < (int) S().rt.size() && S().rt[il].p) {   // G4: the BF16 router copy (half the bytes; same W = 32, half the superblocks)
+        A.gate16 = S().rt[il].as<uint8_t>();
+        A.gate16_nsb = (int) (Wg.L.nsb_full / 2);
+        A.gate16_rg = Wg.L.rg_bytes / 2;
+    }
     if (two) {
         NmComm & C = *S().comm;
         A.mine = C.xb[rank_][rank_]; A.other = C.xb[rank_][rank_ ^ 1];
@@ -1719,7 +1810,10 @@ bool Nemochonk::run_moe_fused(int il) {
     A.bar = bar_.as<unsigned>();
     A.target = bar_next_[cur_slot()] + (unsigned) G;
     bar_next_[cur_slot()] += 7u * (unsigned) G;
-    const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float);
+    const int64_t yneed = std::max<int64_t>(E / NG_, (int64_t) (E / 32) * 9);   // float router / staged q8 activation words
+    const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (yneed + 32) * 4;
+    if (nm_fts_on() && n_past_ == nm_fts_pos() && S().tsb.p)
+        A.ts = (unsigned long long *) S().tsb.p + (size_t) il * 64 * 16;
     nm_tr("moe ffn fused", il);
     k_nm_ffn<<<G, 512, sm, st_>>>(A);
     if (nm_dbg_on()) {   // the phases are inside the kernel: these are the block's final values
@@ -1730,6 +1824,56 @@ bool Nemochonk::run_moe_fused(int il) {
         nm_dbg("ffn_routed_up", il, A.ou, E);
     }
     return true;
+}
+
+// G16: at the end of the profiled token (all launches enqueued), sync each slot and print the phase ticks of
+// k_nm_ffn: per phase the work (slowest block) and the barrier after it, in us
+void Nemochonk::nm_fts_print() {
+    const int ts_il = getenv("G9_NM_FTS_IL") ? atoi(getenv("G9_NM_FTS_IL")) : -1;
+    static const bool once = [] {
+        G9_CK(hipSetDevice(0));
+        hipFuncAttributes fa{};
+        if (hipFuncGetAttributes(&fa, (const void *) k_nm_ffn) == hipSuccess)
+            printf("nmts k_nm_ffn: regs=%d lds=%zu maxthr=%d vshared=%zu\n", fa.numRegs, (size_t) fa.sharedSizeBytes, fa.maxThreadsPerBlock,
+                   (size_t) fa.localSizeBytes);
+        return true;
+    }();
+    (void) once;
+    for (int si = 0; si < (int) slots_.size(); ++si) {
+        NmSlot & T = slots_[si];
+        if (!T.tsb.p || (ts_il >= 0 && side_of_layer(ts_il) != T.side)) continue;
+        G9_CK(hipSetDevice(T.dev));
+        G9_CK(hipStreamSynchronize(T.st));
+        int khz = 0;
+        G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, T.dev));
+        if (khz <= 0) khz = 100000;
+        auto us = [&](unsigned long long d) { return (double) d * 1000.0 / (double) khz; };
+        for (int il = ts_il >= 0 ? ts_il : 0; il < (ts_il >= 0 ? ts_il + 1 : c_.n_layer); ++il) {
+            if (!c_.n_ff_exp[il] || side_of_layer(il) != T.side) continue;
+            unsigned long long h[64 * 16];
+            G9_CK(hipMemcpy(h, (const unsigned long long *) T.tsb.p + (size_t) il * 64 * 16, sizeof h, hipMemcpyDeviceToHost));
+            const int G = std::min(ffn_g_, 64);
+            unsigned long long t1 = ~0ull, t2 = 0;
+            for (int b = 0; b < G; ++b) { t1 = std::min(t1, h[b * 16]); t2 = std::max(t2, h[b * 16 + 15]); }
+            printf("nmts il=%d side=%d r=%d g=%d kern=%.1f us", il, T.side, T.rank, G, us(t2 - t1));
+            for (int p = 0; p < 8; ++p) {
+                unsigned long long ps = ~0ull, we = 0;
+                for (int b = 0; b < G; ++b) {
+                    ps = std::min(ps, p ? h[b * 16 + 2 * p] : h[b * 16]);
+                    we = std::max(we, h[b * 16 + 2 * p + 1]);
+                }
+                printf(" | p%d %.1f", p, us(we - ps));
+                if (p < 7) {
+                    unsigned long long be = 0;
+                    for (int b = 0; b < G; ++b) be = std::max(be, h[b * 16 + 2 * p + 2]);
+                    printf(" b %.1f", us(be - we));
+                }
+            }
+            printf("\n");
+        }
+        fflush(stdout);
+    }
+    G9_CK(hipSetDevice(dev_));
 }
 
 bool Nemochonk::run_moe(int il) {
@@ -1759,7 +1903,7 @@ bool Nemochonk::run_moe(int il) {
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev_));
             const unsigned long long lim = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 2ull;
-            const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float);
+            const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (std::max<int64_t>(E_, 1) / 32 * 9 + 32) * 4;
             bar_next_[cur_slot()] += (unsigned) G;
             nm_tr("moe shexp fused", il);
             k_nm_shexp<GGML_TYPE_Q8_0><<<G, 512, sm, st_>>>(Su.d, (int) Su.L.nsb_full, Su.L.rem, Su.L.W_tail, Su.L.rg_bytes,
@@ -1814,7 +1958,7 @@ bool Nemochonk::run_moe(int il) {
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev_));
             const unsigned long long lim = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 2ull;   // 2 s, then it gives up
-            const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float);
+            const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (std::max<int64_t>(E_, 1) / 32 * 9 + 32) * 4;
             const unsigned t1 = bar_next_[cur_slot()] + (unsigned) G;
             bar_next_[cur_slot()] += 2u * (unsigned) G;
             nm_tr("moe experts fused", il);
@@ -1932,6 +2076,7 @@ void Nemochonk::pass(int32_t token) {
     }
     nm_prof_mark(NM_HEAD, st_);
     nm_prof_pass_done(st_);
+    if (nm_fts_on() && n_past_ == nm_fts_pos()) nm_fts_print();
     for (auto & c : comms_) c->check();
 }
 

@@ -34,6 +34,8 @@ struct NmSlot {
     std::vector<DevBuf> reg;                    // its scratch (the current slot's live in the engine's members)
     std::vector<DevBuf> gv;                     // its GDP vectors: a layer's conv, alpha, beta, dt, a, norm (6 a layer)
     std::vector<DevBuf> kvk, kvv, ssm, convs;   // per layer of its side
+    std::vector<DevBuf> rt;                     // per layer: this rank's router rows as v4 BF16 (G4; G9_NM_RB16=0: none)
+    DevBuf tsb;                                 // G16 (G9_NM_FTS): k_nm_ffn's per-phase wall clocks, 64 x 16 a layer
     NmComm * comm = nullptr;                    // the pair's all-reduce (nullptr: a one card side)
     float * pin = nullptr;
     hipEvent_t pin_ev = nullptr;
@@ -62,6 +64,7 @@ private:
     bool run_moe(int il);            // true: the fused kernel also wrote the hyper-connection streams (hc_ffn_*)
     bool mffn_ok(int il) const;      // the fused MoE kernel (k_nm_ffn) applies to this layer
     bool run_moe_fused(int il);
+    void nm_fts_print();             // G16: print k_nm_ffn's phase ticks of the profiled token
     void mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true);
     void read_hc(int il, const char * hc, const char * norm, float * out, void * outq);
     void write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2 = nullptr);

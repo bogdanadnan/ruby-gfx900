@@ -19,7 +19,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | G1 | [x] | **1 launch a block**: `k_ffn` = router + routed experts + shared expert + their sum, both exchanges inside (`xswap`); `k_ffm` variant (an expert picked by several columns is read once), `dcol` (column-cut down), `ord` | **1 launch a MoE block** now (`k_nm_ffn`, 8 phases, 7 grid barriers, 3 exchanges inside): reads -> shared up | router | latent down -> route + shared down -> expert up -> expert down -> weighted sum -> routed rmsnorm -> latent up + hc write. `G9_NM_NOFUSE=1` keeps the old 12-launch path | done (49.0 tok/s, KLD 0.097767) |
 | G2 | [x] | exchange lives **inside** the fused kernels: `xswap(A, src, n, cap, seq)` - per block symmetric swap into `TsComm`'s P2P slots, `__hip_atomic_store/load(... SCOPE_SYSTEM)` with RELEASE/ACQUIRE, `__threadfence_system`, deadline | `k_nm_ffn`'s `nm_xchg`: the same per-block swap on `NmComm`'s xswap planes (uncached P2P, volatile flag + `__threadfence_system`, 2 s deadline on `bar_ + 1`), 3 kinds x 2 sequence slots; a layer takes one sequence number | done |
 | G3 | [ ] | - | router is **column-split + reduced** (qwen4 mirrors it); the reduce is merged with `latent_down`'s (one 1280-float message) | mirror it (needs a BF16/one-time copy to be a win, as qwen4's `k_bf16_pack`) or keep it split |
-| G4 | [~] | fp32 router rows copied to **BF16 once per (device, layer)** (`k_bf16_pack`), half the bytes read | fp32 read every token: 6.3 MB a layer, 393 KB a row group: **the long pole of `k_nm_ffn` phase 1** (65 us vs 34 us shared-up, 17 us latent) - 8 blocks of 56 | one-time per-layer copy: BF16 (half the bytes; the router's fp32 rows are not BF16-exact -> KLD gate) or **q8_0** (104 KB a row group, reuses `bq8` + `nm_rg_mv<Q8_0>`; needs the KLD gate) |
+| G4 | [x] | fp32 router rows copied to **BF16 once per (device, layer)** (`k_bf16_pack`), half the bytes read | `k_nm_rbf16` packs each layer's fp32 router rows into a BF16 v4 copy once at construction (`NmSlot::rt`; both layouts are W=32 dwords / 8192 B a superblock, so the quads map 2:1); `k_nm_ffn` phase 1 reads it through `nm_rg_mvf<BF16>` | done (49.0 -> 49.4 tok/s, KLD 0.0978 -> 0.1003: a rounding copy, `G9_NM_RB16=0` keeps the fp32 rows) |
 | G5 | [~] | column counts up to `CM` (`k_ffm`, `k_q4_router`, `mv_wide`, `mv_q8_ids2`) | decode only, one column | - (prefill is out of scope here) |
 
 ## 2. Exchange mechanism
@@ -55,7 +55,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | G19 | [x] | the same read is one cheap kernel in its fused block | `k_nm_read` / `k_nm_read2` vectorised: float4 loads (4 values a lane), q8 via `nm_q8_store4` (a width-8 shfl group a block); the strided scalar loop cost 25 us a call, 68 calls a token | done (-0.9 ms) |
 | G18 | [x] | shared expert inside `k_ffn` | shared expert up + relu^2 + down in **one** launch now (`k_nm_shexp<GGML_TYPE_Q8_0>`: up rows -> relu^2 + q8 -> grid barrier -> down columns), same skeleton as `k_nm_experts`; `G9_NM_NOFUSE=1` keeps the 3-launch path | done: a MoE block is 10 launches (was 12) |
 | G17 | [x] | the kernels are block-fused, so there is no such pair | 5 launches a token group removed: the two hyper-connection reads of a MoE block in one launch (`k_nm_read2`, grid 2), the two `l2norm` in one (`k_nm_l2norm`, q then the steps of k), alpha+beta in one (`k_nm_dot_rows`), the per-head norm now writes its q8 (`k_nm_gdn_norm`), the router now quantises the latent (`k_nm_route`) | done; KLD unchanged |
-| G16 | [~] | `G9_FFN_TS`: per-phase ticks (router, gbar, route, gu, xswap, down, shared, ...) printed per block | `G9_NM_TRACE` / `G9_NM_SYNC` / `G9_NM_NOSUM` debug switches, KLD gate against the llama.cpp base | per-phase ticks inside `k_nm_experts` / `k_nm_ffn` when G1 lands |
+| G16 | [x] | `G9_FFN_TS`: per-phase ticks (router, gbar, route, gu, xswap, down, shared, ...) printed per block | `G9_NM_FTS=<pos>` + `G9_NM_FTS_IL=<layer>`: `NM_TS` ticks into `NmSlot::tsb` (16 a block: 0 start, 2p+1 the work of phase p, 2p+2 its barrier, 15 end); `nm_fts_print()` at the end of the profiled `pass()` prints per phase the work (slowest block) and the barrier after it, in us, per slot and rank, plus `k_nm_ffn`'s regs/lds | done |
 
 ## 6. Measurements (all: `g9-kld`, c=512, `nemochonk.kldbase`, mean KLD / same top)
 
@@ -71,6 +71,8 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + G20 (`moe_sum` folded into `k_nm_experts`, a third phase) | 45.1 | 0.0996 | 96.08 % |
 | + G1/G2 (`k_nm_ffn`: a MoE block in one launch, 3 exchanges inside) | **49.0** | 0.0978 | 96.47 % |
 | same build, layer split (10 dies), `mffn_ok` also applies there | 35.3 | 0.0992 | 96.08 % |
+| + G4 (BF16 router copy, `k_nm_rbf16`) | 49.4 | 0.1003 | 96.08 % |
+| + G16 phase ticks + every `nm_rg_mv`/`nm_rg_mvf` activation staged in shared memory | **49.9** | 0.1003 | 96.08 % |
 
 ## 7. Progress log
 
@@ -108,7 +110,25 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 * NOMV floor (hybrid): 112 tok/s = 8.9 ms/token without matvecs, so the hybrid is still launch-bound (~900
   launches a token at ~10-12 us of host time): the next big win is fusing the mixer blocks / the hc read and
   write, or G13/G14.
+* G4 closed: `k_nm_rbf16` packs the router (fp32) into a per-(slot, layer) BF16 v4 copy at construction
+  (`NmSlot::rt`); phase 1 reads it with `nm_rg_mvf<GGML_TYPE_BF16>`. A v4 fp32 superblock holds 32 values in
+  8192 B and a v4 BF16 one 64 values in 8192 B, so the quads map 2:1. The copy rounds (the router's fp32 values
+  are not BF16-exact), so mean KLD 0.0978 -> 0.1003 at the same 96.08 % top; 49.0 -> 49.4 tok/s. `G9_NM_RB16=0`:
+  the fp32 rows.
+* G16 closed: `G9_NM_FTS=<pos>` (and `G9_NM_FTS_IL`) records 16 wall clocks a block in `k_nm_ffn` (start, each
+  phase's work end, each barrier end) into `NmSlot::tsb`; `nm_fts_print()` at the end of the profiled `pass()`
+  prints per phase the slowest block's work and the barrier after it. Profile (il=10, regs=93, kern 234 us a MoE
+  layer): p0 8.1 | p1 35.0 | p2 36.6 | p3 46.1 | p4 41.3 | p5 19.9 | p6 4.6 | p7 35.7, barriers 1.2-1.8 us each.
+  The per-rank weight bytes a phase reads against that: p1 8.7 MB (249 GB/s a die), p2 6.7 MB (180), p3 4.2 MB
+  (90), p4 8.3 MB (202), p7 0.6 MB; the whole kernel runs at 122 GB/s a die, so p3 then p2 are the phases with
+  headroom while p1/p4 are at the die's read bandwidth.
+* the activation staged in shared memory: every `nm_rg_mv` / `nm_rg_mvf` copies its q8 (or fp32) activation into a
+  ybuf behind `dst` in the dynamic shared memory (`yneed = max(K1, E/32*9)` floats) and reads it from LDS. The
+  global activation loads had been interleaved with the weight loads, so every `s_waitcnt vmcnt(0)` in the decode
+  waited for both (`global_load_dwordx4` 121 -> 55, `vmcnt(0)` 229 -> 168, regs 102 -> 93). 49.4 -> 49.9 tok/s,
+  KLD bit-identical. A duplicated `nm_grid_barrier` in `k_nm_ffn` (8 barriers where the host accounts 7, so the
+  extra one collided with the next layer's first) turned up on the way: KLD 1.21 while looking 2 tok/s faster.
 * open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
-  the one set of live buffers, so the enqueue cannot be split), G4 (router copy: the long pole of k_nm_ffn phase
-  1), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
+  the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's p3/p2 (a wave a row group: p3 has 320 row
+  groups over 448 wave slots, yet only 6 of 8 waves a block do any work and the block drains every unit), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
   (recorded graph, prefill), fusing the attention/GDP mixer launches.
