@@ -996,49 +996,58 @@ static __device__ __forceinline__ float nm_rg_mv1(const uint8_t * __restrict__ b
     return acc;
 }
 
-// the route with the whole block (n_expert <= blockDim.x, n_used <= 16): a thread an expert, the scores in registers,
-// a block-wide max per selection round and the weights taken from the winner's own p (no second read of the logits, one
-// division). Rolled: the unrolled warp version was ~10 KB of code and Vega 10 fetches code from HBM (0.14 us a line)
+// the route: the scores with the whole block (a thread an expert, coalesced logits), the top-k on one wave (64 lanes
+// hold 8 scores each; g9_max64 + ballot for the lowest lane + one shfl for its id). The block-wide rounds ran the same
+// loop on all 8 waves (17 us); this is one wave's work plus a block barrier
 static __device__ __forceinline__ void nm_route_sel(const float * __restrict__ logits, const float * __restrict__ bias,
         int * __restrict__ ids, float * __restrict__ w, int n_expert, int n_used, float scale, int bias_on_logits, float * sh) {
-    const int tid = threadIdx.x, T = (int) blockDim.x, S = T / 64, wave = tid / 64, lane = tid % 64;
-    int * shi = (int *) (sh + 32);   // the two id buffers, then the n_used ids
-    float s = -INFINITY, p = 0.0f;
+    const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64;
     if (tid < n_expert) {
         const float lg = logits[tid];
-        p = 1.0f / (1.0f + expf(-lg));
-        s = bias_on_logits ? lg + bias[tid] : p + bias[tid];
-    }
-#pragma unroll 1
-    for (int k = 0; k < n_used; ++k) {
-        const float m = g9_max64(s);   // the wave's max in scalar registers (dpp + two readlanes)
-        const int mi = (int) __ffsll((long long) __ballot(s == m)) - 1 + wave * 64;   // its lowest lane = lowest id
-        float * mb = sh + (k & 1) * 8;   // the buffers alternate: one barrier a round is enough
-        int * ib = shi + (k & 1) * 8;
-        if (lane == 0) { mb[wave] = m; ib[wave] = mi; }
-        __syncthreads();
-        float bm = mb[0];
-        int bw = ib[0];
-#pragma unroll 1
-        for (int i = 1; i < S; ++i)
-            if (mb[i] > bm || (mb[i] == bm && ib[i] < bw)) { bm = mb[i]; bw = ib[i]; }
-        if (tid == bw) { s = -INFINITY; sh[16 + k] = p; }
-        if (tid == 0) shi[16 + k] = bw;
+        const float p = 1.0f / (1.0f + expf(-lg));
+        sh[tid] = bias_on_logits ? lg + bias[tid] : p + bias[tid];
     }
     __syncthreads();
-    if (tid == 0) {
-        float sum = 0.0f;
-#pragma unroll 1
-        for (int k = 0; k < n_used; ++k) sum += sh[16 + k];
-        if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
-        const float inv = scale / sum;
+    if (wave == 0) {
+        const int per = (n_expert + 63) / 64;   // 8 for 512 experts; the loops are fully unrolled so v/id stay registers
+        float v[8];
+        int id[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = lane * per + i;
+            v[i] = (i < per && e < n_expert) ? sh[e] : -INFINITY;
+            id[i] = e;
+        }
+        int myid = 0;
 #pragma unroll 1
         for (int k = 0; k < n_used; ++k) {
-            ids[k] = shi[16 + k];
-            w[k] = sh[16 + k] * inv;
+            float bv = v[0];
+            int bi = id[0];
+#pragma unroll
+            for (int i = 1; i < 8; ++i)
+                if (v[i] > bv) { bv = v[i]; bi = id[i]; }
+            const float m = g9_max64(bv);
+            const int win = (int) __ffsll((long long) __ballot(bv == m)) - 1;
+            const int wid = __shfl(bi, win, 64);
+            if (lane == win) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    if (id[i] == wid) v[i] = -INFINITY;
+            }
+            if (lane == k) myid = wid;
+        }
+        float pv = 0.0f;
+        if (lane < n_used) pv = 1.0f / (1.0f + expf(-logits[myid]));
+        float sum = g9_sum64(pv);
+        if (sum < 6.103515625e-5f) sum = 6.103515625e-5f;
+        if (lane < n_used) {
+            ids[lane] = myid;
+            w[lane] = pv * (scale / sum);
         }
     }
+    __syncthreads();
 }
+
 static __device__ __forceinline__ void nm_route_q8(const float * __restrict__ x, nm_q8_1 * __restrict__ q8, int n) {
 #pragma unroll 1
     for (int i = threadIdx.x; i < n; i += (int) blockDim.x) nm_q8_store(x[i], i, q8);
@@ -1235,7 +1244,7 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     NM_TS(4);
     // ---- phase 2: the route (block 0) and the shared expert's down (the other blocks)
     if (b == 0) {
-        nm_route_sel(A.glat, A.bias, A.ids, A.wts, A.NE, A.NZ, A.wscale, A.bias_on_logits, red);
+        nm_route_sel(A.glat, A.bias, A.ids, A.wts, A.NE, A.NZ, A.wscale, A.bias_on_logits, red);   // red: 512 floats
         NM_TS(16);
         nm_route_q8(A.glat + A.NE, A.lat8, A.L);
         NM_TS(24);
