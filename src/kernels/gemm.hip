@@ -370,6 +370,51 @@ __global__ void __launch_bounds__(64) k_dq_q8v4(const uint8_t * __restrict__ mat
     }
 }
 
+// k_dq<Q4_K> of a v4 matrix, transposed, in the layout's own shape: 4 waves/block (256 threads), each wave takes one
+// 64-row group and one 256-weight superblock, streaming 2 qs quads at a time (~24 VGPRs instead of ~52) with
+// non-temporal loads and stores so concurrent rocBLAS GEMMs keep L2 cache intact.
+__global__ void __launch_bounds__(256) k_dq_q4kv4(const uint8_t * __restrict__ mat, size_t rg_bytes, int N, int nsb, int64_t ldo, __half * __restrict__ out) {
+    const unsigned lane = threadIdx.x & 63u;
+    const int wv = threadIdx.x >> 6;
+    const int r0 = blockIdx.x * 64;
+    const int sb = blockIdx.y * 4 + wv;
+    if (r0 + (int) lane >= N || sb >= nsb) return;
+    const uint8_t * b = mat + (size_t) blockIdx.x * rg_bytes + (size_t) sb * 36 * 256;
+    const g9_u4 hdr = __builtin_nontemporal_load((const G9_GAS g9_u4 *) b + lane);
+    __half_raw hd, hm;
+    hd.x = (uint16_t) (hdr.x & 0xFFFFu);
+    hm.x = (uint16_t) (hdr.x >> 16);
+    const float d = __half2float(__half(hd)), mn = __half2float(__half(hm));
+    const uint32_t scw[3] = {hdr.y, hdr.z, hdr.w};
+    const auto S = [&](int k) { return (int) ((scw[k >> 2] >> (8 * (k & 3))) & 255u); };
+    __half * o = out + (int64_t) (sb * 256) * ldo + r0;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const g9_u4 q0 = __builtin_nontemporal_load((const G9_GAS g9_u4 *) (b + (1 + 2 * p) * 1024) + lane);
+        const g9_u4 q1 = __builtin_nontemporal_load((const G9_GAS g9_u4 *) (b + (2 + 2 * p) * 1024) + lane);
+        const uint32_t qs[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int s = 2 * p + u;
+            const int sc = s < 4 ? (S(s) & 63) : ((S(s + 4) & 0xF) | ((S(s - 4) >> 6) << 4));
+            const int m  = s < 4 ? (S(s + 4) & 63) : ((S(s + 4) >> 4) | ((S(s) >> 6) << 4));
+            const float d1 = d * (float) sc, nm1 = -(mn * (float) m);
+            const int sh = 4 * u;
+            __half * os = o + (int64_t) (s * 32) * ldo;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const uint32_t v = qs[c] >> sh;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float y = fmaf(d1, (float) ((v >> (8 * e)) & 0xFu), nm1);
+                    __builtin_nontemporal_store(__builtin_bit_cast(uint16_t, __float2half(y)),
+                        (G9_GAS uint16_t *) (os + (int64_t) (4 * c + e) * ldo) + lane);
+                }
+            }
+        }
+    }
+}
+
 bool dq_supported(ggml_type t) {
     switch (t) {
         case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
@@ -397,6 +442,10 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
     const int tr = trans ? 1 : 0;
     if (pf_fast() && trans && L.type == GGML_TYPE_Q8_0 && !L.row && L.g == 2 && L.W == 17 && L.rem == 0 && L.n_rg <= 65535) {
         k_dq_q8v4<<<dim3((unsigned) L.n_rg, (unsigned) ((L.nsb_full + 1) / 2)), 64, 0, st>>>(mat, L.rg_bytes, (int) L.nsb_full, (int) L.N, p.ldo, out);
+        return;
+    }
+    if (pf_fast() && trans && L.type == GGML_TYPE_Q4_K && !L.row && L.g == 1 && L.W == 36 && L.rem == 0 && L.n_rg <= 65535 && L.nsb_full <= 65535) {
+        k_dq_q4kv4<<<dim3((unsigned) L.n_rg, (unsigned) ((L.nsb_full + 3) / 4)), 256, 0, st>>>(mat, L.rg_bytes, (int) L.N, (int) L.nsb_full, p.ldo, out);
         return;
     }
     static const bool tiled = getenv("G9_DQ_UNTILED") == nullptr;
@@ -450,6 +499,65 @@ __global__ void __launch_bounds__(256) k_h2f4(const __half * __restrict__ x, int
     if ((int) i >= n / 4) return;
     // (not a __builtin_bit_cast of v.y to __half2: this clang reads v.x for it)
     ((G9_GAS g9_f4 *) (y + (int64_t) blockIdx.y * ldy))[i] = __builtin_convertvector(((const G9_GAS g9_h4 *) (x + (int64_t) blockIdx.y * ldx))[i], g9_f4);
+}
+// vectorized 64x64 tiled fp16 transpose (uint2 = 4 halves/lane -> 128-byte coalesced lines on both read & write)
+__global__ void __launch_bounds__(256) k_h_trans64(const __half * __restrict__ src, __half * __restrict__ dst, int rows, int cols) {
+    __shared__ uint16_t tile[64][65];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int c0 = blockIdx.x * 64, r0 = blockIdx.y * 64;
+    const int c_in = c0 + tx * 4;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int r = ty + u * 16;
+        const int gr = r0 + r;
+        if (gr < rows && c_in < cols) {
+            const uint2 v = *(const uint2 *) (src + (int64_t) gr * cols + c_in);
+            tile[r][tx * 4]     = (uint16_t) (v.x & 0xFFFFu);
+            tile[r][tx * 4 + 1] = (uint16_t) (v.x >> 16);
+            tile[r][tx * 4 + 2] = (uint16_t) (v.y & 0xFFFFu);
+            tile[r][tx * 4 + 3] = (uint16_t) (v.y >> 16);
+        }
+    }
+    __syncthreads();
+    const int r_out = r0 + tx * 4;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int c = ty + u * 16;
+        const int gc = c0 + c;
+        if (gc < cols && r_out < rows) {
+            const uint32_t w0 = (uint32_t) tile[tx * 4][c]     | ((uint32_t) tile[tx * 4 + 1][c] << 16);
+            const uint32_t w1 = (uint32_t) tile[tx * 4 + 2][c] | ((uint32_t) tile[tx * 4 + 3][c] << 16);
+            *(uint2 *) (dst + (int64_t) gc * rows + r_out) = make_uint2(w0, w1);
+        }
+    }
+}
+// bank-conflict-free 32x32 tiled fp16 transpose fallback (arbitrary rows/cols): src [rows][cols] -> dst [cols][rows]
+__global__ void __launch_bounds__(256) k_h_trans(const __half * __restrict__ src, __half * __restrict__ dst, int rows, int cols) {
+    __shared__ __half tile[32][33];
+    const int tx = threadIdx.x, ty = threadIdx.y;
+    const int c_in = blockIdx.x * 32 + tx, r0_in = blockIdx.y * 32 + ty;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int r = r0_in + u * 8;
+        if (r < rows && c_in < cols) tile[ty + u * 8][tx] = src[(int64_t) r * cols + c_in];
+    }
+    __syncthreads();
+    const int r_out = blockIdx.y * 32 + tx, c0_out = blockIdx.x * 32 + ty;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int c = c0_out + u * 8;
+        if (c < cols && r_out < rows) dst[(int64_t) c * rows + r_out] = tile[tx][ty + u * 8];
+    }
+}
+void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((rows & 3) == 0 && (cols & 3) == 0) {
+        k_h_trans64<<<dim3((unsigned) ((cols + 63) / 64), (unsigned) ((rows + 63) / 64)), 256, 0, s>>>(
+            (const __half *) src, (__half *) dst, rows, cols);
+        return;
+    }
+    k_h_trans<<<dim3((unsigned) ((cols + 31) / 32), (unsigned) ((rows + 31) / 32)), dim3(32, 8), 0, s>>>(
+        (const __half *) src, (__half *) dst, rows, cols);
 }
 // fp16 GEMM for a long K and a narrow N (the hc mixers' down: 260 x 8192) in one launch: block (n tile, t tile, chunk) sums kc k-steps for 96
 // rows x 64 tokens into part[chunk][t][N] (fp16). rocBLAS: one fp32 GEMM, or a launch a chunk with fewer blocks than CUs. Products and sums
@@ -1550,19 +1658,52 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
 }
 
 
-void Gemm::run_h(const DevMat & W, const void * x, void * out, int nt) {
-    Grp g; g.n = 1; g.w[0] = &W;
-    const int64_t N = W.L.N, K = W.L.K, ps = (int64_t) nt * N;
+bool Gemm::wants_nt_h(int64_t N, int64_t K, int nt) {
+#ifdef G9_GFX900
+    static const int btrans_def = 1;
+#else
+    static const int btrans_def = 0;
+#endif
+    static const int btrans_env = getenv("G9_GEMM_BTRANS") ? atoi(getenv("G9_GEMM_BTRANS")) : btrans_def;
+    const bool f16c = gemm_f16(K);
+    return f16c && (btrans_env == 2 || (btrans_env == 1 && nt >= 32 && N <= 20480 && (nt <= 1536 || N > 12288) && !(K <= 2048 && nt >= 1024)));
+}
+
+void Gemm::run_h(const DevMat & W, const void * x, void * out, int nt, bool x_trans) {
+    const DevMat * w1 = &W;
+    run_multi_h(&w1, 1, x, out, nt, x_trans);
+}
+
+void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * out, int nt, bool x_trans) {
+    if (nw < 1 || nw > 4) throw std::runtime_error("gemm: 1 .. 4 matrices");
+    Grp g; g.n = nw;
+    for (int j = 0; j < nw; ++j) {
+        g.w[j] = W[j];
+        if (W[j]->L.K != W[0]->L.K) throw std::runtime_error("gemm: K differs in a group");
+    }
+    const int64_t N = g.N(), K = W[0]->L.K, ps = (int64_t) nt * N;
     int slot = -1;
     const __half * wp = (const __half *) take(g, true, slot), * xh = (const __half *) x;
     const uint16_t ah = 0x3C00, bh = 0;
     const float a = 1.0f, b = 0.0f;
     const int64_t kc = gemm_kc();
-    const bool f16c = gemm_f16(K), ch = !f16c && kc > 0 && K > kc && K % kc == 0;
+    const bool f16c = gemm_f16(K), ch = !f16c && kc > 0 && K > kc && K % kc == 0 && nw == 1;
     const int nc = ch ? (int) (K / kc) : 1;
     const int64_t kk = K / nc;
+    const bool use_nt = !ch && (x_trans || wants_nt_h(N, K, nt));
     if (ch) grow(oh_, (size_t) nc * ps * 2, st_);
-    if (ch && gemm_hk(N, kc)) k_gemm_hk<<<dim3((unsigned) ((N + 95) / 96), (unsigned) ((nt + 63) / 64), (unsigned) nc), 256, 0, st_>>>(wp, xh, (int) N, (int) K, nt, (int) kc, oh_.as<__half>());
+    if (use_nt) {
+        const void * xb = xh;
+        if (!x_trans) {
+            grow(xh_, (size_t) nt * K * 2, st_);
+            h_trans(xh, xh_.p, nt, (int) K, st_);
+            xb = xh_.p;
+        }
+        G9_RB(rocblas_gemm_ex((rocblas_handle) h_, rocblas_operation_none, rocblas_operation_transpose, (rocblas_int) N, nt, (rocblas_int) K,
+            &ah, wp, rocblas_datatype_f16_r, (rocblas_int) N, xb, rocblas_datatype_f16_r, nt,
+            &bh, out, rocblas_datatype_f16_r, (rocblas_int) N, out, rocblas_datatype_f16_r, (rocblas_int) N,
+            rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0));
+    } else if (ch && gemm_hk(N, kc)) k_gemm_hk<<<dim3((unsigned) ((N + 95) / 96), (unsigned) ((nt + 63) / 64), (unsigned) nc), 256, 0, st_>>>(wp, xh, (int) N, (int) K, nt, (int) kc, oh_.as<__half>());
     else for (int c = 0; c < nc; ++c) {
         void * o = ch ? oh_.as<__half>() + c * ps : (__half *) out;
         const bool h16 = f16c || ch;
