@@ -152,6 +152,11 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   18 us for 12 KB, so the hyper-connection write takes this rank's value from `dst` (still in shared) and reads
   only the peer's plane, which is local. MoE layer: 234 -> 195 us (p3 46 -> 29+11, p2 38 -> 20, p7 43 -> 20-25,
   p5+p6 26 -> 15). Mean KLD 0.0990, same top 96.08 %, 49.9 -> 53.1 tok/s.
+* phase 4 tried with a wave a row group too: slower (42 -> 48-51 us). 120 row groups over 448 wave slots leave 2-3
+  waves a block busy, so the 8-way split-K of a block a unit (2 superblocks a wave) hides latency better; phase 3
+  (320 row groups, 6 waves a block) is the one that wins with a wave a unit. Reverted. The 8 blocks with a third
+  unit are phase 4's tail; balancing them needs a cross-block partial (the split-K partials summed by phase 5's
+  weighted sum).
 * open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
   the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's phase 4 (a wave a row group like phase 3: the 8 blocks with a third unit are the tail), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
   (recorded graph, prefill), fusing the attention/GDP mixer launches.
