@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 #include "config.h"
+#include "dgraph.h"
 #include "gguf_file.h"
 #include "model.h"
 #include "mv.h"
@@ -38,6 +39,14 @@ struct NmSlot {
     std::vector<DevBuf> rt;                     // per layer: this rank's router rows as v4 BF16 (G4; G9_NM_RB16=0: none)
     DevBuf tsb;                                 // G16 (G9_NM_FTS): k_nm_ffn's per-phase wall clocks, 64 x 16 a layer
     NmComm * comm = nullptr;                    // the pair's all-reduce (nullptr: a one card side)
+};
+
+// a card's recorded decode graphs (G14); a replay does not run the host's side of the pass, so the counters the
+// recording advanced are advanced here by the same amounts
+struct NmGraphs {
+    DGraphs dg;
+    unsigned bar_d = 0;     // k_nm_ffn / gdp_mix / wo_hc's barrier counter, a pass
+    uint32_t seq_d = 0;     // this rank's all-reduce sequence, a pass
 };
 
 // a slot's live state (one a rank: rank 0's thread and rank 1's each have their own, so both enqueue at once)
@@ -81,7 +90,12 @@ private:
     void set_live(int si);
     void pass(int32_t token);
     void pass_rank(int32_t token, int r);    // one rank's walk (rank 0 on the caller's thread, rank 1 on a worker)
-    void nm_seq_alloc();                     // the pass's exchange sequences, the same for both ranks
+    void nm_seq_alloc();                     // the pass's bases: the barrier targets, the sequence numbers (both ranks)
+    void nm_step_write(int s, int r);        // k_nm_step: the token's position and the pass's bases, on the card
+    void nm_side_kernels(int s);             // a side's layers on this rank's card, and the head on the home side
+    void nm_run_side(int s, int r);          // nm_side_kernels as a recorded graph (G14) when the shape has one
+    uint64_t nm_graph_key(int si, int r) const;
+    void head();                             // the head's kernels: the read, then this rank's rows of the output matrix
     void layer(int il);
     bool run_attn(int il);
     bool run_gdp(int il);
@@ -124,7 +138,8 @@ private:
     std::vector<NmLive> live_;              // one a slot
     std::vector<std::unique_ptr<NmComm>> comms_;
     std::vector<unsigned> bar_next_;        // the fused expert kernel's barrier target, one a slot
-    std::vector<unsigned> fseq_, fseq2_;    // a layer's exchange sequences (the fused MoE kernel's, the mixer's)
+    std::vector<unsigned> bar_base_, xbase_;   // the pass's bases: the barrier counter a slot, the exchange block a side
+    std::vector<std::unique_ptr<NmGraphs>> dg_;   // G14: a card's recorded decode graphs
     std::exception_ptr werr_;               // rank 1's thread failed
     int ffn_g_ = 0;                          // the fused MoE kernel's grid: the least CU count of the slots
     float * lpin_ = nullptr;                // the logits' pinned stage (n_vocab floats)
