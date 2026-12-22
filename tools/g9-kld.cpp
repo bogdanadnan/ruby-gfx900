@@ -54,7 +54,6 @@ int main(int argc, char ** argv) {
         QwenOptions o; o.n_ctx = (int) n_ctx; o.load_mtp = false; o.prefill_chunk = pf ? 512 : 0;
         qm.reset(new Qwen35(f, mc.qwen, o));
     } else if (mc.arch == Arch::NEMOCHONK) {
-        if (pf) { fprintf(stderr, "g9-kld: nemochonk is decode only (no --prefill)\n"); return 1; }
         NemochonkOptions o; o.n_ctx = (int) n_ctx;
         nm.reset(new Nemochonk(f, mc.nmc, o));
     } else {
@@ -85,6 +84,9 @@ int main(int argc, char ** argv) {
             if (qm) {
                 if (off) { qm->prefill(in.data(), off, false); qm->prefill(in.data() + off, (int) n_ctx - 1 - off, false, all.data()); }
                 else qm->prefill(in.data(), (int) n_ctx - 1, false, all.data());
+            } else if (nm) {
+                if (off) { fprintf(stderr, "g9-kld: nemochonk: no _logtail base offset\n"); return 1; }
+                nm->prefill(in.data(), (int) n_ctx - 1, all.data());
             } else
                 for (int j0 = 0; j0 < (int) n_ctx - 1; j0 += im->n_ubatch()) {
                     const int n = std::min(im->n_ubatch(), (int) n_ctx - 1 - j0);

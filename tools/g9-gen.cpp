@@ -408,7 +408,7 @@ int main(int argc, char ** argv) {
                            dfl_n_max, batch || depth || !image.empty());
     }
     if (mc.arch == Arch::NEMOCHONK) {   // NemoChonk: plain decode only (prompt token by token; no prefill GEMM yet)
-        if (mtp_d > 0 || mtp_d == -2 || !mtp_file.empty() || check_n || check_pf_ || batch || depth || pp || !image.empty() || lookup ||
+        if (mtp_d > 0 || mtp_d == -2 || !mtp_file.empty() || check_n || batch || depth || pp || !image.empty() || lookup ||
             !dflash.empty() || kv_q8 || kv_host) {
             fprintf(stderr, "g9-gen: NemoChonk runs plain decode only (no --mtp, --check-n, --check-pf, --batch, --depth, --pp, --lookup, --dflash, --kv q8_0, --kv-host, --image)\n");
             return 1;
@@ -426,6 +426,28 @@ int main(int argc, char ** argv) {
             Nemochonk m(f, mc.nmc, no);
             print_vram_use("g9-gen");
             const int V = m.n_vocab();
+            if (check_pf_) {   // decode's logits against the chunked prefill's: every prompt position
+                std::vector<std::vector<float>> la;
+                std::vector<float> row(V);
+                for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+                m.reset();
+                std::vector<float> all((size_t) toks.size() * V);
+                m.prefill(toks.data(), (int) toks.size(), all.data());
+                if (const char * pp = getenv("G9_NM_PF_POS")) {   // per-position KLD above the threshold (diagnosis)
+                    const double thr = atof(pp);
+                    for (size_t j = 0; j < toks.size(); ++j) {
+                        const float * a = la[j].data(), * b = all.data() + j * V;
+                        double ma = -1e30, mb = -1e30; int ia = 0, ib = 0;
+                        for (int v = 0; v < V; ++v) { if (a[v] > ma) { ma = a[v]; ia = v; } if (b[v] > mb) { mb = b[v]; ib = v; } }
+                        double za = 0, zb = 0;
+                        for (int v = 0; v < V; ++v) { za += std::exp(a[v] - ma); zb += std::exp(b[v] - mb); }
+                        double k = 0;
+                        for (int v = 0; v < V; ++v) { const double pa = a[v] - ma - std::log(za), pb = b[v] - mb - std::log(zb); k += std::exp(pa) * (pa - pb); }
+                        if (k > thr) fprintf(stderr, "  pos %zu: kld %.5f top %d/%d\n", j, k, ia, ib);
+                    }
+                }
+                return check_pf(la, all, V);
+            }
             Sampler smp(sp, V);
             std::vector<float> lg(V);
             const int kn = smp.topk_needed();   // greedy: 1, top_k <= 64: top_k; 0: the whole row (penalties, no top-k)
@@ -436,8 +458,10 @@ int main(int argc, char ** argv) {
                 else m.logits_to_host(lg.data());
             };
             auto sample_next = [&]() { return kn > 0 ? smp.sample_topk(tkid.data(), tkval.data(), kn) : smp.sample(lg.data()); };
+            const bool pfp = !getenv("G9_NM_PF") || atoi(getenv("G9_NM_PF")) != 0;   // the prompt as prefill chunks
             auto t0 = clk::now();
-            for (int32_t t : toks) m.decode(t);   // the prompt token by token: the decode path is the only one
+            if (pfp && toks.size() > 1) m.prefill(toks.data(), (int) toks.size(), nullptr);
+            else for (int32_t t : toks) m.decode(t);
             read_logits();
             for (int32_t t : toks) smp.accept(t);
             smp.begin_reply();
