@@ -78,6 +78,7 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
 | + the hyper-connection reads one pass (`k_nm_read` 512 threads, the mixed values kept in registers; `k_nm_ffn` phase 0 the same) | 53.8 | 0.1007 | 96.47 % |
 | + `write_hc` folded into the pair's all-reduce (`k_nm_ts_sum`) after the mixer's last matvec | **53.9** | 0.1002 | 96.47 % |
 | same build, `G9_NM_NOMV=1` (every matvec skipped): the floor | 117.9 | - | - |
+| + `mv_q8_quad` for the GDP layer's four matvecs (q, k, v, gate) and `mv_q8_pair` for attention k + v | **54.8** | 0.1008 | 96.08 % |
 
 ## 7. Progress log
 
@@ -178,6 +179,11 @@ Status of the comparison with Qwen4 is tracked below. Status: **[x]** done, **[~
   is the NOMV floor: 117.9 tok/s = 8.5 ms/token with every matvec skipped, against 18.5 ms at 53.9 tok/s, so the
   matvecs are ~10 ms (the MoE kernel 5.5 ms at ~86 % of a die's read bandwidth, the mixer's + head ~4.5 ms) and
   ~8.5 ms is the small-kernel / launch-gap floor (~1100 launches a token, ~2-3 us of gap each).
+* matvec launches merged with the kernels the repo already has (Qwen4 uses them): `mv_q8_quad` runs a GDP layer's
+  four one-column matvecs (attn_q, attn_k, attn_v, attn_gate: one Q8_0 type, K = 3072, the row group shape) in one
+  launch (`blockIdx.z` the matrix: 24 + 72 + 36 + 12 row groups at once, against 6 launches with the split-K
+  combines); `mv_q8_pair` does attention k + v (both 256 rows). 53.9 -> 54.8 tok/s. Both fall back to `mv` when the
+  shapes do not fit (G9_PAIR=0 turns them off).
 * open, in order: G13 (per-rank engine state so rank 1 can be driven by a worker thread: today `go_slot()` swaps
   the one set of live buffers, so the enqueue cannot be split), k_nm_ffn's phase 4 (a wave a row group like phase 3: the 8 blocks with a third unit are the tail), G3 (mirror the router), G8 (split-K partials summed by the same kernel as the cross-card sum), G14
   (recorded graph, prefill), fusing the attention/GDP mixer launches.

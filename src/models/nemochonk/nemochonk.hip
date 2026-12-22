@@ -1884,8 +1884,10 @@ void Nemochonk::write_hc(int il, const char * mix, const char * wr, const float 
 bool Nemochonk::run_attn(int il) {
     const int p = n_past_;
     mv(il, "attn_q.weight", xa_.as<float>(), aq8_.p, qk_.as<float>());
-    mv(il, "attn_k.weight", xa_.as<float>(), aq8_.p, kd_.as<float>());
-    mv(il, "attn_v.weight", xa_.as<float>(), aq8_.p, vd_.as<float>());
+    if (nm_no_mv() || !mv_q8_pair(M(il, "attn_k.weight"), aq8_.p, kd_.as<float>(), M(il, "attn_v.weight"), aq8_.p, vd_.as<float>(), st_)) {
+        mv(il, "attn_k.weight", xa_.as<float>(), aq8_.p, kd_.as<float>());
+        mv(il, "attn_v.weight", xa_.as<float>(), aq8_.p, vd_.as<float>());
+    }
     nm_dbg("Qcur", il, qk_.as<float>(), HQR_ * HD_);
     nm_dbg("Kcur", il, kd_.as<float>(), HD_);
     nm_dbg("Vcur", il, vd_.as<float>(), HD_);
@@ -1905,9 +1907,17 @@ bool Nemochonk::run_gdp(int il) {
     float * qkv = qkv_.as<float>();
     const size_t oq = 0, ok = (size_t) H * DL, ov = (size_t) H * DL * (1 + SR);
     nm_tr("gdp qkv", il);
-    mv(il, "attn_q.weight", xa_.as<float>(), aq8_.p, qkv + oq);
-    mv(il, "attn_k.weight", xa_.as<float>(), aq8_.p, qkv + ok);
-    mv(il, "attn_v.weight", xa_.as<float>(), aq8_.p, qkv + ov);
+    {   // the four matvecs (q, k, v, gate) in one launch: one type, K and row-group shape (mv_q8_quad)
+        const DevMat * Ws[4] = {&M(il, "attn_q.weight"), &M(il, "attn_k.weight"), &M(il, "attn_v.weight"), &M(il, "attn_gate.weight")};
+        const void * ys[4] = {aq8_.p, aq8_.p, aq8_.p, aq8_.p};
+        float * os[4] = {qkv + oq, qkv + ok, qkv + ov, ao_.as<float>()};
+        if (nm_no_mv() || !mv_q8_quad(Ws, ys, os, st_)) {
+            mv(il, "attn_q.weight", xa_.as<float>(), aq8_.p, qkv + oq);
+            mv(il, "attn_k.weight", xa_.as<float>(), aq8_.p, qkv + ok);
+            mv(il, "attn_v.weight", xa_.as<float>(), aq8_.p, qkv + ov);
+            mv(il, "attn_gate.weight", xa_.as<float>(), aq8_.p, ao_.as<float>());
+        }
+    }
     nm_tr("gdp conv", il);
     nm_dbg("qkv_raw", il, qkv, D);
     k_nm_conv<<<(D + 255) / 256, 256, 0, st_>>>(GV(il, 0), qkv, S().convs[il].as<float>(), D);
@@ -1925,8 +1935,6 @@ bool Nemochonk::run_gdp(int il) {
     k_nm_gdp<<<H, 256, 0, st_>>>(S().ssm[il].as<float>(), qkv + oq, qkv + ok, qkv + ov, gg_.as<float>(), gbeta_.as<float>(),
                                  gdp_.as<float>(), H, DL, SR, 1.0f / sqrtf((float) DL));
     nm_dbg("gdp_out", il, gdp_.as<float>(), H * VG);
-    nm_tr("gdp gate mv", il);
-    mv(il, "attn_gate.weight", xa_.as<float>(), aq8_.p, ao_.as<float>());
     nm_dbg("gdp_gate", il, ao_.as<float>(), H * VG);
     nm_tr("gdp gdn", il);
     k_nm_gdn_norm<<<H, VG, 0, st_>>>(gdp_.as<float>(), ao_.as<float>(), GV(il, 5), (nm_q8_1 *) gdp8_.p, VG, c_.eps);
