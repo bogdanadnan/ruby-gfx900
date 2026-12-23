@@ -2437,6 +2437,29 @@ static std::set<std::string> q4_r11_names(const GGUFFile & f, const QwenConfig &
     return names;
 }
 
+// packed fp16 matvecs (mv_gfx900.h, G9_MV_PK16) for the blocks' K-quant matrices of a dense model: ROW rows go to the v4 layout after
+// the load. The matrices' own layout then says which path serves them, at every width (decode, forward_n, decode_batch, drafts)
+#ifdef G9_GFX900
+static void pk16_load(const GGUFFile & f, const Weights & w, const QwenOptions & o) {
+    if (!pk16_on(o.load_mtp)) return;
+    hipStream_t s;
+    G9_CK(hipStreamCreate(&s));
+    DevBuf tmp;
+    for (auto & t : f.tensors()) {
+        if (t.name.rfind("blk.", 0) != 0) continue;
+        if (const DevMat * W = w.find_mat(t.name)) pk16_relayout(const_cast<DevMat &>(*W), tmp, s);
+    }
+    G9_CK(hipStreamDestroy(s));
+}
+static bool pk16_use(const QwenConfig & c, const QwenOptions & o, bool rs, const DevMat & W) { return !rs && !c.moe && !c.qwen4 && pk16_on(o.load_mtp) && pk16_ok(W); }
+#else
+static void pk16_load(const GGUFFile &, const Weights &, const QwenOptions &) {}
+static bool pk16_use(const QwenConfig &, const QwenOptions &, bool, const DevMat &) { return false; }
+struct Pk16Job { const DevMat * W; float * out; int64_t os; };
+static void pk16_mv(const Pk16Job *, int, const float *, int64_t, int, hipStream_t) {}
+static void pk16_drop(hipStream_t) {}
+#endif
+
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c, const QwenOptions & o) : Qwen35(f, c, o, nullptr) {}
 
 Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o, const TsRankArg * peer_of) : f_(f), c_(qwen_slice(f, c0)), o_(o) {
@@ -2560,6 +2583,10 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         }, true, cut, ts_rank_, split_ || comm_ ? std::set<std::string>{} : q4_r11_names(f, c));
     if (split_) { DevScope d(dev_far_); wf_.load(f, is_mat, [&](const TensorInfo & t) { return !far_layer(t); }); }
     lm9_load(o.share);
+    if (!o.share && !c.moe && !c.qwen4 && !rs_) {   // G9_MV_PK16 (a shared instance copies the layouts, the matrices are the same)
+        pk16_load(f, w_, o);
+        if (split_) { DevScope d(dev_far_); pk16_load(f, wf_, o); }
+    }
     for (int d : {dev_far_, -1}) {
         if (d >= 0 && !split_) continue;
         DevScope ds(d);
@@ -2963,7 +2990,7 @@ Qwen35::~Qwen35() {
     if (split_) {
         go_home();
         if (alt_st_) { (void) hipStreamSynchronize(alt_st_); }
-        { DevScope ds(dev_far_); alt_gemm_.reset(); if (alt_st_) (void) hipStreamDestroy(alt_st_); if (ev_far_) (void) hipEventDestroy(ev_far_); }
+        { DevScope ds(dev_far_); alt_gemm_.reset(); if (alt_st_) { pk16_drop(alt_st_); (void) hipStreamDestroy(alt_st_); } if (ev_far_) (void) hipEventDestroy(ev_far_); }
         if (ev_home_) (void) hipEventDestroy(ev_home_);
         if (xfer_) (void) hipHostFree(xfer_);
     }
@@ -2979,7 +3006,7 @@ Qwen35::~Qwen35() {
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
     qsa_free();
     for (auto & c : cu_st_) if (c.second != st_) (void) hipStreamDestroy(c.second);
-    if (st_) (void) hipStreamDestroy(st_);
+    if (st_) { pk16_drop(st_); (void) hipStreamDestroy(st_); }
 }
 
 void Qwen35::reset() {
@@ -3107,7 +3134,15 @@ void Qwen35::mvm(std::initializer_list<std::pair<std::string, float *>> mo, cons
         ok = ok && dq_supported(W[n]->L.type) && K % 32 == 0;
         ++n;
     }
-    if (!ok) { for (auto & p : mo) mv(p.first, x, K, p.second, nt); return; }
+    if (!ok) {
+        Pk16Job pj[4]; int np = 0; bool pk[4] = {};
+        if (nt <= mv_cols_)
+            for (int i = 0; i < n; ++i) if (pk16_use(c_, o_, rs_, *W[i])) { pj[np++] = Pk16Job{W[i], out[i], W[i]->L.N}; pk[i] = true; }
+        if (np) pk16_mv(pj, np, x, K, nt, st_);
+        int i = 0;
+        for (auto & p : mo) { if (i >= 4 || !pk[i]) mv(p.first, x, K, p.second, nt); ++i; }
+        return;
+    }
     gemm_->run_multi(W, n, x, K, out, nt);
 }
 
@@ -3124,6 +3159,7 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
         gemm_->run(W, x, K, out, W.L.N, nt);
         return;
     }
+    if (pk16_use(c_, o_, rs_, W)) { const Pk16Job j{&W, out, W.L.N}; pk16_mv(&j, 1, x, K, nt, st_); return; }
 #ifdef G9_GFX900
     if ((mv9_mask() & 8) && nt >= 3 && nt != 4 && nt <= MV9_COLS && mv9_ok_bf(W)) { const Mv9Job j{&W, out, W.L.N, 0}; mv9(m9_, nullptr, 0, nullptr, 0, &j, 1, x, K, nt, st_); return; }
 #endif
@@ -3214,6 +3250,7 @@ void Qwen35::rs_ksum(int nt) {
 
 void Qwen35::out_gdn(int il, int nt) {
     const DevMat & Wo = M(L(il, "ssm_out.weight"));
+    if (pk16_use(c_, o_, rs_, Wo)) { mv(L(il, "ssm_out.weight"), gn_.as<float>(), Wo.L.K, t_.as<float>(), nt); return; }   // the GDN kernels write gn_ too
     const void * y = q8b_.p;
     if (rs_kcut(Wo, c_.ssm_inner)) {
         mvq8n(Wo, y, Wo.L.K / QK8, t_.as<float>(), Wo.L.N, nt);
@@ -3297,8 +3334,8 @@ void Qwen35::layer_gdn(int il) {
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state;
     float * zp = q4_qkvz(il);   // qwen4: one launch for both views
     if (!zp) {
-        mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>());
-        mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>());
+        mvm({{L(il, "attn_qkv.weight"), qkv_.as<float>()}, {L(il, "attn_gate.weight"), z_.as<float>()}}, xn_.as<float>(), E, 1);
+        if (q8_src_ != xn_.as<float>()) { quantize_q8_1(xn_.as<float>(), q8_.p, E, 1, st_); q8_src_ = xn_.as<float>(); }   // for alpha and beta: pk16 leaves no q8_1 rows
         zp = z_.as<float>();
     }
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
@@ -3532,7 +3569,7 @@ void Qwen35::ffn_dense(int il, int nt, const char * gate, const char * up, const
     static const bool pack = !getenv("G9_DENSE_PACK") || atoi(getenv("G9_DENSE_PACK"));
     if (pack && !c_.moe && nt > 1 && nt <= mv_cols_ && F % 32 == 0) {
         const DevMat & Wd = M(dn);
-        if (Wd.quant() && Wd.L.K == F) {
+        if (Wd.quant() && Wd.L.K == F && !pk16_use(c_, o_, rs_, Wd)) {
             const float4 *g = fg_.as<float4>(), *u = fu_.as<float4>();
             const int groups = n / 8, blocks = (groups + 127) / 128;
             if (mv_q8_glu_ok(Wu, Wg))
@@ -3819,8 +3856,8 @@ void Qwen35::layer_gdn_n(int il, int nt, const int * slots, int C) {
         mvq8n(*Wm, q8_.p, E / QK8, qkvs, Wm->L.N, nt);
         qst = zst = Wm->L.N; zp = qkvs + c.conv_dim();
     } else {
-        mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkvs, nt);
-        mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>(), nt);
+        mvm({{L(il, "attn_qkv.weight"), qkvs}, {L(il, "attn_gate.weight"), z_.as<float>()}}, xn_.as<float>(), E, nt);
+        if (q8_src_ != xn_.as<float>()) { quantize_q8_1(xn_.as<float>(), q8_.p, E, nt, st_); q8_src_ = xn_.as<float>(); }
     }
     // k_gdn_commit reads every layer's saved rows at one stride (qst_): the merged path must hold for all GDN layers or none
     if (r > 0 && qst != qst_) throw std::runtime_error("qwen35: forward_n qkv row stride differs between GDN layers (G9_QKVZ_N=0)");
@@ -4267,8 +4304,8 @@ const float * Qwen35::decode_batch(const int * slots, const int32_t * toks, int 
 void Qwen35::layer_gdn_b(int il, const int * slots, int B) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, H = c.ssm_v_heads, Hk = c.ssm_k_heads, SV = c.ssm_state, CD = c.conv_dim(), SI = c.ssm_inner;
-    mv(L(il, "attn_qkv.weight"), xn_.as<float>(), E, qkv_.as<float>(), B);
-    mv(L(il, "attn_gate.weight"), xn_.as<float>(), E, z_.as<float>(), B);
+    mvm({{L(il, "attn_qkv.weight"), qkv_.as<float>()}, {L(il, "attn_gate.weight"), z_.as<float>()}}, xn_.as<float>(), E, B);
+    if (q8_src_ != xn_.as<float>()) { quantize_q8_1(xn_.as<float>(), q8_.p, E, B, st_); q8_src_ = xn_.as<float>(); }
     const DevMat & Wa = M(L(il, "ssm_alpha.weight")), & Wb = M(L(il, "ssm_beta.weight"));
     const bool fq8 = Wa.L.type == GGML_TYPE_Q8_0 && Wb.L.type == GGML_TYPE_Q8_0, fbf = Wa.L.type == GGML_TYPE_BF16 && Wb.L.type == GGML_TYPE_BF16,
                ff32 = Wa.L.type == GGML_TYPE_F32 && Wb.L.type == GGML_TYPE_F32;

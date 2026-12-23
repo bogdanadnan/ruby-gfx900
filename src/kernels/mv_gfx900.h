@@ -43,4 +43,22 @@ bool lm9_ok(const DevMat & W);
 void lm9_pack(const uint8_t * src, uint8_t * dst, int64_t n_rg);
 void lm9(Mv9Buf & b, const uint8_t * W, int64_t n_rg, const void * y, int64_t ys, float * out, int64_t os, int nt, hipStream_t s);
 
+// ---- packed fp16 matvecs of the K-quants (pk16, G9_MV_PK16): Q4_K / Q5_K / Q6_K in the v4 layout, 1 to PK16_COLS columns, the
+// weights read and dequantised once a launch, v_pk_fma_f16 products (two a lane and clock) with fp16 activations.
+// NOT mv_q8's numbers: the activations are the fp32 rows rounded to fp16, not to q8_1, and 256 products are summed in fp16 before
+// each fp32 add. A column's result depends on nothing but the column and the matrix's shape (not on the width, nor on the other
+// matrices of the launch), so decode and forward_n agree bit for bit as long as both run here: it is all widths or none.
+constexpr int PK16_COLS = 16;   // columns a launch (more: several launches)
+constexpr int PK16_JOBS = 4;    // matrices a launch: one K, one type, one split of K
+struct Pk16Job { const DevMat * W; float * out; int64_t os; };
+bool pk16_on(bool mtp);              // G9_MV_PK16 = 0 / 1; unset: with an MTP head loaded (wide passes gain, a lone column loses)
+bool pk16_type(const DevMat & W);    // a matrix for it, in the v4 or the ROW layout
+bool pk16_ok(const DevMat & W);      // pk16_type, and in the v4 layout already
+// a ROW matrix into the v4 layout, in place (the same bytes, permuted on the device); waits for s. False: it stays as it is
+bool pk16_relayout(DevMat & W, DevBuf & tmp, hipStream_t s);
+// out[j][t os[j] + row] = W[j] row . x[t], for n matrices of one K on nt fp32 columns, xs floats apart; the types may differ
+// (the scratch belongs to s; pk16_drop frees it)
+void pk16_mv(const Pk16Job * j, int n, const float * x, int64_t xs, int nt, hipStream_t s);
+void pk16_drop(hipStream_t s);
+
 } // namespace g9
