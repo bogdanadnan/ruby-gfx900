@@ -64,8 +64,17 @@ How the runs were made
        graphs OFF (A): 51.3 / 54.3 tok/s  (mean 52.80)
        graphs ON  (B): 54.8 / 54.5 tok/s  (mean 54.65, +3.5 %; 35 target + 37 draft replays/card, captured in 2.8-6.2 ms)
 
-4. Defaults
+4. Defaults & integration server checkpoint verification
    G9_GL_GRAPH=1 and G9_DFL_GRAPH=1 are enabled by default (proven +2.5 % plain / +3.5 % DFlash-2, 0 differing args in dgraph_check,
    bit-identical greedy & seeded output across ring wrap). SWA ring and server checkpoints are on by default; GPU vision (G9_VISION_GPU=1)
-   is enabled by default on gfx900 (110-160x faster than CPU, >= 0.9994 cosine). Server checkpoint test (tests/test_glimmer_ckpt.py) runs
-   during Wave 12 integration verification.
+   is enabled by default on gfx900 (110-160x faster than CPU, >= 0.9994 cosine).
+
+   Integrated verification on merged Wave 12 build (2026-12-23 UTC, default graphs ON, kernel log clean):
+     g9-gen --check-n (16 cols, default graphs): 0 of 16 columns differ (max |diff| 0), 1 graph captured (5.9/6.1 ms), 14 replays/card
+     test_dflash2: 142 passed, 0 failed; test_glimmer_chat: 179/179; test_glimmer_api: 13/13
+     tests/test_glimmer_ckpt.py (G9_TSPLIT=0,1 G9_PCHUNK=256, 130 W cap for cool 6-prefill run):
+       again  (checkpoint @ 3040 of 3041, 26-98 ms):  text + all logprobs bit-identical to a; greedy & seeded identical to fresh:a
+       resume (archive @ 3040 of 3041, 137 ms):       text + all logprobs bit-identical to a
+       edit   (sys-checkpoint @ 908 of 3042):         text + all logprobs bit-identical to fresh:edit
+       newchat(sys-checkpoint @ 908 of 1195):         text + all logprobs bit-identical to fresh:newchat
+       (s1.a vs fresh:a had identical text with ~0.01 logprob rounding delta from the final-chunk split at 3040 vs 3041 under --edit-checkpoint)
