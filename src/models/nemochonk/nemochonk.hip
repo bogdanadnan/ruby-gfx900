@@ -175,45 +175,6 @@ __global__ void __launch_bounds__(512) k_nm_read(const float * __restrict__ st, 
     }
 }
 
-// two reads in one launch (MoE: ffn_norm on xa_, pre_exp_norm on xb_): block 0 the first, block 1 the second
-__global__ void __launch_bounds__(256) k_nm_read2(const float * __restrict__ st, const float * __restrict__ r0, const float * __restrict__ w0,
-        float * __restrict__ y0, nm_q8_1 * __restrict__ q0, const float * __restrict__ r1, const float * __restrict__ w1,
-        float * __restrict__ y1, nm_q8_1 * __restrict__ q1, int n, float eps) {
-    __shared__ float sh[8];
-    const int b = blockIdx.x, tk = blockIdx.y;
-    st += (size_t) tk * 3 * n;
-    y0 += (size_t) tk * n; y1 += (size_t) tk * n;
-    if (q0) q0 += (size_t) tk * (n / 32);
-    if (q1) q1 += (size_t) tk * (n / 32);
-    const float * r = b ? r1 : r0, * w = b ? w1 : w0;
-    float * y = b ? y1 : y0;
-    nm_q8_1 * yq = b ? q1 : q0;
-    const int t = threadIdx.x, n4 = n >> 2;
-    const float4 * s0 = (const float4 *) st, * s1 = (const float4 *) (st + n), * s2 = (const float4 *) (st + 2 * n);
-    const float4 * w4 = (const float4 *) w;
-    float4 * y4 = (float4 *) y;
-    const float r0v = r[0], r1v = r[1], r2v = r[2];
-    float ss = 0.0f;
-    for (int i = t; i < n4; i += 256) {
-        const float4 a = s0[i], c2 = s1[i], c = s2[i];
-        const float x = r0v * a.x + r1v * c2.x + r2v * c.x, yy = r0v * a.y + r1v * c2.y + r2v * c.y;
-        const float z = r0v * a.z + r1v * c2.z + r2v * c.z, ww = r0v * a.w + r1v * c2.w + r2v * c.w;
-        ss += x * x + yy * yy + z * z + ww * ww;
-    }
-    ss = nm_sum(ss, sh);
-    const float sc = rsqrtf(ss / n + eps);
-    for (int i = t; i < n4; i += 256) {
-        const float4 a = s0[i], c2 = s1[i], c = s2[i], wv = w4[i];
-        float4 o;
-        o.x = (r0v * a.x + r1v * c2.x + r2v * c.x) * sc * wv.x;
-        o.y = (r0v * a.y + r1v * c2.y + r2v * c.y) * sc * wv.y;
-        o.z = (r0v * a.z + r1v * c2.z + r2v * c.z) * sc * wv.z;
-        o.w = (r0v * a.w + r1v * c2.w + r2v * c.w) * sc * wv.w;
-        y4[i] = o;
-        if (yq) nm_q8_store4(o, i, yq);
-    }
-}
-
 // y = rms(x) * w, also as q8_1 (in place: y may be x); one block, n a multiple of 32 and <= 8192
 __global__ void __launch_bounds__(256) k_nm_norm(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y,
                                                  nm_q8_1 * __restrict__ yq, int n, float eps) {
@@ -2249,11 +2210,11 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
 #define NM_TS(ph) do { if (A.ts && threadIdx.x == 0) A.ts[(size_t) b * 28 + (ph)] = wall_clock64(); } while (0)
     NM_TS(0);
     // ---- phase 0: the two hyper-connection reads (blocks 0 and 1)
-    if (b < 2) {
+    if (b == 0) {   // only the ffn_norm read: A.xb/A.bq8 are the MoE's pre-write read (layer() takes it before the mixer)
         __shared__ float sh[8];
-        const float * r = b ? A.hc_moe : A.hc_ffn, * w = b ? A.pre_norm : A.ffn_norm;
-        float * y = b ? A.xb : A.xa;
-        nm_q8_1 * yq = b ? A.bq8 : A.aq8;
+        const float * r = A.hc_ffn, * w = A.ffn_norm;
+        float * y = A.xa;
+        nm_q8_1 * yq = A.aq8;
         const int n = A.E, n4 = n >> 2;
         const float4 * s0 = (const float4 *) A.streams, * s1 = (const float4 *) (A.streams + n), * s2 = (const float4 *) (A.streams + 2 * n);
         const float4 * w4 = (const float4 *) w;
@@ -3592,9 +3553,7 @@ bool Nemochonk::run_moe(int il) {
     if (mffn_ok(il)) return run_moe_fused(il);
     const int L = c_.moe_latent, E = E_, NZ = c_.n_expert_used, NE = c_.n_expert;
     const int F = (int) M(il, "ffn_up_shexp.weight").L.N;   // the shared expert's rows on this rank
-    k_nm_read2<<<2, 256, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, "hc_ffn_read.weight"), V(il, "ffn_norm.weight"), LV().xa_.as<float>(),
-                                   (nm_q8_1 *) LV().aq8_.p, V(il, "hc_moe_read.weight"), V(il, "ffn_pre_exp_norm.weight"), LV().xb_.as<float>(),
-                                   (nm_q8_1 *) LV().bq8_.p, E_, c_.eps);
+    read_hc(il, "hc_ffn_read.weight", "ffn_norm.weight", LV().xa_.as<float>(), LV().aq8_.p);   // xb_ (the MoE's read): before the mixer's write
     // the shared expert (relu^2) on xa_; its down is this rank's column half, written after the routed half of ou2_
     float * ou = LV().ou2_.as<float>();
     {
@@ -3634,8 +3593,10 @@ bool Nemochonk::run_moe(int il) {
         const DevMat & Wg = M(il, "ffn_gate_inp.weight");
         const bool gcut = paired_ && nm_cut_kind(c_, il, "ffn_gate_inp.weight") == NM_COLS;
         nm_tr("moe router", il);
+        nm_dbg("router_x", il, LV().xb_.as<float>(), E_);
         if (!nm_no_mv())
             mv_f32(Wg, 0, LV().xb_.as<float>() + (gcut ? (int64_t) LV().rank_ * Wg.L.K : 0), Wg.L.K, LV().glat_.as<float>(), Wg.L.N, 1, LV().st_);
+        nm_dbg("router_p", il, LV().glat_.as<float>(), NE);
         mv(il, "ffn_latent_down.weight", LV().xb_.as<float>() + (paired_ ? (int64_t) LV().rank_ * (E_ / 2) : 0),
            (char *) LV().bq8_.p + (paired_ ? (int64_t) LV().rank_ * q8_bytes(E_ / 2) : 0), LV().glat_.as<float>() + NE, false);
         if (paired_ && !nm_nosum()) S().comm->sum(LV().rank_, LV().glat_.as<float>(), (size_t) (NE + L), LV().st_);
@@ -3714,6 +3675,10 @@ void Nemochonk::layer(int il) {
     nm_prof_mark(NM_READ, LV().st_);
     read_hc(il, "hc_attn_read.weight", "attn_norm.weight", LV().xa_.as<float>(), LV().aq8_.p);
     nm_dbg("attn_norm", il, LV().xa_.as<float>(), E_);
+    // llama's `shortcut` in the layer's graph: the MoE's read (hc_moe_read + ffn_pre_exp_norm, which feeds both the
+    // router and ffn_latent_down) is taken from the streams as they are BEFORE the mixer's write, not after it
+    if (c_.n_ff_exp[il])
+        read_hc(il, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", LV().xb_.as<float>(), LV().bq8_.p);
     nm_prof_mark(NM_MIXER, LV().st_);
     const bool mx_hc = c_.is_recr[il] ? run_gdp(il) : run_attn(il);   // the mixer's last sum may have written the hc
     nm_dbg("mixer_out", il, LV().out_.as<float>(), E_);
@@ -4282,9 +4247,8 @@ void Nemochonk::run_moe_pf(int il, int P) {
     const DevMat & Wg = M(il, "ffn_gate_inp.weight"), & Wu = M(il, "ffn_up_exps.weight"), & Wd = M(il, "ffn_down_exps.weight");
     const int F = (int) Su.L.N, FR = (int) Wu.L.N;
     nm_prof_mark(NM_PF_RD, LV().st_);
-    k_nm_read2<<<dim3(2, P), 256, 0, LV().st_>>>(pf.streams_.as<float>(), V(il, "hc_ffn_read.weight"), V(il, "ffn_norm.weight"),
-                                                 pf.xa_.as<float>(), (nm_q8_1 *) pf.aq8_.p, V(il, "hc_moe_read.weight"),
-                                                 V(il, "ffn_pre_exp_norm.weight"), pf.xb_.as<float>(), (nm_q8_1 *) pf.bq8_.p, E_, c_.eps);
+    k_nm_read<<<dim3(1, P), 512, 0, LV().st_>>>(pf.streams_.as<float>(), V(il, "hc_ffn_read.weight"), V(il, "ffn_norm.weight"),
+                                                pf.xa_.as<float>(), (nm_q8_1 *) pf.aq8_.p, E_, c_.eps);   // xb_: read before the mixer
     float * our = pf.ou_.as<float>(), * ous = our + (size_t) pf.P * E;   // the routed / shared outputs, the chunk width apart (G1)
     nm_prof_mark(NM_PF_SH, LV().st_);
     mv_pf(il, "ffn_up_shexp.weight", pf.xa_.as<float>(), pf.aq8_.p, pf.mids_.as<float>(), F, P, false);
@@ -4427,6 +4391,9 @@ void Nemochonk::layer_pf(int il, int P) {
     k_nm_read<<<dim3(1, P), 512, 0, LV().st_>>>(pf.streams_.as<float>(), V(il, "hc_attn_read.weight"), V(il, "attn_norm.weight"),
                                                 pf.xa_.as<float>(), (nm_q8_1 *) pf.aq8_.p, E_, c_.eps);
     nm_dbg("attn_norm", il, pf.xa_.as<float>(), E_);
+    if (c_.n_ff_exp[il])   // the MoE's read: the streams before the mixer's write (llama's `shortcut`)
+        k_nm_read<<<dim3(1, P), 512, 0, LV().st_>>>(pf.streams_.as<float>(), V(il, "hc_moe_read.weight"), V(il, "ffn_pre_exp_norm.weight"),
+                                                    pf.xb_.as<float>(), (nm_q8_1 *) pf.bq8_.p, E_, c_.eps);
     const bool mx_hc = c_.is_recr[il] ? run_gdp_pf(il, P) : run_attn_pf(il, P);
     nm_dbg("mixer_out", il, pf.out_.as<float>(), E_);
     nm_prof_mark(NM_PF_WR, LV().st_);
