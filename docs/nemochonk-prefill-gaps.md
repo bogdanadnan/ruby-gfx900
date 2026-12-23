@@ -589,6 +589,29 @@ Kept at 16 (no cost, fewer items, less weight traffic) with `G9_MX4_IT8=1` to ge
 `--check-pf` moves 0.003541 → **0.003913** (max 0.0178, same top 100 %, PASS) because the wave stride over the k
 blocks (`SG = S * gridDim.y`) is 4 instead of 8 → a different fp32 accumulation order; KLD unchanged.
 
+### G20. `k_gemm_hg`'s global-load path: measured, the kernel is not load-bound (no change)
+
+G16 left `k_gemm_hg` at 3.9 TMAC/s in the engine (4.5 standalone) on the wide group (N 9216, K 3072, nt 512), and two
+ablations said "global loads cost 30–40 %" and "LDS reads cost 24 %". A standalone probe of the kernel (same code, the
+real shape, 5 × 10 launches, best) says those two numbers are not reachable by retiling:
+
+| variant | TMAC/s |
+|---|---|
+| as committed (8 tokens × 8 rows a thread, 128×128 tile, 256 threads, 12 `ds_read_b32` a k) | 4.52–4.70 |
+| A fragment read as one `ds_read_b128` (xs index = tid, conflict-free broadcast) | 4.58–4.59 (bit-identical) |
+| + W fragment as two `ds_read_b128` (bank-swizzled, 2-way) | 4.62–4.63 (bit-identical) |
+| 16 tokens × 8 rows a thread, 128 threads (half the LDS bytes a MAC) | 4.52 (correct; 172 VGPR → 1 block a CU) |
+| `#pragma unroll` the 16-k loop (or an explicit double-buffered LDS pipeline) | 0.26 (spills, 20× slower) |
+| ablation: LDS read hoisted out of the k loop | 5.60 |
+| ablation: global loads removed | 5.82 |
+
+So the 24–28 % those ablations show is the *whole* operand-delivery instruction group (loads + perms + LDS stores +
+sync), not something a different read width or micro-tile recovers: cutting the LDS instruction count 4× bought 2 %,
+halving the LDS bytes a MAC bought nothing (occupancy fell with it). The kernel sits at ~82 % of the 5.6–5.8 ceiling of
+its own loop body, and 14 % of the rest is wave quantisation on this shape (288 blocks over 56 CUs × 2 blocks = 2.57
+rounds; 128×64 tiles give 5.14 rounds, the same 86 %). Kept as is; the wide group is 145 of the 224 ms dense time and
+the other shapes stay on rocBLAS (4–5 TMAC/s).
+
 ## 5. Order of work (as executed)
 
 Done this round, in this order: **G0** → **G1** (with G7 and the warm-up) → **G9** → **G4+G5** → **G3** → the fp16
