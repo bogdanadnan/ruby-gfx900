@@ -36,9 +36,13 @@ public:
     // longer match them even for the same token ids. Off (the release path), the server feeds [from, size - 1) in one range.
     // sys_cut (--sys-checkpoint, > 0): also a checkpoint at that length, the end of the system prompt and tools, so a new
     // conversation that shares them restores there. tail_cut false: no before-tail checkpoint (--edit-checkpoint off).
+    // every (> 0): also a checkpoint every `every` tokens, at absolute multiples of it (so a prompt splits the same way
+    // whether it is read cold or restored): a prompt that diverges from the slot's chat mid-history restores at the
+    // nearest one instead of reading from 0. Text prompts only (an image span is never cut).
     template<class Feed, class Prepare>
     void prefill(const std::vector<int32_t> & tokens, int from, hipStream_t s, Feed feed, Prepare prepare,
-                 const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true) {
+                 const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true,
+                 int every = 0) {
         discard_from((size_t) from + 1);
         const int end = (int) tokens.size() - 1;
         if (from >= end) return;
@@ -55,6 +59,14 @@ public:
         // turns reuse the same checkpoint
         int cut = !tail_cut ? 0 : end < 256 ? end / 2 : (end / 128 - 1) * 128;
         while (cut > from && tokens[cut - 1] < 0 && tokens[cut] < 0) --cut;   // an image is one span of negative ids: not cut
+        if (every > 0) {
+            const int stop = cut > from ? cut : end;
+            for (int p = (from / every + 1) * every; p < stop; p += every) {
+                feed(from, p);
+                snapshot(p, false);
+                from = p;
+            }
+        }
         if (cut > from) {
             feed(from, cut);
             snapshot(cut, true);

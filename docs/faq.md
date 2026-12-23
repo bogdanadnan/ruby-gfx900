@@ -84,6 +84,11 @@ Ruby reuses the part of a prompt that the slot already holds: a follow-up turn i
 reply, starts where the shared part ends. A slot holds one conversation at a time, and a Qwen model's saved state
 keeps its recurrent layers, so once another chat has used the slot the earlier chat is read again from the start.
 
+A prompt that shares only the start of the slot's chat (an agent compacted its context or edited an earlier message) is
+read from the longest checkpoint that still fits: the server keeps one every 4096 tokens along a long prompt
+(`G9_CKPT_EVERY`), plus one at the prompt's end and, with `--sys-checkpoint`, where the system prompt and tools end. So the
+most a divergence costs is the last few thousand tokens, not the whole prompt.
+
 Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for Qwen models: when a slot moves to
 another conversation, the one it leaves is kept in up to MB of host RAM, and going back to it restores it instead of
 reading it again (a 12K-token Qwen4 chat: 13.4 s -> 0.9 s to the first word). Each kept chat costs host RAM (the

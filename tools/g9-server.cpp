@@ -412,6 +412,19 @@ static size_t ckpt_host_bytes() {
 // restored correctly again: a chat that lost its slot left them holding the host budget until they were the oldest, pushing
 // out checkpoints that could still be used, and one with the same token ids came back with stale bytes. 0: kept (2.1.2).
 static bool ckpt_drop_past() { static const bool on = !getenv("G9_CKPT_DROP_PAST") || atoi(getenv("G9_CKPT_DROP_PAST")) != 0; return on; }
+// G9_CKPT_EVERY (default 4096; 0: off): a long read keeps a checkpoint every this many tokens, at absolute multiples of
+// it (so a prompt splits the same way whether it is read cold or restored), so a prompt that diverges from the slot's
+// chat mid-history (a compaction, an edited earlier message) restores at the nearest one instead of reading from 0.
+// Each costs one state copy (~66 MB for Qwen4, ~10 ms) and one buffer out of the store's budget: 4096 a point is 62
+// buffers for a full 256K context, the whole G9_CKPT_HOST_MB. G9_CKPT_EVERY 8192 halves that where host RAM is short.
+static int ckpt_every(size_t per, int n_ctx, int n_slots) {
+    if (const char * e = getenv("G9_CKPT_EVERY")) return std::max(0, atoi(e));
+    if (!per) return 0;
+    const int nck = (int) (ckpt_host_bytes() / (size_t) std::max(1, n_slots) / per) + ckpt_vram_per_slot(n_slots);
+    int ev = 4096;
+    while (nck > 0 && (int64_t) ev * nck < (int64_t) n_ctx / 2) ev <<= 1;   // a context twice the grid: coarser
+    return ev;
+}
 // G9_INK_GONE (default 1): Inkling (one slot and --slots) checks between prompt chunks whether the client has left; then it
 // stops reading, keeps what it read (text prompts: the state and a checkpoint there, so a retry goes on from it) and ends the
 // request as cancelled. 0: the prompt is read to its end (2.1.2).
@@ -846,8 +859,9 @@ private:
             if (a < e) feed_text(a, e);
         };
         const int sys_cut = sys_checkpoint && j.r.imgs.empty() ? j.r.sys_end : 0;
-        if (edit_checkpoint || sys_cut > (int) L)
-            S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); }, {}, sys_cut, edit_checkpoint);
+        const int every = j.r.imgs.empty() ? ckpt_every(S.ck->bytes_per_checkpoint(), n_ctx_, (int) S_.size()) : 0;
+        if (edit_checkpoint || sys_cut > (int) L || (every > 0 && (int) L < N - 1))
+            S.ck->prefill(T, (int) L, st, feed, [&] { m.prepare_checkpoint(); }, {}, sys_cut, edit_checkpoint, every);
         else if ((int) L < N - 1) {
             feed((int) L, N - 1);
             m.prepare_checkpoint();
