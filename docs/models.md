@@ -9,7 +9,7 @@ In the Docker image these are subcommands. Make an alias once:
 
 ```bash
 mkdir -p ~/models
-alias ruby="docker run --rm -it --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest"
+alias ruby="docker run --rm -it --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/vega-bench/ruby-gfx900:latest"
 ```
 
 `pull`, `list`, `add` and `remove` need no GPU access and no port: they read the cards from `/sys`. With `--user` the
@@ -18,12 +18,13 @@ files are yours, and `ruby list` works while a server holds port 8080. `ruby ser
 
 From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/models` (or `--models-dir`).
 
-## Experimental models from local files
+## Local GGUF models (Muse Glimmer 1.5, Flint 40B, Clef-2)
 
+- **Muse Glimmer 1.5 30B** (dense 52-layer QAT INT4, `G9_TSPLIT=0,1` on dual 16 GiB `gfx900`): mount the GGUF, optional DFlash-2 drafter (`--dflash-file`), and optional ViT-G/14 vision projector (`--mmproj`, GPU-accelerated by default via `G9_VISION_GPU=1`). Check per-card context fit with `G9_TSPLIT=0,1 g9-info Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --fit gpu --dflash-file dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`.
 - **[Flint 40B](../models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
 - **[Clef-2](../models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
 
-Use the linked commands with local GGUFs. These ports do not have pull aliases.
+Use the linked commands (or the [README Quickstart](../README.md#quickstart-prebuilt-docker--rocm-634)) with local GGUFs. These models do not have `ruby pull` aliases yet.
 
 ## Pull a model
 

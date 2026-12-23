@@ -35,7 +35,7 @@ Stock `llama.cpp` HIP on `gfx900`, meanwhile, was actually *slower* than Vulkan 
 
 ---
 
-## 3. Porting `ruby-gfx906` to `gfx900` (Waves 1 → 9)
+## 3. Porting `ruby-gfx906` to `gfx900` (Waves 1 → 12)
 
 [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) already proved how fast custom HIP kernels can be on `gfx906` (MI50 / MI60 / Radeon VII). Porting it to `gfx900` meant working around everything Vega 10 lacks compared to Vega 20:
 
@@ -58,6 +58,11 @@ Stock `llama.cpp` HIP on `gfx900`, meanwhile, was actually *slower* than Vulkan 
   * **Lookup and drafting (`5208b68`, `1f45ea1`, `0be2596`):** a long lookup match now picks up again after an edited line and reads `grep -n` and `diff` output; the MTP head drafts on while the whole chain is likely to hold, up to 6 tokens; a lookup pass checks up to 24 tokens.
   * **Decode graphs (`143172f`):** each card captures a decode pass as a HIP graph and replays it. This is worth 1–2%: no-draft decode went from `108.3` to `110.0 tok/s`, and up to 0.8% is lost with the graphs off. Details in [`docs/dev/decode-graphs.md`](dev/decode-graphs.md).
   * **What did not get faster:** one short greedy prompt on our server bench (`182.5` at 32K in Wave 8, `176.1` now). FP16 prefill rounds it onto another answer that drafts less well. On identical text, decode is 7–13% faster.
+* **Waves 10–12 (`w10-integration.txt`, `w12-track1..4.txt`, `w12-gates.txt`) — Muse Glimmer 1.5, Qwen3.8-27B cross-pollination, 51-unit build split & thermal guardrails:**
+  * **Wave 10:** Symmetric P2P all-reduce (`G9_RS_P2P=2`), 64-block GDN decode (`G9_RS_GDN_P4=1`), and spill-free prefill attention (`G9_PF_ATT=1`) added `+3.9%` MTP decode (`196.8 → 204.4 tok/s`), `+2.9%` plain decode (`109.9 → 113.1`), and `+2.2%` `pp8192` (`1,652 → 1,689 tok/s`).
+  * **Muse Glimmer 1.5 30B (`G9_TSPLIT=0,1` + DFlash-2):** Packed FP16 `v_pk_fma_f16` `k_gl_w4_f16` matvecs (`111.8 tok/s` Claude Code edits, **4.4× Vulkan**), SWA ring buffer (`2303` rows, `421.1 tok/s` prefill past wrap), default-on HIP decode/draft graphs (`+2.5%` plain / `+3.5%` DFlash-2, `dgraph_check` 0 diffs), server checkpoints/chat resume past wrap, and **GPU ViT-G/14 vision** (`110–160×` faster than CPU, cos `≥ 0.9994`).
+  * **Qwen3.8-27B (`G9_TSPLIT=0,1`):** Cross-pollinating grouped FP16 prefill GEMMs (`G9_GEMM_KCG=1`), `k_dqt_v4` tiled dequant, and auto-on packed FP16 MTP matvecs (`G9_MV_PK16`) took `pp2048` from `251–261 → 315–324 tok/s` (**+22–24%**) and `--mtp auto` decode from `28.5 → 41.0–42.0 tok/s` (**+32–46%**).
+  * **Build, multi-card fit & safety:** Splitting `src/kernels/mv.hip` into **51 parallel units** cut cold `g9core` builds from **66m 12s → 7m 50s** (3,101/3,101 kernels machine-code identical); `g9-info --fit gpu` now sizes all dual-card split modes (including 4-slot `G9_RSPLIT` via `rs_config`); and `mi25-kit/mi25-thermal.sh` adds live junction/HBM/edge guardrails and verified 200/220/250 W cap sweeps.
 
 Just porting the engine—**with speculative decoding completely turned off (`--mtp 0`)**—jumped decode from `78.7` (Vulkan *with* MTP) to **110.0 tok/s** pure HIP. Turning `--mtp auto` back on takes greedy code to **179–230 tok/s** (**189–204 tok/s** sampled `t=1`) and lookup edits to **453–485 tok/s**.
 

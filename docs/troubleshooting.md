@@ -32,23 +32,23 @@ with the full log and the output of `g9-info` on your model file.
 - Cause, one of:
   - the process can't open the GPU: in Docker the `--group-add` flags are missing; natively your user is not in
     the `video` and `render` groups;
-  - the card is not gfx906. Ruby's GPU code is built only for gfx906 (MI50, MI60, Radeon VII, Radeon Pro VII);
-  - natively: a ROCm without gfx906 support. Official ROCm has dropped gfx906.
+  - the card is not gfx900. `ruby-gfx900`'s GPU code is built for gfx900 (Instinct MI25, Radeon Pro WX 9100, Radeon Vega Frontier Edition, RX Vega 56 / 64);
+  - natively: a ROCm version without gfx900 support. Official ROCm 6.4+ dropped gfx900; use ROCm 6.3.4 or the prebuilt GHCR Docker image.
 - Fix:
-  - Docker: use the full flags from the [quickstart](quickstart.md):
+  - Docker: use the full flags from the [README quickstart](../README.md#quickstart-prebuilt-docker--rocm-634):
     `--group-add video --group-add $(getent group render | cut -d: -f3)`. The render group is passed by number
     because its number differs between distributions.
   - Native: `sudo usermod -aG video,render $USER`, then log out and back in. `groups` should list both.
   - Check the card: `rocminfo | grep gfx` (in Docker: `docker run --rm --device=/dev/kfd --device=/dev/dri
-    --group-add video --group-add $(getent group render | cut -d: -f3) ruby rocminfo`) should show `gfx906`.
-  - Native ROCm without gfx906: use Docker. Its image brings a ROCm 7.14 build that still has gfx906.
+    --group-add video --group-add $(getent group render | cut -d: -f3) ghcr.io/vega-bench/ruby-gfx900:latest rocminfo`) should show `gfx900`.
+  - Native ROCm without gfx900: use the prebuilt GHCR Docker image (`ghcr.io/vega-bench/ruby-gfx900:latest`), which bundles ROCm 6.3.4 with full gfx900 support.
   - Another AMD GPU in the machine (a display Radeon, or a Ryzen APU's graphics): Ruby runs on GPU 0, which may be that
-    one. `rocminfo | grep gfx` lists the GPUs in order; pick the gfx906 card(s) with `-e HIP_VISIBLE_DEVICES=1` (or
-    `1,2` for two). `ruby pull` prints the right value in its command.
+    one. `rocminfo | grep gfx` lists the GPUs in order; pick the gfx900 card(s) with `-e HIP_VISIBLE_DEVICES=1` (or
+    `1,2` for two). Use `G9_RSPLIT=0,1 g9-info MODEL.gguf --fit gpu` (or `G9_TSPLIT=0,1` / `G9_SPLIT=1,0`) to check exact per-card fit before starting `g9-server`.
 
 ## Out of memory, or "does not fit"
 
-Ruby checks the model fits before it loads anything, and prints one line with the result:
+Ruby checks the model fits before it loads anything (you can also preview single- or two-card fit anytime with `g9-info MODEL.gguf --fit gpu`, passing `G9_RSPLIT=0,1`, `G9_TSPLIT=0,1`, `G9_SPLIT=1,0`, `G9_KV_HOST=1`, `--mtp-file`, `--dflash-file`, or `--slots`), and prints one line with the result:
 
 ```
 fit: weights 11.9 GB + buffers 3.8 GB + KV 36 KiB a token x 32768 tokens: 16.9 of 17.2 GB free (most that fits: --ctx 38912)

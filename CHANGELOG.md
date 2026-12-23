@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.12-wave12 (`gfx900` / Vega 10)
+
+- **Muse Glimmer 1.5 30B serving parity (`G9_TSPLIT=0,1` + DFlash-2):**
+  - Sliding-window KV ring buffer (`2303` rows) for constant-memory local SWA layers across arbitrary context wraps (bit-identical to baseline; `421.1 tok/s` prefill past wrap).
+  - Default-on HIP decode and DFlash-2 draft graphs (`G9_GL_GRAPH=1`, `G9_DFL_GRAPH=1`): **+2.5%** plain decode (`40.1 → 41.1 tok/s`), **+3.5%** DFlash-2 (`52.8 → 54.7 tok/s`), `dgraph_check` 0 differing args across 90,828 decode + 30,396 draft launches, 100% bit-identical.
+  - Server prompt checkpoints (`--sys-checkpoint`, `--edit-checkpoint`) and `--chat-resume` archive restore past SWA wrap.
+  - **GPU ViT-G/14 vision encoder (`G9_VISION_GPU=1`, default on):** **110–160× faster than CPU** (`256×256` `0.35 s` vs `41 s`, `896×896` `3.2 s` vs `521 s`, `1280×720` `2.9 s` vs `443 s`, `640×480` video `1.3 s` vs `66 s`, cosine `≥ 0.9994` vs CPU).
+- **Qwen3.8-27B (`G9_TSPLIT=0,1`) `gfx900` kernel cross-pollination:**
+  - Grouped FP16 prefill GEMM (`G9_GEMM_KCG=1` default) + `k_dqt_v4` tiled dequant: `pp2048` **+22–24%** (`251–261 → 315–324 tok/s`), `pp512` **+93–96%** (`153 → 295–300 tok/s`).
+  - Zero-spill packed FP16 `v_pk_fma_f16` multi-column matvecs (`G9_MV_PK16`, auto-on when MTP is active): **+32–46% MTP decode** (`28.5 → 41.0–42.0 tok/s`, `--check-n` 0/61 diffs).
+  - Symmetric P2P default (`G9_RS_P2P=2`, `+1.4%` plain decode), opt-in FlashAttention-2 long-context prefill (`G9_PF_FA2=1`, `+3.6%` at 7K depth), opt-in decode graphs (`G9_27B_GRAPH=1`).
+- **Qwen4-35B-A3B (`G9_RSPLIT=0,1`) & multi-slot stability:**
+  - Wave 10 symmetric P2P (`G9_RS_P2P=2`), 64-block GDN decode (`G9_RS_GDN_P4=1`), and spill-free prefill attention (`G9_PF_ATT=1`) (`+3.9%` MTP decode, `+2.9%` plain, `+2.2%` `pp8192`).
+  - Verified multi-slot `G9_RSPLIT=0,1` bit-identical to solo replies up to **238–239 tok/s** (4 slots host-KV) and **220–228 tok/s** (4 slots `q8_0` KV + MTP).
+  - Fixed `G9_R11_PACK=1` batched prefill reads on `gfx900` (0/644 diffs after fix).
+  - Fixed `src/core/fit.cpp` row-split sizing to use `rs_config` (halved KV/GDN/host-KV per card), fixing false OOM rejection of 4-slot `G9_RSPLIT` + MTP + `G9_KV_HOST=1` (`15.9 GB` estimated vs `15.59 / 15.52 GB` actual).
+  - Hardened `g9-gen` upfront `--pp`/`--ctx` validation, top-level Qwen35 exception handling, and dual-card drain destructors in `TsGroup`/`GlTsGroup`.
+- **Build speed, multi-card `--fit`, and MI25 thermal guardrails:**
+  - Split `src/kernels/mv.hip` into **51 parallel translation units** (`src/kernels/mv/*.hip`): cold `g9core` build drops from **66m 12s → 7m 50s** on 4 cores/8 threads with **3,101 / 3,101 reachable `gfx900` kernels verified machine-code identical**.
+  - Multi-card `g9-info MODEL --fit gpu` supporting `G9_RSPLIT`, `G9_TSPLIT`, `G9_SPLIT`, `G9_KV_HOST`, and Muse Glimmer 1.5 + DFlash-2 (`g9-loader-test` 69/69 PASS).
+  - Added `mi25-kit/mi25-thermal.sh` thermal watchdog (junction/HBM/edge abort + cap management), `mi25-kit/cap-sweep.sh` (200 W cap saves ~55 W peak for `-1.6%` prefill / `0%` decode loss), and `bench/verify/w12_gates.sh`.
+  - Prebuilt GHCR Docker image (`ghcr.io/vega-bench/ruby-gfx900:latest`) and Linux `x86_64` ROCm 6.3.4 release tarballs via GitHub Actions.
+
 ## 2.2.1
 
 - **Media security.** Ruby restricts FFmpeg and FFprobe input for uploads and files under `--video-dir`. Thanks to [Ranga-Prasath-22](https://github.com/ggml-org/llama.cpp/pull/35296) for the upstream buffer policy. Read the [security notice](docs/security-2.2.1.md). Video sent as a still image now returns HTTP 400 without leaving pipes or child processes behind.

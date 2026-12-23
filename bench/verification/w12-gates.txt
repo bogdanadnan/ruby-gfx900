@@ -1,0 +1,76 @@
+Wave 12 gates, ?, 2026-12-23T15:50:49Z
+
+=== kernels: each defined in one object ===
+PASS  3324 kernels in 53 objects, 0 defined twice
+
+=== unit tests ===
+PASS  g9-loader-test: loader: 69 checks, all passed
+PASS  thermal: 15 checks, all passed
+PASS  g9-mvtest, 1 column(s): MVTEST PASS (21 tensors, 0 failed)
+PASS  g9-mvtest, 4 column(s): MVTEST PASS (21 tensors, 0 failed)
+PASS  g9-dqtest: dqtest: 491 matrices, 0 failed -> PASS
+
+=== check-n, row split ===
+PASS  KV_HOST=1 longprompt.txt: check-n: 0 of 3774 columns differ from decode() (max |diff| 0) -> PASS
+PASS  KV_HOST=0 longprompt.txt: check-n: 0 of 3774 columns differ from decode() (max |diff| 0) -> PASS
+
+=== g9-info --fit gpu (the cards' free memory now) ===
+-- G9_RSPLIT=0,1 G9_KV_HOST=1 build/bin/g9-info /home/bryan/src/ruby-models/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --fit gpu --mtp-file /home/bryan/src/ruby-models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf
+  fit (estimate: the engine's own formula, g9-server with one slot, the cards' free memory, 0 VRAM checkpoints, G9_RSPLIT=0,1, G9_KV_HOST=1): MTP head /home/bryan/src/ruby-models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf
+    f16  KV, MTP on : most that fits --ctx 2285568 (card 0 decides)
+      card 0 (rank 0): weights 12.76 GB + buffers 2.56 GB + KV 0.8 KiB a token = 17.15 of 17.15 GB free at --ctx 2285568; alone --ctx 2285568
+      card 1 (rank 1): weights 12.76 GB + buffers 2.56 GB + KV 0.8 KiB a token = 17.15 of 17.15 GB free at --ctx 2285568; alone --ctx 2285568
+    f16  KV, MTP off: most that fits --ctx 3201024 (card 0 decides)
+      card 0 (rank 0): weights 12.28 GB + buffers 2.50 GB + KV 0.7 KiB a token = 17.15 of 17.15 GB free at --ctx 3201024; alone --ctx 3201024
+      card 1 (rank 1): weights 12.28 GB + buffers 2.50 GB + KV 0.7 KiB a token = 17.15 of 17.15 GB free at --ctx 3201024; alone --ctx 3201024
+    q8_0 KV, MTP on : most that fits --ctx 2635776 (card 0 decides)
+      card 0 (rank 0): weights 12.76 GB + buffers 2.28 GB + KV 0.8 KiB a token = 17.15 of 17.15 GB free at --ctx 2635776; alone --ctx 2635776
+      card 1 (rank 1): weights 12.76 GB + buffers 2.28 GB + KV 0.8 KiB a token = 17.15 of 17.15 GB free at --ctx 2635776; alone --ctx 2635776
+    q8_0 KV, MTP off: most that fits --ctx 3547136 (card 0 decides)
+      card 0 (rank 0): weights 12.28 GB + buffers 2.25 GB + KV 0.7 KiB a token = 17.15 of 17.15 GB free at --ctx 3547136; alone --ctx 3547136
+      card 1 (rank 1): weights 12.28 GB + buffers 2.25 GB + KV 0.7 KiB a token = 17.15 of 17.15 GB free at --ctx 3547136; alone --ctx 3547136
+-- G9_TSPLIT=0,1 build/bin/g9-info /mnt/nvme/models/Qwen3.8-27B-UD-Q6_K.gguf --fit gpu
+  fit (estimate: the engine's own formula, g9-server with one slot, the cards' free memory, 0 VRAM checkpoints, G9_TSPLIT=0,1): MTP head built-in
+    f16  KV, MTP on : most that fits --ctx 103424 (card 0 decides)
+      card 0 (rank 0, the head): weights 11.16 GB + buffers 2.37 GB + KV 34.0 KiB a token = 17.14 of 17.15 GB free at --ctx 103424; alone --ctx 103424
+      card 1 (rank 1): weights 9.81 GB + buffers 2.37 GB + KV 34.0 KiB a token = 15.79 of 17.15 GB free at --ctx 103424; alone --ctx 142336
+    f16  KV, MTP off: most that fits --ctx 115712 (card 0 decides)
+      card 0 (rank 0, the head): weights 10.96 GB + buffers 2.37 GB + KV 32.0 KiB a token = 17.13 of 17.15 GB free at --ctx 115712; alone --ctx 115712
+      card 1 (rank 1): weights 9.61 GB + buffers 2.37 GB + KV 32.0 KiB a token = 15.78 of 17.15 GB free at --ctx 115712; alone --ctx 156672
+    q8_0 KV, MTP on : most that fits --ctx 194560 (card 0 decides)
+      card 0 (rank 0, the head): weights 11.16 GB + buffers 2.37 GB + KV 18.1 KiB a token = 17.14 of 17.15 GB free at --ctx 194560; alone --ctx 194560
+      card 1 (rank 1): weights 9.81 GB + buffers 2.37 GB + KV 18.1 KiB a token = 15.79 of 17.15 GB free at --ctx 194560; alone --ctx 267264
+    q8_0 KV, MTP off: most that fits --ctx 218112 (card 0 decides)
+      card 0 (rank 0, the head): weights 10.96 GB + buffers 2.37 GB + KV 17.0 KiB a token = 17.14 of 17.15 GB free at --ctx 218112; alone --ctx 218112
+      card 1 (rank 1): weights 9.61 GB + buffers 2.37 GB + KV 17.0 KiB a token = 15.79 of 17.15 GB free at --ctx 218112; alone --ctx 294912
+-- G9_TSPLIT=0,1 build/bin/g9-info /mnt/nvme/models/muse-glimmer-1.5/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --fit gpu
+  fit (estimate: the engine's own formula, one sequence, the cards' free memory, prefill chunk 1024, G9_TSPLIT=0,1):
+    0 taps: most that fits --ctx 1048576 (card 0 decides)
+      card 0 (rank 0): weights 7.46 GB + buffers 1.92 GB + KV 6.5 KiB a token = 16.36 of 17.15 GB free at --ctx 1048576; alone --ctx 1048576
+      card 1 (rank 1): weights 7.46 GB + buffers 1.92 GB + KV 6.5 KiB a token = 16.36 of 17.15 GB free at --ctx 1048576; alone --ctx 1048576
+    5 taps: most that fits --ctx 1048576 (card 0 decides)
+      card 0 (rank 0): weights 7.46 GB + buffers 2.05 GB + KV 6.5 KiB a token = 16.49 of 17.15 GB free at --ctx 1048576; alone --ctx 1048576
+      card 1 (rank 1): weights 7.46 GB + buffers 2.05 GB + KV 6.5 KiB a token = 16.49 of 17.15 GB free at --ctx 1048576; alone --ctx 1048576
+
+=== speed (one run each: compare against the last wave's file, same prompt) ===
+PASS  g9-gen --mtp 0 -n 400 -f tests/longprompt.txt
+      prefill 5525 tokens 3.53 s (1566.7 tok/s)   decode 400 tokens 3.88 s (103.0 tok/s)
+      mi25-thermal: 0000:19:00.0: peak edge 54 C, junction 64 C, HBM 64 C, 240 W (mean 67 W over 28 s), cap 250 W
+      mi25-thermal: 0000:67:00.0: peak edge 59 C, junction 71 C, HBM 68 C, 242 W (mean 68 W over 28 s), cap 250 W
+PASS  g9-gen --mtp auto -n 400 -f tests/longprompt.txt
+      prefill 5525 tokens 3.82 s (1446.4 tok/s)   decode 400 tokens 2.65 s (151.1 tok/s)
+      mi25-thermal: 0000:19:00.0: peak edge 54 C, junction 65 C, HBM 63 C, 228 W (mean 58 W over 28 s), cap 250 W
+      mi25-thermal: 0000:67:00.0: peak edge 59 C, junction 73 C, HBM 66 C, 234 W (mean 59 W over 28 s), cap 250 W
+PASS  g9-gen --pp 8192
+      pp8192 @ depth 0 run 0: 5.059 s (1619.1 tok/s)
+      pp8192 @ depth 0 run 1: 4.851 s (1688.7 tok/s)
+      pp8192 @ depth 0 run 2: 4.856 s (1687.1 tok/s)
+      mi25-thermal: 0000:19:00.0: peak edge 61 C, junction 74 C, HBM 65 C, 246 W (mean 100 W over 36 s), cap 250 W
+      mi25-thermal: 0000:67:00.0: peak edge 67 C, junction 78 C, HBM 69 C, 237 W (mean 102 W over 36 s), cap 250 W
+
+=== kernel log since the start ===
+PASS  0 page faults, ring timeouts, GPU resets or IOMMU errors
+0000:19:00.0: edge 59 C, junction 59 C, HBM 59 C, 10 W (cap 250 W)
+0000:67:00.0: edge 63 C, junction 65 C, HBM 65 C, 6 W (cap 250 W)
+
+0 gate(s) failed
