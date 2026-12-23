@@ -63,6 +63,8 @@ int main(int argc, char ** argv) {
     { std::vector<int> ids; for (int e = 0; e < ex; ++e) for (int r = 0; r < T; ++r) ids.push_back(e);
       G9_CK(hipMemcpy(dids.p, ids.data(), ids.size() * 4, hipMemcpyHostToDevice)); }
     G9_CK(hipMemcpy(dit.p, items.data(), items.size() * 4, hipMemcpyHostToDevice));
+    DevBuf dy16((size_t) nt_rows * K * 2);   // G15: the q8_1 rows as fp16, for the fp16 MXFP4 items kernel
+    mv_q8_to_f16_x4(dq.p, K / 32, dy16.p, K, nt_rows, K, st);
     hipEvent_t e0, e1; G9_CK(hipEventCreate(&e0)); G9_CK(hipEventCreate(&e1));
     auto timeit = [&](const char * name, double bytes, double macs, const std::function<void()> & run) {
         for (int i = 0; i < 3; ++i) run();
@@ -90,9 +92,27 @@ int main(int argc, char ** argv) {
         int bad = 0;
         for (size_t i = 0; i < a.size(); ++i) { const double d = std::fabs((double) a[i] - b[i]); if (d > md) md = d; if (std::fabs((double) b[i]) > mr) mr = std::fabs((double) b[i]); if (d > 1e-3 * (mr + 1)) ++bad; }
         printf("  check items vs ids: max diff %g (max |v| %g), %d bad of %zu\n", md, mr, bad, a.size());
+        DevBuf dc((size_t) nt_rows * N * 4);
+        G9_CK(hipMemset(dc.p, 0, (size_t) nt_rows * N * 4));
+        mv_q8_items(M, dit.as<int>(), n_it, dq.p, K / 32, dc.as<float>(), N, st, dy16.p, K);
+        std::vector<float> c(a.size());
+        G9_CK(hipMemcpyAsync(c.data(), dc.p, c.size() * 4, hipMemcpyDeviceToHost, st));
+        G9_CK(hipStreamSynchronize(st));
+        double md2 = 0, mr2 = 0;
+        int bad2 = 0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const double d = std::fabs((double) c[i] - b[i]);
+            if (d > md2) md2 = d;
+            if (std::fabs((double) b[i]) > mr2) mr2 = std::fabs((double) b[i]);
+            if (d > 1e-3 * (mr2 + 1)) ++bad2;
+        }
+        printf("  check items x4 (fp16) vs ids: max diff %g (max |v| %g), %d bad of %zu\n", md2, mr2, bad2, a.size());
     }
     timeit("mv_q8_items", (double) n_it * (double) (K * N) * (((double) L.bytes / (double) ex / (double) (K * N))), (double) n_it * W * K * N,
            [&] { mv_q8_items(M, dit.as<int>(), n_it, dq.p, K / 32, dout.as<float>(), N, st); });
+    if (mv_x4f16())
+        timeit("mv_q8_items x4f16", (double) n_it * (double) (K * N) * (((double) L.bytes / (double) ex / (double) (K * N))), (double) n_it * W * K * N,
+               [&] { mv_q8_items(M, dit.as<int>(), n_it, dq.p, K / 32, dout.as<float>(), N, st, dy16.p, K); });
     timeit("mv_q8_ids", (double) nt_rows * (double) (K * N) * (((double) L.bytes / (double) ex / (double) (K * N))), (double) nt_rows * K * N,
            [&] { mv_q8_ids(M, dids.as<int>(), nt_rows, dq.p, K / 32, dout.as<float>(), N, st); });
     for (int nt = 1; nt <= 8; nt *= 2)

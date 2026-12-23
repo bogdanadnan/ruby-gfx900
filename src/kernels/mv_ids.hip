@@ -195,17 +195,64 @@ __global__ void __launch_bounds__(512) k_mv_q8_items(const uint8_t * __restrict_
                       W_tail, rg_bytes, 0, nr);
 }
 
+// G15: the q8_1 blocks' int8 values as halves, a block (32 halves = 64 bytes) laid out for mv_q8_body_x4f16:
+// 4 groups of 4 half2: for a qs dword i the pairs (y_i[j], y_{i+4}[j]), j = 0..3
+__global__ void __launch_bounds__(256) k_q8_to_f16_x4(const block_q8_1 * __restrict__ y, int64_t ys, __half * __restrict__ y16, int64_t ys16,
+        int nb, int bpr) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nb) return;
+    const int r = idx / bpr, blk = idx - r * bpr;
+    const block_q8_1 & b = y[(int64_t) r * ys + blk];
+    const int * q = (const int *) b.qs;
+    uint4 * o = (uint4 *) (y16 + (int64_t) r * ys16 + (int64_t) blk * 32);
+    auto h2 = [](int lo, int hi) { return x4_u2h(__halves2half2(__int2half_rn(lo), __int2half_rn(hi))); };
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int v0 = q[i], v1 = q[i + 4];
+        o[i] = make_uint4(h2((int8_t) (v0 & 0xFF), (int8_t) (v1 & 0xFF)), h2((int8_t) ((v0 >> 8) & 0xFF), (int8_t) ((v1 >> 8) & 0xFF)),
+                          h2((int8_t) ((v0 >> 16) & 0xFF), (int8_t) ((v1 >> 16) & 0xFF)),
+                          h2((int8_t) ((v0 >> 24) & 0xFF), (int8_t) ((v1 >> 24) & 0xFF)));
+    }
+}
+
+// G15: the MXFP4 items in fp16 (mv_q8_body_x4f16): y16 = the q8_1 blocks' values as halves, ys16 halves a row
+__global__ void __launch_bounds__(512) k_mv_q8_items_x4(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
+        const __half * __restrict__ y16, int64_t ys16, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
+        int N, int nsb_full, size_t rg_bytes) {
+    const int2 it = items[blockIdx.z];
+    const int nr = it.x >> 16;
+    if (nr <= 0) return;
+    mv_q8_body_x4f16<8>(W0 + (size_t) (it.x & 0xFFFF) * mat_bytes, y16 + (int64_t) it.y * ys16, ys16, y + (int64_t) it.y * ys, ys,
+                         out + (int64_t) it.y * os, os, N, nsb_full, rg_bytes, 0, nr);
+}
+
+__global__ void __launch_bounds__(512) k_mv_q8_ids_x4(const uint8_t * __restrict__ W0, size_t mat_bytes, const int * __restrict__ ids,
+        const __half * __restrict__ y16, int64_t yz16, const block_q8_1 * __restrict__ y, int64_t yz, float * __restrict__ out, int64_t oz,
+        int N, int nsb_full, size_t rg_bytes) {
+    const int z = blockIdx.z;
+    mv_q8_body_x4f16<1>(W0 + (size_t) ids[z] * mat_bytes, y16 + z * yz16, yz16, y + z * yz, yz, out + z * oz, oz, N, nsb_full, rg_bytes, 0, 1);
+}
+
 template <ggml_type T> static int items_nt() {
     if constexpr (Fast<T>::ok) { if (!g_generic) return 8; }
     const int m = mv_q8_nt_mask(T);
     return m >> 8 & 1 ? 8 : m >> 4 & 1 ? 4 : m >> 2 & 1 ? 2 : 1;
 }
 
+bool mv_x4f16() { static const bool v = !getenv("G9_MX4_F16") || atoi(getenv("G9_MX4_F16")) != 0; return v; }
+
 template <ggml_type T>
-static void launch_items(const DevMat & W, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+static void launch_items(const DevMat & W, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s,
+                         const __half * y16 = nullptr, int64_t ys16 = 0) {
     const V4Layout & L = W.L;
     const int S = waves_for(L), nt = items_nt<T>();
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
+    if constexpr (T == GGML_TYPE_MXFP4)
+        if (y16 && L.rem == 0 && mv_x4f16()) {
+            k_mv_q8_items_x4<<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, it, y16, ys16, y, ys, out, os, (int) L.N,
+                                                                             (int) L.nsb_full, L.rg_bytes);
+            return;
+        }
 #define G9_IA W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes
     if constexpr (Fast<T>::ok) {
         if (!g_generic) { k_mv_fastn_items<T, 8><<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(G9_IA); return; }
@@ -232,12 +279,14 @@ int mv_q8_items_nt(const DevMat & W) {
     }
 }
 
-bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s,
+                 const void * y16, int64_t ys16) {
     if (W.L.row || !W.quant() || n < 1) return false;
     const int2 * it = (const int2 *) items;
     const block_q8_1 * yb = (const block_q8_1 *) y;
+    const __half * y16h = (const __half *) y16;
     switch (W.L.type) {
-#define C(T) case T: launch_items<T>(W, it, n, yb, ys, out, os, s); return true;
+#define C(T) case T: launch_items<T>(W, it, n, yb, ys, out, os, s, y16h, ys16); return true;
         G9_ITEM_TYPES(C)
 #undef C
         default: return false;
@@ -281,7 +330,8 @@ static int ids_waves(const V4Layout & L) {
     return want > 0 ? (int) std::min<int64_t>(std::min(want, 8), std::max<int64_t>(1, L.nsb())) : waves_for(L);
 }
 
-bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s) {
+bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s,
+               const void * y16, int64_t yz16) {
     const V4Layout & L = W.L;
     if (L.row || !W.quant() || nz < 1) return false;
     const int S = ids_waves(L);
@@ -289,6 +339,11 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
     if (ids_log) fprintf(stderr, "ids %s N %lld nsb %lld rem %d n_rg %lld S %d\n", ggml_type_name(L.type), (long long) L.N, (long long) L.nsb_full, L.rem, (long long) L.n_rg, S);
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) nz);
     const block_q8_1 * yb = (const block_q8_1 *) y;
+    if (L.type == GGML_TYPE_MXFP4 && y16 && L.rem == 0 && mv_x4f16()) {
+        k_mv_q8_ids_x4<<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, (const __half *) y16, yz16, yb, yz, out, oz, (int) L.N,
+                                                                   (int) L.nsb_full, L.rg_bytes);
+        return true;
+    }
     switch (L.type) {
 #define C(T) case T: \
         if constexpr (Fast<T>::ok) { if (!g_generic) { k_mv_fast_ids<T><<<grid, 64 * S, S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, ids, yb, yz, out, oz, \
@@ -302,6 +357,13 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
 #undef C
         default: return false;
     }
+}
+
+// G15: the q8_1 blocks' values as halves for mv_q8_body_x4f16
+void mv_q8_to_f16_x4(const void * y, int64_t ys, void * y16, int64_t ys16, int rows, int64_t K, hipStream_t s) {
+    const int bpr = (int) (K / 32), nb = rows * bpr;
+    if (nb < 1) return;
+    k_q8_to_f16_x4<<<(unsigned) ((nb + 255) / 256), 256, 0, s>>>((const block_q8_1 *) y, ys, (__half *) y16, ys16, nb, bpr);
 }
 
 } // namespace g9

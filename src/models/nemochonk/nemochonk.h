@@ -78,6 +78,7 @@ struct NmPf {
     int P = 0;
     DevBuf emb, streams_, xa_, xb_, out_, aq8_, bq8_, mid_, mid8_, mids_, mids8_, ou_, qk_, kd_, vd_, ao_, ao8_, gate_, qvec_, kvec_, vvec_, qkv_, galpha_,
         gbeta_, gg_, gdp_, gdp8_, lat_, lat8_, lat8r_, up10_, up10_8_, dn10_, glat_, moe_logits_, moe_ids_, moe_w_, logits_;
+    DevBuf y16_;                                  // G15: the expert matvecs' y rows as fp16 (the MXFP4 fp16 dot)
     DevBuf it_, slots_, map_;                     // the MoE items of a layer: (expert, row) pairs, the slot table, the gather map
     DevBuf hstreams_;                             // the hop's fp16 copy of the chunk's streams (G10: the hop crosses as fp16)
     std::vector<int32_t> h_it, h_slot, h_map, h_ids;   // their host side (the grouping of the chunk's routes)

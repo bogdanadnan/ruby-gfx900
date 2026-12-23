@@ -72,6 +72,19 @@ int main(int argc, char ** argv) {
     std::vector<double> klds;
     double s_nll = 0, s_nll_base = 0, s_pd2 = 0;
     long same = 0, cnt = 0;
+    if (pf && nm && getenv("G9_KLD_PF_BENCH")) {   // the real prefill path: no all_logits head (the 1-column one)
+        std::vector<int32_t> in(n_ctx - 1);
+        for (int j = 0; j < (int) in.size(); ++j) in[j] = (j == 0 && add_bos) ? bos : tokens[j];
+        for (int it = 0; it < 3; ++it) {
+            nm->reset();
+            const auto tb = std::chrono::steady_clock::now();
+            nm->prefill(in.data(), (int) in.size(), nullptr);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb).count();
+            printf("pf bench %d tokens: %.1f ms (%.1f tok/s)\n", (int) in.size(), ms, in.size() / (ms * 1e-3));
+            fflush(stdout);
+        }
+        return 0;
+    }
     auto t0 = std::chrono::steady_clock::now();
     for (int ch = 0; ch < std::min(n_chunk, max_chunks); ++ch) {
         in.read((char *) base.data(), base.size() * 2);

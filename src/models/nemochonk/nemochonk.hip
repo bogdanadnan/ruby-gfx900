@@ -3378,6 +3378,7 @@ void Nemochonk::nm_pf_alloc(int si, int P) {
     const int64_t nzmax = (int64_t) P * NZ, nsmax = nzmax + 8 * std::min<int64_t>(NE, nzmax);   // the MoE items' packed rows
     p.up10_.alloc((size_t) nsmax * fr * 4); p.up10_8_.alloc((size_t) nsmax * qb(fr)); p.dn10_.alloc((size_t) nsmax * L * 4);
     p.lat8r_.alloc((size_t) nsmax * qb(L));
+    p.y16_.alloc((size_t) nzmax * std::max<int64_t>(fr, L) * 2);   // G15: the expert matvecs' fp16 y rows
     p.it_.alloc((size_t) (nzmax + 8) * 8); p.slots_.alloc((size_t) nzmax * 4); p.map_.alloc((size_t) nsmax * 4);
     p.h_ids.resize((size_t) nzmax); p.h_slot.resize((size_t) nzmax); p.h_map.resize((size_t) nsmax);
     p.ns_max = (int) nsmax;
@@ -3645,6 +3646,7 @@ void Nemochonk::run_moe_pf(int il, int P) {
     // packed (ns = nz), the item computes only its rows.
     const int nt_it = std::min(8, mv_q8_items_nt(Wu));
     const bool items = nt_it >= 2 && mv_q8_items_nt(Wu) == mv_q8_items_nt(Wd) && !nm_noitems();
+    const bool x4 = mv_x4f16() && items && Wu.L.type == GGML_TYPE_MXFP4 && Wu.L.rem == 0 && Wd.L.type == GGML_TYPE_MXFP4 && Wd.L.rem == 0;
     const int imax = items ? (int) std::min<int64_t>(nz, nz / nt_it + NE) : 0;
     const int ns = nz;
     if (items) {
@@ -3707,7 +3709,9 @@ void Nemochonk::run_moe_pf(int il, int P) {
             G9_CK(hipMemcpyAsync(pf.map_.p, pf.h_map.data(), (size_t) nz * 4, hipMemcpyHostToDevice, LV().st_));
         }
         k_nm_rows_gather<<<dim3((nb9 + 255) / 256, ns), 256, 0, LV().st_>>>((const int *) pf.lat8_.p, (int *) pf.lat8r_.p, pf.map_.as<int>(), nb9);
-        if (!nm_no_mv() && !mv_q8_items(Wu, pf.it_.as<int>(), imax, pf.lat8r_.p, L / 32, pf.up10_.as<float>(), FR, LV().st_))
+        if (x4) mv_q8_to_f16_x4(pf.lat8r_.p, L / 32, pf.y16_.p, L, ns, L, LV().st_);
+        if (!nm_no_mv() && !mv_q8_items(Wu, pf.it_.as<int>(), imax, pf.lat8r_.p, L / 32, pf.up10_.as<float>(), FR, LV().st_,
+                                        x4 ? pf.y16_.p : nullptr, L))
             throw std::runtime_error("nemochonk: prefill: no expert up items (ffn_up_exps)");
     } else {
         k_nm_rows_rep<<<dim3((nb9 + 255) / 256, nz), 256, 0, LV().st_>>>(pf.lat8_.as<uint8_t>(), pf.lat8r_.as<uint8_t>(), NZ, nb9);
@@ -3718,7 +3722,9 @@ void Nemochonk::run_moe_pf(int il, int P) {
                                                                            c_.relu_clamp);
     nm_prof_mark(NM_PF_DN, LV().st_);
     if (items) {
-        if (!nm_no_mv() && !mv_q8_items(Wd, pf.it_.as<int>(), imax, pf.up10_8_.p, FR / 32, pf.dn10_.as<float>(), L, LV().st_))
+        if (x4) mv_q8_to_f16_x4(pf.up10_8_.p, FR / 32, pf.y16_.p, FR, ns, FR, LV().st_);
+        if (!nm_no_mv() && !mv_q8_items(Wd, pf.it_.as<int>(), imax, pf.up10_8_.p, FR / 32, pf.dn10_.as<float>(), L, LV().st_,
+                                        x4 ? pf.y16_.p : nullptr, FR))
             throw std::runtime_error("nemochonk: prefill: no expert down items (ffn_down_exps)");
     } else if (!nm_no_mv() && !mv_q8_ids(Wd, pf.moe_ids_.as<int>(), nz, pf.up10_8_.p, FR / 32, pf.dn10_.as<float>(), L, LV().st_))
         throw std::runtime_error("nemochonk: prefill: no expert down matvec (ffn_down_exps)");

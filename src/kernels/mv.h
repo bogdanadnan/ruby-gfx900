@@ -31,7 +31,12 @@ void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, fl
 
 // MoE decode: out + z * oz = W[ids[z]] . (y + z * yz q8_1 blocks) for z < nz, one launch; ids on the device (no host
 // sync). v4 quant layouts only: false (nothing run) for ROW or float matrices.
-bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s);
+// y16 (optional, G15): the same y as halves (mv_q8_to_f16_x4), yz16 halves a row -- MXFP4 only: the fp16 dot
+bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s,
+               const void * y16 = nullptr, int64_t yz16 = 0);
+// G15: q8_1 blocks (y, ys blocks a row) -> the same int8 values as fp16 (y16, ys16 = K halves a row), nb rows of K / 32 blocks
+void mv_q8_to_f16_x4(const void * y, int64_t ys, void * y16, int64_t ys16, int rows, int64_t K, hipStream_t s);
+bool mv_x4f16();   // G15: the fp16 MXFP4 path (G9_MX4_F16=0: off)
 // mv_q8_ids of two matrices of one type and layout (MoE gate and up) in one launch, each with mv_q8_ids's arithmetic:
 // oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,
@@ -50,7 +55,8 @@ bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * cons
 // apart) = W[e] . y rows r0 .. (ys q8_1 blocks apart), nt = mv_q8_items_nt(W) columns an item (the same per-column
 // arithmetic as mv_q8). v4 quant layouts only: nt 0 / false (nothing run) for ROW or float matrices.
 int mv_q8_items_nt(const DevMat & W);
-bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s);
+bool mv_q8_items(const DevMat & W, const int * items, int n, const void * y, int64_t ys, float * out, int64_t os, hipStream_t s,
+                 const void * y16 = nullptr, int64_t ys16 = 0);
 // MoE prefill MMQ (mv_mmq.inc): n items (e | rows << 16, r0) on the device (int pairs), one launch: out rows
 // r0 .. r0 + rows - 1 (os floats apart) = W[e] . y rows r0 .. (ys q8_1 blocks apart); rows a multiple of 8 and <=
 // mv_mmq_cols(W). A wave a 64-row group: each superblock's weights loaded and decoded once an item, the activations
