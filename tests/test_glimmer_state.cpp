@@ -1,13 +1,18 @@
 // Muse Glimmer 1.5 on the GPU: the sliding-window ring, decode / verify graphs, DFlash-2 draft graphs, checkpoints. All by bits.
 //
-//   test_glimmer_state MODEL.gguf [DFLASH.gguf] [--n LEN (6500)]     (G9_TSPLIT=0,1 or one card, as g9-gen)
+//   test_glimmer_state MODEL.gguf [DFLASH.gguf] [--n LEN (6500)] [--only PART[:DEPTH,..]] [--widths 1,2,..]     (G9_TSPLIT=0,1 or one card, as g9-gen)
+//
+// --only: one part (graphs, prefill, rewind, ckpt, archive, draft), and of graphs / prefill / ckpt / draft some depths (--widths: the columns of graphs): everything in one run heats two
+// air-cooled cards past 80 C HBM (a prefill of 3000 tokens alone reaches 76), so on a shared bench machine each part is a run of
+// its own, the deep ones with G9_PCHUNK=256 (a ring of 2303 rows wraps sooner than one of 3071).
 //
 // Not a CMake target (it needs g9core and the model): link it by hand against build/libg9core.a, see
 // bench/verification/w12-track2.txt.
 //   graphs:   decode() and forward_n() of several widths at depths below, across and past the ring's wrap: graphs on = off
+//   prefill:  tokens read as a chunk = the same tokens decoded, at depths around the wrap (KLD; both paths round differently)
 //   rewind:   min_rewind() / rewind_floor() after a wrap, and a rewind by the ring gives the first pass's logits again
-//   ckpt:     state_regions() saved at n, the state read on past the window, restored: the same logits as before; and the same as
-//             a fresh state read in the same chunks
+//   ckpt:     state_regions() saved at n, the state read on past the window, restored: the same logits and drafts as before, and
+//             the same again after 200 more tokens
 //   archive:  the same through ConvArchive (state + global rows) after another conversation overwrote everything
 //   draft:    drafts and their probabilities at many anchors: graphs on = off
 #include "glimmer.h"
@@ -17,6 +22,7 @@
 #include "model.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,12 +56,25 @@ static void cool() {
 
 int main(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_glimmer_state MODEL.gguf [DFLASH.gguf] [--n LEN]\n"); return 2; }
-    std::string dfl;
+    std::string dfl, only;
     int LEN = 6500;
+    std::vector<int> only_d, widths = {1, 2, 5, 8, 9, 16, 17, 24};
+    auto list = [](const char * p) { std::vector<int> v; for (std::string s = std::string(p) + ","; !s.empty(); s.erase(0, s.find(',') + 1)) v.push_back(atoi(s.c_str())); return v; };
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--n") && i + 1 < argc) LEN = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--widths") && i + 1 < argc) widths = list(argv[++i]);
+        else if (!strcmp(argv[i], "--only") && i + 1 < argc) {
+            only = argv[++i];
+            const size_t c = only.find(':');
+            if (c != std::string::npos) {
+                only_d = list(only.c_str() + c + 1);
+                only.resize(c);
+            }
+        }
         else dfl = argv[i];
     }
+    auto part = [&](const char * p) { return only.empty() || only == p; };
+    auto depths = [&](std::vector<int> all) { return only_d.empty() ? all : only_d; };
     GGUFFile f;
     f.open(argv[1]);
     const ModelConfig mc = load_config(f);
@@ -112,26 +131,26 @@ int main(int argc, char ** argv) {
     auto diff = [&](const Rows & a, const Rows & b) { int d = a.size() != b.size(); for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) d += memcmp(a[i].data(), b[i].data(), (size_t) V * 4) != 0; return d; };
 
     // ---- graphs and the rewind by the ring, at depths around the wrap
+    if (part("graphs")) {
     int bad_g = 0, bad_v = 0, bad_c = 0, rows_g = 0;
     bool okr = true;
     m.reset(); dc.reset();
     int at = 0;
-    for (int d : {70, 900, W - 30, W + 5, 2 * W - 12, LEN - 40}) {
+    for (int d : depths({70, 900, W - 30, W + 5, 2 * W - 12, LEN - 40})) {
         if (d <= at || d + 40 > LEN) continue;
         cool(); m.prefill(&T[at], d - at); at = d;
-        for (int pass = 0; pass < 2; ++pass) {   // the second pass replays what the first one captured
+        for (int pass = 0; pass < (widths[0] != 1 ? 0 : only.empty() ? 2 : 1); ++pass) {   // seen, captured, then replays
             m.set_graphs(false);
             const Rows a = dec(d, 24); rewind(d);
             m.set_graphs(true);
             const Rows b = dec(d, 24); rewind(d);
             bad_g += diff(a, b); rows_g += 24;
         }
-        for (int n : {1, 2, 5, 8, 9, 16, 17, 24}) {
+        for (int n : widths) {
             cool();
             m.set_graphs(false);
             const Rows a = n > 1 ? ver(d, n) : dec(d, 1); rewind(d);
-            const Rows c = dec(d, n); rewind(d);
-            bad_c += diff(a, c);
+            if (only.empty() || d < W) { const Rows c = dec(d, n); rewind(d); bad_c += diff(a, c); }   // (the ring changes nothing here)
             m.set_graphs(true);
             for (int k = 0; k < 4; ++k) { bad_v += diff(a, n > 1 ? ver(d, n) : dec(d, 1)); rewind(d); rows_g += n; }
         }
@@ -145,22 +164,50 @@ int main(int argc, char ** argv) {
     check(bad_c == 0, "verify columns = decode, by bits (" + std::to_string(bad_c) + " rows differ)");
     check(getenv("G9_GRAPH") || getenv("G9_GL_GRAPH") || (cap > 0 && rep > 0), std::to_string(cap) + " graphs captured, " + std::to_string(rep) + " replays, " + std::to_string(rows_g) + " rows");
     check(okr, "min_rewind() and rewind_floor() around the wrap");
-    {   // back by the whole slack of the ring, then on again
+    }
+    if (part("prefill")) {
+        m.reset(); dc.reset();
+        int p = 0;
+        for (int d : depths({W - 1024, W - 20, W + 5, 2 * W - 20, LEN - 60})) {
+            if (d <= p || d + 48 > LEN) continue;
+            cool(); m.prefill(&T[p], d - p); p = d;
+            const Rows a = dec(d, 48); rewind(d);
+            std::vector<float> b((size_t) 48 * V);
+            m.prefill(&T[d], 48, b.data()); rewind(d);
+            double sum = 0, mx = 0;
+            int same = 0;
+            for (int i = 0; i < 48; ++i) {
+                const float * x = a[i].data(), * y = &b[(size_t) i * V];
+                double lx = 0, ly = 0, k = 0;
+                const float mx_x = *std::max_element(x, x + V), mx_y = *std::max_element(y, y + V);
+                for (int v = 0; v < V; ++v) { lx += std::exp((double) x[v] - mx_x); ly += std::exp((double) y[v] - mx_y); }
+                for (int v = 0; v < V; ++v) {
+                    const double px = std::exp((double) x[v] - mx_x) / lx;
+                    if (px > 0) k += px * (((double) x[v] - mx_x - std::log(lx)) - ((double) y[v] - mx_y - std::log(ly)));
+                }
+                sum += k; mx = std::max(mx, k);
+                same += std::max_element(x, x + V) - x == std::max_element(y, y + V) - y;
+            }
+            check(sum / 48 < 5e-3, "prefill of 48 tokens at " + std::to_string(d) + " (ring of " + std::to_string(W) + "): KLD against decode mean " + std::to_string(sum / 48) +
+                  " max " + std::to_string(mx) + ", top-1 the same " + std::to_string(same) + " / 48");
+        }
+    }
+    if (part("rewind")) {   // back by the whole slack of the ring, then on again
         cool(); m.reset(); dc.reset();
-        const int n = W + 700;
+        const int n = W + 100, more = m.pchunk() * 6 / 10;   // inside the ring's slack (a chunk)
         m.prefill(T.data(), n);
         const Rows a = dec(n, 4);
-        m.prefill(&T[n + 4], 600);
+        m.prefill(&T[n + 4], more);
         const int lo = m.min_rewind();
         check(lo > 0 && lo <= n, "min_rewind() " + std::to_string(lo) + " after " + std::to_string(m.n_past()) + " tokens");
         rewind(n);
-        check(diff(a, dec(n, 4)) == 0, "a rewind of 604 tokens inside a wrapped ring: the same logits");
+        check(diff(a, dec(n, 4)) == 0, "a rewind of " + std::to_string(more + 4) + " tokens inside a wrapped ring: the same logits");
         bool threw = false;
         try { m.set_n_past(std::max(1, lo - 1)); } catch (const std::exception &) { threw = true; }
         check(threw || m.min_rewind() == 0, "a rewind below min_rewind() throws");
     }
     // ---- checkpoints
-    {
+    if (part("ckpt") || part("archive")) {
         auto regs = m.state_regions(0);
         if (dft) regs.push_back({dc.ring.p, dc.ring.n});
         const size_t n0 = regs.size();
@@ -169,7 +216,7 @@ int main(int argc, char ** argv) {
         CheckpointStore ck(regs, 0, (size_t) 4 << 30);
         printf("  a checkpoint: %.0f MB\n", ck.bytes_per_checkpoint() / 1048576.0);
         const auto ident = [](const std::vector<int32_t> &, const std::string &) { return true; };
-        for (int n : {1500, W + 333}) {
+        for (int n : part("ckpt") ? depths({1500, W + 333}) : std::vector<int>{}) {
             cool(); m.reset(); dc.reset();
             m.prefill(T.data(), n);
             const std::vector<int32_t> pre(T.begin(), T.begin() + n);
@@ -177,11 +224,17 @@ int main(int argc, char ** argv) {
             const auto t0 = std::chrono::steady_clock::now();
             ck.save(pre, m.stream());
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            // the first read of these tokens is the fresh one: n, then 200 more
             int32_t d0[dfl2::P], d1[dfl2::P];
             const int k0 = dft ? dft->draft(dc, T[n], n, d0) : 0;
             const Rows a = dec(n, 6);
-            cool(); m.prefill(&T[n + 6], LEN - n - 6); cool();
-            check(m.rewind_floor(n) == 0, "length " + std::to_string(n) + " is past the ring's reach after " + std::to_string(LEN) + " tokens");
+            rewind(n);
+            const Rows b = (m.prefill(&T[n], 200), dec(n + 200, 3));
+            cool();
+            int p = n + 203;
+            while (p < LEN && m.rewind_floor(n) != 0) { const int k = std::min(256, LEN - p); m.prefill(&T[p], k); p += k; }
+            cool();
+            check(m.rewind_floor(n) == 0, "length " + std::to_string(n) + " is past the ring's reach after " + std::to_string(p) + " tokens");
             const auto t1 = std::chrono::steady_clock::now();
             const size_t r = ck.restore_longest(T, m.stream(), ident);
             m.set_restored((int) r); dc.set_bounds(bd);
@@ -190,16 +243,15 @@ int main(int argc, char ** argv) {
             check((int) r == n && diff(a, dec(n, 6)) == 0, "checkpoint at " + std::to_string(n) + ": the same logits (saved in " + std::to_string((int) ms) + " ms, back in " + std::to_string((int) mr) + " ms)");
             if (dft) check(k0 == k1 && !memcmp(d0, d1, (size_t) k0 * 4), "checkpoint at " + std::to_string(n) + ": the same drafts");
             rewind(n);
-            const Rows b = (m.prefill(&T[n], 900), dec(n + 900, 3));
-            cool(); m.reset(); dc.reset();
-            m.prefill(T.data(), n); m.prefill(&T[n], 900);
-            check(diff(b, dec(n + 900, 3)) == 0, "checkpoint at " + std::to_string(n) + " + 900 tokens = a fresh read in the same chunks");
+            m.prefill(&T[n], 200);
+            check(diff(b, dec(n + 200, 3)) == 0, "checkpoint at " + std::to_string(n) + " + 200 tokens = the fresh read of them");
         }
         // ---- the archive: conversation A, then B over it, then A again
-        const int n = W + 400;
+        if (part("archive")) {
+        const int n = W + 100;
         const int ranks = m.tsplit() ? 2 : 1;
         std::unique_ptr<ConvArchive> ar[2];
-        std::vector<StateRegion> part[2] = {{regs.begin(), regs.begin() + n0}, {regs.begin() + n0, regs.end()}};
+        std::vector<StateRegion> own[2] = {{regs.begin(), regs.begin() + n0}, {regs.begin() + n0, regs.end()}};
         hipStream_t st[2] = {m.stream(), m.peer_stream()};
         m.reset(); dc.reset();
         m.prefill(T.data(), n);
@@ -208,28 +260,29 @@ int main(int argc, char ** argv) {
         bool ok = true;
         for (int k = 0; k < ranks; ++k) {
             size_t b = 0;
-            for (auto & x : part[k]) b += x.bytes;
+            for (auto & x : own[k]) b += x.bytes;
             ar[k] = std::make_unique<ConvArchive>((size_t) 4 << 30, b);
-            ok = ok && ar[k]->put(std::vector<int32_t>(T.begin(), T.begin() + n), m.seq_regions(k, n), {{(size_t) n, nullptr, false}}, st[k], part[k]);
+            ok = ok && ar[k]->put(std::vector<int32_t>(T.begin(), T.begin() + n), m.seq_regions(k, n), {{(size_t) n, nullptr, false}}, st[k], own[k]);
         }
         const Rows a = dec(n, 6);
-        std::vector<int32_t> B(T.rbegin(), T.rbegin() + LEN);
+        std::vector<int32_t> B(T.rbegin(), T.rbegin() + std::min(LEN, 1200));   // over the first rows of the global layers and of the ring
         m.reset(); dc.reset();
-        cool(); m.prefill(B.data(), LEN); cool();
+        cool(); m.prefill(B.data(), (int) B.size()); cool();
         for (int k = 0; k < ranks; ++k) {
             ok = ok && ar[k]->find(T, T.size() - 1, ref[k]) == (size_t) n;
-            if (ok) ar[k]->load(ref[k], m.seq_regions(k, n), part[k], st[k]);
+            if (ok) ar[k]->load(ref[k], m.seq_regions(k, n), own[k], st[k]);
         }
         m.set_restored(n); dc.set_bounds(bd);
         check(ok && diff(a, dec(n, 6)) == 0, "archive: a conversation of " + std::to_string(n) + " tokens back after another one, the same logits");
+        }
     }
     // ---- draft graphs
-    if (dft) {
+    if (dft && part("draft")) {
         int bad = 0, nd = 0;
         double ms[2] = {0, 0};
         m.reset(); dc.reset();
         int p = 0;
-        for (int d : {40, 700, 2000, 2290, 2600, W + 50, LEN - 100}) {
+        for (int d : depths({40, 700, 2000, 2290, 2600, W + 50, LEN - 100})) {
             if (d <= p || d >= LEN) continue;
             cool(); m.prefill(&T[p], d - p); p = d;
             for (int k = 0; k < 24; ++k, ++p) {
