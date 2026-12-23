@@ -980,7 +980,9 @@ __global__ void k_nm_kv_store1(const float * __restrict__ kd, const float * __re
 
 // attention over a query's selected keys (sel[0 .. nsel-1], ascending): grid (HQR_ / 8, nq), 256 threads = 8 groups of
 // 32 lanes, a group a head; a lane 8 of the HD = 256 dims. Online softmax as k_nm_attn's groups, one key list a query;
-// the head's q8_1 written in the same launch. (Each group covers all the keys: no cross-group merge.)
+// the head's q8_1 written in the same launch. (Each group covers all the keys: no cross-group merge.) The selected rows
+// are scattered, so the keys are taken 4 at a time: their ids and both rows load before any dot, and the online softmax
+// needs one exp a key (the largest score's rescale is skipped while the score does not grow).
 __global__ void __launch_bounds__(256) k_nm_attn_sel(const float * __restrict__ q, const __half * __restrict__ kc,
         const __half * __restrict__ vc, const int * __restrict__ sel, int64_t ldsel, int nsel, float * __restrict__ out,
         nm_q8_1 * __restrict__ outq, int HD, float scale, int64_t qs, int64_t os, int64_t oqs) {
@@ -993,27 +995,48 @@ __global__ void __launch_bounds__(256) k_nm_attn_sel(const float * __restrict__ 
     for (int j = 0; j < 8; ++j) { qv[j] = qp[lane * 8 + j]; acc[j] = 0.0f; }
     float m = -INFINITY, l = 0.0f;
     const int * sl = sel + (size_t) qrow * ldsel;
-    for (int c = 0; c < nsel; ++c) {
-        const int pk = sl[c];
-        union { uint4 u; __half2 h2[4]; } kk, vv;
-        kk.u = *(const uint4 *) (kc + (size_t) pk * HD + lane * 8);
-        float sp = 0.0f;
+    const int loff = lane * 8;
+    for (int c0 = 0; c0 < nsel; c0 += 4) {
+        const int n = min(4, nsel - c0);
+        uint4 kk[4], vv[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(kk.h2[j]); sp += qv[2 * j] * f.x + qv[2 * j + 1] * f.y; }
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor(sp, o, 32);
-        const float sc = sp * scale;
-        const float mn = fmaxf(m, sc);
-        const float corr = expf(m - mn), ex = expf(sc - mn);
-        vv.u = *(const uint4 *) (vc + (size_t) pk * HD + lane * 8);
+        for (int j = 0; j < 4; ++j)
+            if (j < n) {
+                const size_t ro = (size_t) sl[c0 + j] * HD + loff;
+                kk[j] = *(const uint4 *) (kc + ro);
+                vv[j] = *(const uint4 *) (vc + ro);
+            }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 f = __half22float2(vv.h2[j]);
-            acc[2 * j] = acc[2 * j] * corr + ex * f.x;
-            acc[2 * j + 1] = acc[2 * j + 1] * corr + ex * f.y;
+            if (j >= n) break;
+            const __half2 * kh = (const __half2 *) &kk[j], * vh = (const __half2 *) &vv[j];
+            float sp = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { const float2 f = __half22float2(kh[i]); sp += qv[2 * i] * f.x + qv[2 * i + 1] * f.y; }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor(sp, o, 32);
+            const float sc = sp * scale;
+            if (sc > m) {
+                const float corr = expf(m - sc);
+                l = l * corr + 1.0f;
+                m = sc;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(vh[i]);
+                    acc[2 * i] = acc[2 * i] * corr + f.x;
+                    acc[2 * i + 1] = acc[2 * i + 1] * corr + f.y;
+                }
+            } else {
+                const float ex = expf(sc - m);
+                l += ex;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __half22float2(vh[i]);
+                    acc[2 * i] += ex * f.x;
+                    acc[2 * i + 1] += ex * f.y;
+                }
+            }
         }
-        l = l * corr + ex;
-        m = mn;
     }
     float * o = out + (size_t) qrow * os + (size_t) h * HD;
 #pragma unroll
@@ -3120,11 +3143,12 @@ static void nm_dump(const char * what, const void * p, size_t bytes) {
 
 void Nemochonk::nm_idx_sel_pf(int il, int r0, int P) {
     NmPf & pf = PF();
-    const int hd = HD_, qbl = (int) (q8_bytes((int64_t) HQR_ * hd) / sizeof(nm_q8_1));
+    static const int part = getenv("G9_NM_IDX_PART") ? atoi(getenv("G9_NM_IDX_PART")) : 0;   // 1: scores only, 2: + picks
+    const int hd = HD_, qbl = (int) (q8_bytes((int64_t) HQR_ * hd) / sizeof(nm_q8_1)), ldsel = ITK_ + 1;
     const int nq_all = P - r0;
     if (nq_all <= 0) return;
     const int qbase0 = pf_pos0_ + r0;
-    for (int q0 = 0; q0 < nq_all; q0 += pf.gq_) {
+    for (int q0 = 0; q0 < nq_all; q0 += pf.gq_) {   // the scores are gq_ queries x the keys they see: a group at a time
         const int nq = std::min(pf.gq_, nq_all - q0);
         const int qb = qbase0 + q0, nkb = qb + nq;   // the keys these queries can see: 0 .. nkb - 1
         const int ldsc = nkb;
@@ -3138,31 +3162,37 @@ void Nemochonk::nm_idx_sel_pf(int il, int r0, int P) {
                 k_nm_idx_score1<false><<<(unsigned) ((nkb + 255) / 256), 256, 0, LV().st_>>>(
                     qv + (size_t) j * NM_IH * NM_ID, wv + (size_t) j * NM_IH, S().idxk[il].as<__half>(),
                     pf.idxs_.as<float>() + (size_t) j * ldsc, nkb);
-        k_nm_idx_topk<false><<<nq, 1024, 0, LV().st_>>>(pf.idxs_.as<float>(), ldsc, pf.idxsel_.as<int>(), ITK_ + 1, ITK_, nq, nkb, qb);
-        k_nm_attn_sel<<<dim3((unsigned) (HQR_ / 8), (unsigned) nq), 256, 0, LV().st_>>>(
-            pf.qk_.as<float>() + (size_t) (r0 + q0) * HQR_ * hd, S().kvk[il].as<__half>(), S().kvv[il].as<__half>(),
-            pf.idxsel_.as<int>(), ITK_ + 1, ITK_, pf.ao_.as<float>() + (size_t) (r0 + q0) * HQR_ * hd,
-            (nm_q8_1 *) pf.ao8_.p + (size_t) (r0 + q0) * qbl, hd, c_.attn_scale, (int64_t) HQR_ * hd, (int64_t) HQR_ * hd, qbl);
-        if (const char * dbg = getenv("G9_NM_IDX_DBG"); dbg && atoi(dbg) && LV().rank_ == 0 && il == (getenv("G9_NM_IDX_IL") ? atoi(getenv("G9_NM_IDX_IL")) : 3)) {
-            static int done = 0;
-            if (!done) {
-                done = 1;
-                G9_CK(hipStreamSynchronize(LV().st_));
-                fprintf(stderr, "nm idx dbg: il %d r0 %d P %d q0 %d nq %d qb %d nkb %d ldsc %d ITK %d pos0 %d P %d\n", il, r0, P, q0, nq, qb, nkb,
-                        ldsc, ITK_, pf_pos0_, pf.P);
-                nm_dump("x", pf.xa_.p, (size_t) P * E_ * 4);
-                nm_dump("kraw", pf.idxkraw_.p, (size_t) P * NM_ID * 4);
-                nm_dump("kq", S().idxk[il].p, (size_t) (pf_pos0_ + P) * NM_ID * 2);
-                nm_dump("q", pf.idxq_.p, (size_t) P * NM_IH * NM_ID * 4);
-                nm_dump("w", pf.idxw_.p, (size_t) P * NM_IH * 4);
-                nm_dump("sc", pf.idxs_.p, (size_t) nq * ldsc * 4);
-                nm_dump("sel", pf.idxsel_.p, (size_t) nq * (ITK_ + 1) * 4);
-                nm_dump("qk", pf.qk_.p, (size_t) P * HQR_ * HD_ * 4);
-                nm_dump("kvk", S().kvk[il].p, (size_t) (pf_pos0_ + P) * HD_ * 2);
-                nm_dump("kvv", S().kvv[il].p, (size_t) (pf_pos0_ + P) * HD_ * 2);
-                nm_dump("ao", pf.ao_.p, (size_t) P * HQR_ * HD_ * 4);
-                nm_dump("ao8", pf.ao8_.p, (size_t) P * qbl * sizeof(nm_q8_1));
-            }
+        if (part == 1) continue;
+        k_nm_idx_topk<false><<<nq, 1024, 0, LV().st_>>>(pf.idxs_.as<float>(), ldsc, pf.idxsel_.as<int>() + (size_t) q0 * ldsel, ldsel, ITK_,
+                                                        nq, nkb, qb);
+    }
+    if (part == 2) return;
+    // one launch for the whole selection range: 63-query groups left the cards 1-2 blocks each
+    k_nm_attn_sel<<<dim3((unsigned) (HQR_ / 8), (unsigned) nq_all), 256, 0, LV().st_>>>(
+        pf.qk_.as<float>() + (size_t) r0 * HQR_ * hd, S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), pf.idxsel_.as<int>(), ldsel,
+        ITK_, pf.ao_.as<float>() + (size_t) r0 * HQR_ * hd, (nm_q8_1 *) pf.ao8_.p + (size_t) r0 * qbl, hd, c_.attn_scale,
+        (int64_t) HQR_ * hd, (int64_t) HQR_ * hd, qbl);
+    if (const char * dbg = getenv("G9_NM_IDX_DBG"); dbg && atoi(dbg) && LV().rank_ == 0 &&
+        il == (getenv("G9_NM_IDX_IL") ? atoi(getenv("G9_NM_IDX_IL")) : 3)) {
+        static int done = 0;
+        if (!done) {
+            done = 1;
+            G9_CK(hipStreamSynchronize(LV().st_));
+            const int nq = std::min(nq_all, pf.gq_), nkb = qbase0 + nq;
+            fprintf(stderr, "nm idx dbg: il %d r0 %d P %d nq_all %d gq %d qb %d nkb %d ldsc %d ITK %d pos0 %d P %d\n", il, r0, P, nq_all,
+                    pf.gq_, qbase0, nkb, nkb, ITK_, pf_pos0_, pf.P);
+            nm_dump("x", pf.xa_.p, (size_t) P * E_ * 4);
+            nm_dump("kraw", pf.idxkraw_.p, (size_t) P * NM_ID * 4);
+            nm_dump("kq", S().idxk[il].p, (size_t) (pf_pos0_ + P) * NM_ID * 2);
+            nm_dump("q", pf.idxq_.p, (size_t) P * NM_IH * NM_ID * 4);
+            nm_dump("w", pf.idxw_.p, (size_t) P * NM_IH * 4);
+            nm_dump("sc", pf.idxs_.p, (size_t) nq * nkb * 4);
+            nm_dump("sel", pf.idxsel_.p, (size_t) nq_all * ldsel * 4);
+            nm_dump("qk", pf.qk_.p, (size_t) P * HQR_ * HD_ * 4);
+            nm_dump("kvk", S().kvk[il].p, (size_t) (pf_pos0_ + P) * HD_ * 2);
+            nm_dump("kvv", S().kvv[il].p, (size_t) (pf_pos0_ + P) * HD_ * 2);
+            nm_dump("ao", pf.ao_.p, (size_t) P * HQR_ * HD_ * 4);
+            nm_dump("ao8", pf.ao8_.p, (size_t) P * qbl * sizeof(nm_q8_1));
         }
     }
 }
@@ -3899,7 +3929,7 @@ void Nemochonk::nm_pf_alloc(int si, int P) {
         const int64_t nkv = (int64_t) o_.n_ctx + P;
         const int gq = (int) std::max<int64_t>(1, std::min<int64_t>(64, (4ll << 20) / std::max<int64_t>(nkv, 1)));
         p.idxs_.alloc((size_t) gq * nkv * 4);
-        p.idxsel_.alloc((size_t) gq * (ITK_ + 1) * 4);
+        p.idxsel_.alloc((size_t) P * (ITK_ + 1) * 4);   // the picks of a chunk's rows (the attention is one launch)
         p.gq_ = gq;
     } else {
         p.gq_ = 1;
