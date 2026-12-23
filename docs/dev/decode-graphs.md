@@ -124,4 +124,5 @@ mode after a change to a kernel that a graph holds. The build and run lines are 
 |---|---|
 | Inkling 2 Mini | on `dgraph` (inkling-max): one slot, 3 attention variants × chain / host-embedded input |
 | Qwen4-35B-A3B | the row split (`G9_RSPLIT`), `qwen4_graph.inc`: decode and draft checks of 1–24 columns from the PLE layer on, each card its own graphs. Keys: columns, context bucket (512 keys dense, powers of two of blocks past it), indexer pooling or not, slot. Other modes (one card, layer split, slots batched) launch plainly |
-| Qwen3.8-27B, Flash-Next, small models | follow this guide |
+| Qwen3.8-27B | `G9_27B_GRAPH=1` (default 0), `graph27.inc` on `qwen4_graph.inc`'s machinery: `decode()`'s one column and `forward_n()`'s 1–24 (an MTP check) on one card and on each rank of the tensor split (`G9_TSPLIT`). Keys: columns, decode()'s attention chunk size (a new one every 32 `attn_nch()` tokens; the grid is always `attn_nch()` chunks, those past the last key empty, so the sums are the plain launch's), the slot and the buffers. Left plain: images and M-RoPE positions from the caller, q8_0 KV, the row and layer splits, a check that crosses a chunk-size change, prefill, the MTP head, `decode_batch`. Two MI25s: plain decode +0.5 %, MTP decode even, hence opt-in |
+| Flash-Next, small models | follow this guide |

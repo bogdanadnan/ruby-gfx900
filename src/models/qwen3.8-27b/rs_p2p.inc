@@ -1,14 +1,14 @@
-// Two-card exchanges over P2P (G9_RS_P2P; the row split's default 2), included by tsplit.inc after TsComm (inside namespace g9). From upstream
+// Two-card exchanges over P2P (G9_RS_P2P; default 2), included by tsplit.inc after TsComm (inside namespace g9). From upstream
 // ruby-gfx906 95af337 (one way), made symmetric for two cards that both reach the other's VRAM (two MI25s with a 16 GiB BAR each).
 //
 // Every TsComm exchange has one writer and one reader per buffer: rank q writes its half and raises its flags in its own buffers,
-// rank q^1 polls those flags and reads the half. Through pinned host memory (the default) both the writes and the polling reads
+// rank q^1 polls those flags and reads the half. Through pinned host memory (0) both the writes and the polling reads
 // cross PCIe. Here rank q's buffers live in the READER's VRAM (card q^1): the writer's stores go over P2P (posted writes) and the
 // reader polls and reads its own memory.
-//   G9_RS_P2P=2  (the row split's default) symmetric: both ranks' buffers in the other card's VRAM when each card reaches the other's
+//   G9_RS_P2P=2  (the default) symmetric: both ranks' buffers in the other card's VRAM when each card reaches the other's
 //                (else as 1; neither: host memory). Wave 10 on two MI25s: -0.17 to -1.07 ms a decode pass, MTP decode +3.3 %
 //   G9_RS_P2P=1  one way (upstream): only the rank whose card reaches the other's (rank 1 when both do); the other rank's stay in host memory
-//   G9_RS_P2P=0  nothing here runs: host memory (Wave 9; the tensor split G9_TSPLIT's default: P2P not measured there)
+//   G9_RS_P2P=0  nothing here runs: host memory (Wave 9)
 //   G9_RS_P2P_LONG=0/1  the long sums' buffers too (lb, lf: k_ts_suml, k_ts_xch, prefill). Default 1 when symmetric, 0 one way:
 //                       on two MI25s (Skylake-W, PCIe 3) a 64 KiB - 4 MiB exchange one way is 25 - 35 % slower than through host
 //                       memory, symmetric 8 - 14 % faster (p2pbench, wave 10)
@@ -20,9 +20,13 @@
 // Ordering is the host path's: the writer stores the data, __threadfence_system, then the flag (system scope); the reader polls the
 // flag with a volatile / system-scope acquire load and reads the data after a system fence. The buffers are uncached device memory
 // (fine-grained if uncached is refused), so the reader's L2 never holds a line the writer's P2P stores have made stale.
+// The tensor split (Qwen3.8-27B, G9_TSPLIT; audited for Wave 10): its exchanges are TsComm::sum only (k_ts_sum in decode, k_ts_suml in a
+// prefill chunk, H with G9_TS_F16), all through dbuf / dfl / lb / lf, which p2p_init moves; nothing there runs join's host-pointer staging
+// (G9_RS_DMA), and its decode graph (graph27.inc) freezes the moved pointers as the row split's does. Measured on two MI25s in wave 12
+// (Qwen3.8-27B UD-Q6_K): 128 tokens of plain decode 5.71 s against 5.79 s, the same text; with MTP even.
 inline void TsComm::p2p_init() {
     const char * e = getenv("G9_RS_P2P");
-    const int want = e ? atoi(e) : rs_split ? 2 : 0;   // unset: 2 on the row split (measured), 0 on the tensor split (not measured)
+    const int want = e ? atoi(e) : 2;   // unset: symmetric, on the row split (wave 10) and the tensor split (wave 12)
     if (want <= 0) return;
     int can[2] = {0, 0};   // can[r]: rank r's card reaches the other card's VRAM
     for (int r = 0; r < 2; ++r)
