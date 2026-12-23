@@ -18,6 +18,7 @@ of the same prefill with `all_logits` (511 vocab rows a chunk) — that head is 
 | 511 tokens, chunk 512, 6-pair hybrid | start of this round | G0–G12 (commit 617e4e2) | + G15 (fp16 MXFP4 experts) | + G16 (own fp16 GEMM) |
 |---|---|---|---|---|
 | prefill, real path (1-column head) | ~2.6 s = ~195 tok/s | 863 ms = 592 tok/s | 792 ms = 645 tok/s | **727–745 ms = 686–702 tok/s** |
+| short prompts (64 / 128 / 256) | — | — | 379 / 439 / 563 ms | **323 / 379 / 499 ms** (G17) |
 | prefill, KLD harness (`all_logits`) | 4323 ms = 118 tok/s | 1953 ms = 262 tok/s | (not re-run: the head dominates) | — |
 | the harness's own head (GPU part, `pf.head`) | 384.5 (255 tokens) | 757.6 | 757.6 | 757.6 |
 | `pf.mix` (dense GEMMs), ms per 511-token chunk | — | 174.0 | 173.7 | **119.2** |
@@ -50,11 +51,11 @@ Where ~730 ms stands now: **experts 260 ms (36 %)** at ~1.8–2.1 T MAC/s, **den
 `pf.mix` 174 → 119), **pair sums 114 ms (16 %)** on the 4.3 GB/s pair P2P link, **GDP non-GEMM 66 ms (9 %)**,
 hc read/write 21 ms, attention 5 ms.
 
-Prefill by prompt length (G15+G16 build, `G9_KLD_PF_BENCH_N=64,128,256,511`, second pass, graphs on): 64 tokens
-379 ms (169 tok/s), 128 → 439 ms (291), 256 → 563 ms (455), 511 → 797 ms (641, before G16). The fit is **≈ 330 ms
-fixed + 0.92 ms/token**: the fixed part is the per-chunk dense GEMM work (at P=64 `pf.mix` is 164 ms — the same as at
-P=512, so it is the weights' fp16 dequantisation and reads, not the MACs), the pair sums (86–104 ms, also
-P-independent) and the hops.
+Prefill by prompt length (`G9_KLD_PF_BENCH_N=64,128,256,511`, second pass, graphs on): **64 tokens 323 ms (198 tok/s),
+128 → 379 ms (338), 256 → 499 ms (514), 511 → 736 ms (694)**. The fit is **≈ 275 ms fixed + 0.90 ms/token**: the fixed
+part is the per-chunk weight traffic (the dense weights' fp16 dequantisation — 164 ms of `pf.mix` at P=64, the same as
+at P=512, until G17 halved it — plus the expert weight reads), the pair sums (86–104 ms, also P-independent) and the
+hops.
 
 Gap status: **G0** done (sub-tags honest: `pf.pack`/`pf.convk`/`pf.l2n`/`pf.ab`/`pf.gate`); **G1** done (fixed-width
 chunks, `attn` `nk` tile, balanced split, `Gemm::reserve`, `nm_pf_warm`, `run_repeat`); **G2** analysed, **not** done
@@ -528,11 +529,32 @@ One bug worth recording: the first version read the weights at the *group-local*
 concatenated one — innocent for a single matrix, catastrophic for the 4-matrix GDP group (KLD 16.3), caught by the
 gates immediately.
 
-## 5. Order of work (as executed)
+### G17. Short prompts: the transposed dequant re-read its block 8x; the pair-sum vector width (done, +12 % at 64 tokens)
+
+Two small items measured after G16:
+
+1. **`k_dq` with `trans` on a v4 matrix.** Every thread decoded one 32-value sub-block but loaded the whole ggml block
+   for it (`lb[(BS+3)/4+1]`, an array indexed by a runtime word counter -> spilled to scratch): for Q4_K 37 dwords read
+   per 32 values (8× the block's bytes), for Q6_K 53 dwords, plus the scratch traffic. The whole dense set is
+   dequantised again every chunk (the `Gemm` slots hold one matrix), so at small P this *is* the prefill: `pf.mix`
+   164 ms at P=64 against 119 ms at P=512.
+   `k_dqt4<T>`: a block takes 64 rows (one row group) and one superblock, stages its `W × 64` words in LDS with the
+   quad layout's coalesced 16-byte loads, then each thread decodes the sub-blocks of one row and writes `[k][N]` (a
+   wave writes 64 rows of one k = 128 contiguous bytes). `G9_DQ_TILED_V4=0` keeps the old kernel; v4 only, `rem == 0`,
+   `N % 64 == 0`, `W <= 128`.
+   Result: **64 tokens 379 -> 323 ms, 128 → 439 → 379, 256 → 563 → 499, 511 unchanged** (736 ms — the dequant is
+   overlapped with the GEMM there). KLD 0.098819 and `--check-pf` 0.003541 unchanged, bit for bit.
+2. **The fp16 pair sums were 4-byte transactions** (`half2`) into the *uncached* peer VRAM; vectorised to 16 bytes
+   (`uint4`): **3 ms of 742** — the link, not the transaction size, is the limit (4.3 GB/s). Two more facts from the
+   same bench: `G9_RS_P2P=0` (the pair sums through host memory) drops the prefill to **295 tok/s** (vs 690), so the P2P
+   path is worth 2.3×, and `G9_NM_FG=1` (fine-grained peer memory instead of uncached) hangs.
+
+## 5. Order of work (as executed)## 5. Order of work (as executed)
 
 Done this round, in this order: **G0** → **G1** (with G7 and the warm-up) → **G9** → **G4+G5** → **G3** → the fp16
 pair sums and the fp16 hop (G2's cheap half, G10's cheap half) → **G11** (both gates) → the head instrumentation
-(G12's diagnosis) → **G15** (fp16 MXFP4 experts). The list below is the original plan, kept for the reasoning; statuses are in 0.1 and in each gap's
+(G12's diagnosis) → **G15** (fp16 MXFP4 experts) → **G16** (own fp16 GEMM for the wide groups) → **G17** (the tiled v4
+transposed dequant; pair-sum vector width). The list below is the original plan, kept for the reasoning; statuses are in 0.1 and in each gap's
 **Outcome**.
 
 

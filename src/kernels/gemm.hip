@@ -284,6 +284,42 @@ __global__ void __launch_bounds__(256) k_dq(const uint8_t * __restrict__ mat, Dq
     put32(out, p, n, s, y, trans);
 }
 
+// transposed dequant of v4 matrices, tiled: a block takes 64 rows (one row group) and one superblock; its W x 64 words
+// are staged in LDS (the quad layout's 16-byte loads are coalesced), then each thread decodes the sub-blocks of one row
+// and stores them as [k][N] (a wave writes 64 rows of one k: 128 contiguous bytes). k_dq reads the whole ggml block per
+// 32-value sub-block (8x the bytes for Q4_K) and spills it to scratch.
+template <ggml_type T>
+__global__ void __launch_bounds__(256) k_dqt4(const uint8_t * __restrict__ mat, DqP p, __half * __restrict__ out) {
+    constexpr int QK = DQ<T>::qk, BS = DQ<T>::bs;
+    constexpr int GB = (BS % 4) == 0 ? 1 : ((BS * 2) % 4) == 0 ? 2 : 4;   // ggml blocks a v4 superblock (v4_layout's g)
+    constexpr int W = GB * BS / 4, Q = W / 4, TW = W - 4 * Q;
+    constexpr int NS = QK / 32, NSUB = GB * NS;
+    __shared__ uint32_t buf[64][W + 1];
+    const int t = threadIdx.x, sb = (int) blockIdx.y;
+    const int64_t n0 = (int64_t) blockIdx.x * 64;
+    const uint8_t * base = mat + (size_t) (n0 / 64) * p.rg_bytes + (size_t) sb * W * 256;
+    for (int i = t; i < 64 * Q; i += 256) {   // the quads: 16 bytes a lane, 1024 contiguous
+        const int lane = i & 63, q = i >> 6;
+        const uint4 v = ((const uint4 *) (base + (size_t) q * 1024))[lane];
+        buf[lane][4 * q + 0] = v.x; buf[lane][4 * q + 1] = v.y; buf[lane][4 * q + 2] = v.z; buf[lane][4 * q + 3] = v.w;
+    }
+    for (int i = t; i < 64 * TW; i += 256) {
+        const int lane = i & 63, w = i >> 6;
+        buf[lane][4 * Q + w] = ((const uint32_t *) (base + (size_t) Q * 1024 + (size_t) w * 256))[lane];
+    }
+    __syncthreads();
+    const int r = t & 63, q4 = t >> 6;
+    const uint8_t * rb = (const uint8_t *) &buf[r][0];
+    const int64_t k0 = (int64_t) sb * (GB * QK);
+    for (int ss = q4; ss < NSUB; ss += 4) {
+        float y[32];
+        DQ<T>::run(rb + (ss / NS) * BS, ss % NS, y);
+        __half * o = out + (k0 + ss * 32) * p.ldo + n0 + r;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) o[(int64_t) j * p.ldo] = __float2half(y[j]);
+    }
+}
+
 // transposed dequant of ROW / R4 matrices, tiled: a block takes 64 rows x 256 k; the tile's raw bytes are staged in LDS
 // with coalesced 16-bit loads (each row's 256 k are contiguous), then wave w decodes sub-blocks 2w, 2w + 1 of every
 // row (lane = row) and stores them as [k][N] (a wave writes 128 contiguous bytes an instruction).
@@ -399,6 +435,19 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
     if (pf_fast() && trans && L.type == GGML_TYPE_Q8_0 && !L.row && L.g == 2 && L.W == 17 && L.rem == 0 && L.n_rg <= 65535) {
         k_dq_q8v4<<<dim3((unsigned) L.n_rg, (unsigned) ((L.nsb_full + 1) / 2)), 64, 0, st>>>(mat, L.rg_bytes, (int) L.nsb_full, (int) L.N, p.ldo, out);
         return;
+    }
+    static const bool dqt4 = getenv("G9_DQ_TILED_V4") == nullptr;   // G9_DQ_TILED_V4=0: the per-sub-block k_dq
+    if (dqt4 && trans && !L.row && L.rem == 0 && L.N % 64 == 0 && L.W <= 128) {
+        const dim3 gt((unsigned) L.n_rg, (unsigned) L.nsb_full);
+        switch (L.type) {
+#define G9_C(T) case T: k_dqt4<T><<<gt, 256, 0, st>>>(mat, p, out); return;
+            G9_C(GGML_TYPE_Q8_0) G9_C(GGML_TYPE_Q4_0) G9_C(GGML_TYPE_Q4_1) G9_C(GGML_TYPE_Q5_0) G9_C(GGML_TYPE_Q5_1) G9_C(GGML_TYPE_IQ4_NL)
+            G9_C(GGML_TYPE_IQ4_XS) G9_C(GGML_TYPE_Q2_K) G9_C(GGML_TYPE_Q4_K) G9_C(GGML_TYPE_Q5_K) G9_C(GGML_TYPE_Q6_K)
+            G9_C(GGML_TYPE_IQ2_XXS) G9_C(GGML_TYPE_IQ2_XS) G9_C(GGML_TYPE_IQ2_S) G9_C(GGML_TYPE_IQ3_XXS) G9_C(GGML_TYPE_IQ3_S)
+            G9_C(GGML_TYPE_IQ1_S) G9_C(GGML_TYPE_IQ1_M)
+#undef G9_C
+            default: break;
+        }
     }
     static const bool tiled = getenv("G9_DQ_UNTILED") == nullptr;
     // Q3_K: the tiled kernel's results differ from ggml (cause not found yet; the untiled kernel is exact) -> untiled

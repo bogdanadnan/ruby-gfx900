@@ -1108,6 +1108,9 @@ __global__ void __launch_bounds__(1024) k_nm_topk(const float * __restrict__ x, 
 // ------------------------------------------------------------------ the pair's all-reduce (through the pair's P2P link;
 // host memory when the cards cannot reach each other)
 
+static __device__ __forceinline__ uint32_t nm_h2u(const __half2 h) { union { uint32_t u; __half2 h; } c; c.h = h; return c.u; }
+static __device__ __forceinline__ __half2 nm_h2(const uint32_t u) { union { uint32_t u; __half2 h; } c; c.u = u; return c.h; }
+
 constexpr int NMTS_NB = 16;                       // blocks of the all-reduce kernel at most (a flag each)
 constexpr int NMTS_FS = 16;                       // ints between flags (a cache line)
 constexpr size_t NMTS_FLOATS = (size_t) 1 << 22;  // floats a plane slot (16 MiB): a 512-token chunk's largest sum (2 x E x P)
@@ -1125,11 +1128,13 @@ __global__ void __launch_bounds__(256) k_nm_ts_sum(float * __restrict__ x, float
     mine += sl * NMTS_FLOATS; other += sl * NMTS_FLOATS;
     f_mine += sl * (NMTS_NB * NMTS_FS); f_other += sl * (NMTS_NB * NMTS_FS);
     const int gt = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256, n4 = n / 4;
-    if (HH) {   // the partial written out as half2: n floats in 2 n bytes
-        const int n2 = n / 2;
-        for (int i = gt; i < n2; i += gn) {
-            const float2 a = ((const float2 *) x)[i];
-            ((__half2 *) mine)[i] = __float22half2_rn(a);
+    if (HH) {   // the partial written out as half2: n floats in 2 n bytes, 8 at a time (16-byte P2P transactions)
+        const int n8 = n / 8;
+        for (int i = gt; i < n8; i += gn) {
+            const float4 a = ((const float4 *) x)[2 * i], b = ((const float4 *) x)[2 * i + 1];
+            const __half2 h0 = __float22half2_rn(make_float2(a.x, a.y)), h1 = __float22half2_rn(make_float2(a.z, a.w));
+            const __half2 h2 = __float22half2_rn(make_float2(b.x, b.y)), h3 = __float22half2_rn(make_float2(b.z, b.w));
+            ((uint4 *) mine)[i] = make_uint4(nm_h2u(h0), nm_h2u(h1), nm_h2u(h2), nm_h2u(h3));
         }
     } else if (part) {   // G8: combine the split-K partials here, into x and the peer's plane at once
         for (int i = gt; i < n4; i += gn) {
@@ -1183,10 +1188,14 @@ __global__ void __launch_bounds__(256) k_nm_ts_sum(float * __restrict__ x, float
         return;
     }
     if (HH) {
-        const int n2 = n / 2;
-        for (int i = gt; i < n2; i += gn) {
-            const float2 a = ((const float2 *) x)[i], b = __half22float2(((__half2 *) other)[i]);
-            ((float2 *) x)[i] = make_float2(a.x + b.x, a.y + b.y);
+        const int n8 = n / 8;
+        for (int i = gt; i < n8; i += gn) {
+            const float4 a = ((const float4 *) x)[2 * i], b = ((const float4 *) x)[2 * i + 1];
+            const uint4 o = ((const uint4 *) other)[i];
+            const float2 p0 = __half22float2(nm_h2(o.x)), p1 = __half22float2(nm_h2(o.y));
+            const float2 p2 = __half22float2(nm_h2(o.z)), p3 = __half22float2(nm_h2(o.w));
+            ((float4 *) x)[2 * i] = make_float4(a.x + p0.x, a.y + p0.y, a.z + p1.x, a.w + p1.y);
+            ((float4 *) x)[2 * i + 1] = make_float4(b.x + p2.x, b.y + p2.y, b.z + p3.x, b.w + p3.y);
         }
         return;
     }
