@@ -3654,9 +3654,9 @@ void Qwen35::layer_moe(int il, int nt) {
         static const bool loop = getenv("G9_MOE_LOOP") != nullptr;
         static const bool mmq = !getenv("G9_MOE_MMQ") || atoi(getenv("G9_MOE_MMQ")) != 0;
         int step[3];
-        bool items = !loop, mm[3], pk[3];   // pk: gfx900's packed K-quant kernels (mmqk_pk.inc)
+        bool items = !loop, mm[3], pk[3];   // pk: gfx900's packed K-quant kernels (mmqk_pk.inc); they read v4, not R11's layout
         for (int j = 0; j < 3; ++j) {
-            const int ng = mmq ? mv_mmq_cols(*Wm[j]) : 0, np = ng > 0 ? mmqk_pk_cols(*Wm[j]) : 0, nc = np > 0 ? np : ng;
+            const int ng = mmq ? mv_mmq_cols(*Wm[j]) : 0, np = ng > 0 && !packed ? mmqk_pk_cols(*Wm[j]) : 0, nc = np > 0 ? np : ng;
             pk[j] = np > 0;
             mm[j] = nc > 0;
             step[j] = nc > 0 ? nc : mv_q8_items_nt(*Wm[j]);
