@@ -786,7 +786,9 @@ restored prompt re-reads them, nothing is copied). `g9-server` keeps a `Checkpoi
 it, prefills the suffix and saves the new state: `timings.cache_n` is the reused token count.
 
 Also fixed there: `Nemochonk::stream()` (it returned the thread-local device's stream, which is null on an HTTP thread
-— the second request crashed).
+— the second request crashed). The last prompt token is always fed (it makes the logits), so a full match against the
+state or a checkpoint restores at most `N - 1` tokens: without that a repeated prompt sampled stale logits (a token
+stream continued from wherever the previous reply left the buffer, or an immediate EOG).
 
 ### 7.6 The server (`NmEngine` in `g9-server`)
 
@@ -794,3 +796,11 @@ One sequence, requests queued; Mistral v15 prompt template (reasoning in `reason
 streaming, stop strings, the sampler and grammar of the other engines, `warmup()`, the diagnostics arch name, and a
 warning for the options it does not honour (`--slots`, `--mtp`, `--kv q8_0`, `--cards`, `--mmproj`). Started with
 `--ctx 65536`: 5.6 of 8.6 GB a card, load 15.7 s, warm-up 0.67 s.
+
+Sampling defaults for this model are the unsloth recommendation: **temperature 1.0, top_p 1.0, min_p 0.005** (top_k
+off — `--temp` / `--top-p` / `--min-p` / `--top-k` on the command line still win), and **no reply cap**: a request
+without `max_tokens` is bounded only by the context (`n_ctx - prompt - 8`; `max_tokens: null` is treated as absent).
+With top_k off the sampler needs the whole row, 1 MB a token: ~57 tok/s. Since `min_p` keeps a token only when its
+logit is at most `log(0.005) = -5.30` under the largest, the request reads the 64 largest logits from the card instead
+and takes the whole row only when all 64 sit inside that window (`G9_NO_TOPK=1` forces the row): **66 tok/s**, and
+three seeded replies came out byte-identical with the row path.

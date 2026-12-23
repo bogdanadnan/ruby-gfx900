@@ -2205,11 +2205,12 @@ public:
         out.n_prompt = N;
         const auto t0 = clk::now();
         try {
-            // the state's longest prefix that is a prefix of this prompt; else the longest checkpoint at or below it
+            // the state's longest prefix that is a prefix of this prompt; else the longest checkpoint at or below it.
+            // The last prompt token is always fed (it makes the logits): a full match restores at most N - 1 tokens
             size_t L = 0;
             while (L < cur_.size() && L < (size_t) N && cur_[L] == T[L]) ++L;
-            if (L < cur_.size() || m.n_past() != (int) cur_.size()) {
-                const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, (size_t) N));
+            if (L < cur_.size() || L >= (size_t) N || m.n_past() != (int) cur_.size()) {
+                const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, (size_t) N - 1));
                 const size_t rr = ck_->restore_longest(pre, m.stream());
                 if (rr == 0) m.reset();
                 m.set_n_past((int) rr);
@@ -2237,8 +2238,18 @@ public:
             if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
             std::vector<float> lg((size_t) V);
             const int tkK = !r.grammar && r.logprobs < 0 ? smp.topk_needed() : 0;   // the device top-K, else the whole row
+            // a chain of temperature and min_p only: min_p keeps a token when its logit is at most log(min_p) under
+            // the largest, so the 64 largest are enough unless all 64 sit inside that window (then the whole row)
+            const bool peek = tkK == 0 && r.logprobs < 0 && r.sp.temp > 0.f && r.sp.top_k <= 0 && r.sp.top_p >= 1.f &&
+                              r.sp.min_p > 0.f && !r.sp.penalties() && !getenv("G9_NO_TOPK");
+            const float cut = peek ? std::log(r.sp.min_p) : 0.0f;
             int32_t tki[64]; float tkv[64];
-            auto fetch = [&] { if (tkK > 0) m.topk_to_host(tkK, tki, tkv); else m.logits_to_host(lg.data()); };
+            bool whole = tkK == 0;
+            auto fetch = [&] {
+                if (peek) { m.topk_to_host(64, tki, tkv); whole = !(tkv[63] < tkv[0] + cut); }
+                else if (tkK > 0) m.topk_to_host(tkK, tki, tkv);
+                if (whole) m.logits_to_host(lg.data());
+            };
             fetch();
             const auto t1 = clk::now();
             const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
@@ -2246,7 +2257,7 @@ public:
             for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
             out.finish = "length";
             while (out.n_gen < max_new) {
-                int32_t y = tkK > 0 ? smp.sample_topk(tki, tkv, tkK) : smp.sample(lg.data());
+                int32_t y = whole ? smp.sample(lg.data()) : smp.sample_topk(tki, tkv, peek ? 64 : tkK);
                 if (!smp.allowed(y)) {   // the grammar refuses it: the pick among the tokens it allows
                     int32_t ki[64]; float kv[64];
                     const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
@@ -2806,6 +2817,8 @@ int main(int argc, char ** argv) {
     float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
+    bool sp_temp_given = false, sp_topp_given = false, sp_topk_given = false, sp_minp_given = false;
+    int max_tokens_def = 8192;   // a request without max_tokens: the context bounds a reply (NemoChonk)
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2839,10 +2852,10 @@ int main(int argc, char ** argv) {
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
-        else if (a == "--temp") sp_def.temp = std::stof(next());
-        else if (a == "--top-p") sp_def.top_p = std::stof(next());
-        else if (a == "--top-k") sp_def.top_k = std::stoi(next());
-        else if (a == "--min-p") sp_def.min_p = std::stof(next());
+        else if (a == "--temp") { sp_def.temp = std::stof(next()); sp_temp_given = true; }
+        else if (a == "--top-p") { sp_def.top_p = std::stof(next()); sp_topp_given = true; }
+        else if (a == "--top-k") { sp_def.top_k = std::stoi(next()); sp_topk_given = true; }
+        else if (a == "--min-p") { sp_def.min_p = std::stof(next()); sp_minp_given = true; }
         else if (a == "--presence-penalty") sp_def.pres_pen = std::stof(next());
         else if (a == "--frequency-penalty") sp_def.freq_pen = std::stof(next());
         else if (a == "--repeat-penalty") sp_def.rep_pen = std::stof(next());
@@ -2893,6 +2906,14 @@ int main(int argc, char ** argv) {
             kv_q8 = false;
             if (!cards_arg.empty()) fprintf(stderr, "g9-server: NemoChonk: --cards is not used (G9_SPLIT=d0,d1,...:K0,... or d0,d1;e0,e1:...)\n");
             if (!mmproj.empty()) throw std::runtime_error("NemoChonk has no image projector (--mmproj)");
+            // the model card's sampling (the command line's own flags win); a reply is bounded by the context, not a cap
+            if (!sp_temp_given) sp_def.temp = 1.0f;
+            if (!sp_topp_given) sp_def.top_p = 1.0f;
+            if (!sp_minp_given) sp_def.min_p = 0.005f;
+            if (!sp_topk_given) sp_def.top_k = 0;   // off: top_p 1.0 with min_p 0.005 is the truncation
+            max_tokens_def = n_ctx;
+            fprintf(stderr, "g9-server: nemochonk: sampling defaults temperature %.2f, top_p %.2f, min_p %.3f, top_k %d; "
+                            "a reply is capped by the context (%d)\n", sp_def.temp, sp_def.top_p, sp_def.min_p, sp_def.top_k, n_ctx);
         }
         if (arch == Arch::GLIMMER) {
             if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
@@ -3146,7 +3167,7 @@ int main(int argc, char ** argv) {
     });
 
     // ---- an OpenAI chat body -> Prep (throws on a bad request: the caller answers 400)
-    auto sampler_from = [&sp_def](const json & body, GenReq & g) {
+    auto sampler_from = [&sp_def, max_tokens_def](const json & body, GenReq & g) {
         g.sp.temp = body.value("temperature", sp_def.temp);
         g.sp.top_p = body.value("top_p", sp_def.top_p);
         g.sp.top_k = body.value("top_k", sp_def.top_k);
@@ -3159,7 +3180,8 @@ int main(int argc, char ** argv) {
         if (!(std::fabs(g.sp.pres_pen) <= 2.f) || !(std::fabs(g.sp.freq_pen) <= 2.f))
             throw std::invalid_argument("presence_penalty and frequency_penalty must be between -2 and 2");
         if (body.contains("seed") && body["seed"].is_number_integer()) g.sp.seed = (uint32_t) body["seed"].get<int64_t>();
-        g.max_tokens = body.value("max_completion_tokens", body.value("max_tokens", 8192));
+        auto mk = [&](const char * k, int d) { return body.contains(k) && !body[k].is_null() ? body[k].get<int>() : d; };
+        g.max_tokens = mk("max_completion_tokens", mk("max_tokens", max_tokens_def));
         if (g.max_tokens < 1) throw std::invalid_argument("max_tokens must be at least 1");
         if (body.contains("stop")) {
             if (body["stop"].is_string()) g.stop.push_back(body["stop"].get<std::string>());
