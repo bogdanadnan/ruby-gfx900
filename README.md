@@ -2,7 +2,8 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/brand/banner-dark.svg">
-  <img alt="ruby-gfx900: Fast HIP LLM Inference for AMD Vega 10 (Instinct MI25 / WX 9100 / Vega 56 & 64)" src="assets/brand/banner-light.svg" width="100%">
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/banner-light.svg">
+  <img alt="ruby-gfx900: Fast HIP LLM Inference for AMD Vega 10 (MI25 · WX 9100 · Vega FE · Vega 56/64)" src="assets/brand/banner-light.svg" width="100%">
 </picture>
 
 <br/>
@@ -258,7 +259,8 @@ Read the full methodology, thermal/power breakdown, and `llama-benchy` `e2e_ttft
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
-  <img alt="ruby-gfx900 architecture: load, dual-MI25 gfx900 kernels, OpenAI & Anthropic serving" src="docs/architecture-light.svg" width="100%">
+  <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+  <img alt="ruby-gfx900 architecture (Wave 12): load, dual-MI25 gfx900 kernels, OpenAI & Anthropic serving" src="docs/architecture-light.svg" width="100%">
 </picture>
 
 ### Key Additions Over Upstream `ruby-gfx906`

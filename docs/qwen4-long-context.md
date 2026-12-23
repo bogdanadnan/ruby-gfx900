@@ -72,7 +72,7 @@ scripts/run.sh build/bin/g9-gen MODEL.gguf -f prompt.txt --ctx 1048576 --kv-host
 Through the server (Docker), set the context and `G9_KV_HOST`:
 
 ```bash
-docker run ... --ulimit memlock=-1 -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -e CTX=524288 -e G9_KV_HOST=1 ghcr.io/g0ldd1/ruby-gfx906:latest
+docker run ... --ulimit memlock=-1 -e G9_RSPLIT=0,1 -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -e CTX=196608 -e G9_KV_HOST=1 ghcr.io/vega-bench/ruby-gfx900:latest
 ```
 
 Checked on the server (UD-Q4_K_XL, MTP 1, one MI50 32 GB): a code at the start of an 86K-token prompt is found

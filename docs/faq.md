@@ -111,5 +111,4 @@ llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads 
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 [bench/README.md](../bench/README.md).
 
-Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B or
-Inkling 2 Mini on one gfx906 card.
+Use llama.cpp for other models, other GPUs or CPU offload. Use `ruby-gfx900` for Qwen4-35B-A3B, Muse Glimmer 1.5 30B, Qwen3.8-27B, or Inkling 2 Mini on single or dual AMD Vega 10 (`gfx900`) cards.

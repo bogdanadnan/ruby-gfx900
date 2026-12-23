@@ -87,8 +87,21 @@ The Wave 9 (`143172f`) gate logs are stored under [`bench/verification/`](../ben
   * `Perplexity`: **`PPL(ours) 5.3646` vs `PPL(base) 5.2977`** (`RMS dp 4.6717 %`, bit-identical to Waves 7 and 8)
   * With `--prefill` (the FP16 path, [`w9-kld-prefill.txt`](../bench/verification/w9-kld-prefill.txt)): **`0.018088 ± 0.001590`**, same top **`95.098 %`**, **`PPL 5.2947`**
   * *Transparency note:* `g9-kld` prints `KLD GATE FAIL` against Ruby's strict `<= 0.01 / >= 95%` dense-model threshold because `Qwen4-35B-A3B` MoE routing + `gfx900` emulated `sdot4` / `--fp-contract=off` sits at `0.0265` mean with near-identical perplexity (`5.365` vs `5.298`) and `0 / 2,732` speculative decode diffs.
-* **`g9-api-test`** ([`g9-api-test.log`](../bench/verification/g9-api-test.log)): **`PASS: 58 checks, 0 failed`** (covering Anthropic `/v1/messages`, `tool_reference`, `output_config.effort`, `system`/`developer` roles, OpenAI `/v1/chat/completions`, and Ollama routes).
+* **`g9-api-test`** ([`g9-api-test.log`](../bench/verification/g9-api-test.log)): **`PASS: 58 checks, 0 failed`** at Wave 9 (**`107 / 107`** in Wave 12 `v0.12-wave12`, covering Anthropic `/v1/messages`, `tool_reference`, `output_config.effort`, `system`/`developer` roles, OpenAI `/v1/chat/completions`, Ollama routes, and Prometheus gauges).
 * **Kernel faults:** **`0`** page faults, ring timeouts or GPU resets in the kernel log during the gates, the SDK runs and the `llama-benchy` sweeps. Earlier the same day a development build of the decode graphs, replaced before `143172f`, caused three page faults; they are listed in `w9-gates.txt`.
+
+### Wave 10–12 Integrated Gates (`v0.12-wave12`)
+
+Every release after Wave 9 adds its full gate record under [`bench/verification/`](../bench/verification/):
+
+| Suite / Track | Raw Artifact | Key Verified Result |
+| :--- | :--- | :--- |
+| **Wave 10 integration** (symmetric P2P, 64-block GDN, `PF_ATT`) | [`w10-integration.txt`](../bench/verification/w10-integration.txt) | Qwen4 `--mtp auto` **+3.9%** (`196.8 → 204.4 tok/s`), `--mtp 0` **+2.9%** (`109.9 → 113.1`), `pp8192` **+2.1%** (`1,652 → 1,687`), `0` diffs / `0` faults |
+| **Wave 12 integrated gates** (`bench/verify/w12_gates.sh`) | [`w12-gates.txt`](../bench/verification/w12-gates.txt) | **0 gate(s) failed** — `3,324` kernels (`0` dupes), `g9-loader-test` **69/69**, `mi25-thermal` **15/15**, `g9-mvtest` **21/21**, `g9-dqtest` **491/491**, Qwen4 `check-n` **0/3,774** diffs (`KV_HOST=1/0`), `pp8192` **`1,688.7 tok/s`**, **0 GPU/IOMMU faults** |
+| **Wave 12 Track 1** (Qwen3.8-27B `G9_TSPLIT` kernels) | [`w12-track1.txt`](../bench/verification/w12-track1.txt) | `pp2048` **+22–24%** (`315–324 tok/s`), `pp512` **+93–96%** (`295–300 tok/s`), `--mtp auto` **+32–46%** (`41.0–42.0 / 35.3–36.3 tok/s`), `check-n` **0/61** diffs, `check-pf` KLD `0.000587` (`99.1%` top-1) |
+| **Wave 12 Track 2** (Muse Glimmer 1.5 parity & GPU vision) | [`w12-track2.txt`](../bench/verification/w12-track2.txt) | HIP graphs **+2.5%** plain (`41.1`) / **+3.5%** DFlash-2 (`54.8`), `dgraph_check` **0/90,828** & **0/30,396**, `check-n` **0/16**, `test_dflash2` **142/142**, `test_glimmer_chat` **179/179**, GPU ViT-G/14 vision **110–160× CPU** (`cos ≥ 0.9994`), bit-exact server checkpoints past SWA wrap |
+| **Wave 12 Track 3** (Qwen4 multi-slot & 27B P2P/graphs) | [`w12-track3.txt`](../bench/verification/w12-track3.txt) | 4-slot `G9_RSPLIT` bit-exact up to **238–239 tok/s** (host-KV) / **220–228 tok/s** (`q8_0` + MTP), 4-slot `fit.cpp` `15.9 GB` est vs `15.59 / 15.52 GB` actual, `G9_R11_PACK=1` prefill fixed (`0/644` diffs) |
+| **Wave 12 Track 4** (51-unit `mv.hip`, `--fit`, thermal caps) | [`w12-track4.txt`](../bench/verification/w12-track4.txt) | Cold `g9core` build **66m 12s → 7m 50s** (**3,101/3,101** kernels machine-code identical), 200 W cap saves ~55 W peak for `-1.6%` prefill / `0%` decode |
 
 ---
 

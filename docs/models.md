@@ -1,6 +1,6 @@
 # Models: `ruby pull`, `ruby list`, `ruby serve`
 
-Ruby picks the quant and the settings for you. `ruby pull` looks at your gfx906 cards, picks the best tested file
+Ruby picks the quant and the settings for you. `ruby pull` looks at your `gfx900` (Vega 10) cards, picks the best tested file
 of a model for them, downloads it from Hugging Face (resumable, sha256 checked) and prints the exact server
 command. `ruby serve` then serves every model you pulled from one OpenAI-compatible endpoint, loading each one when
 a request asks for it.
@@ -83,7 +83,7 @@ ruby remove mymodel                                        # forgets it; the fil
 ```bash
 docker run --rm -it --name ruby --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined --ulimit memlock=-1 \
-  -p 127.0.0.1:8080:8080 -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest serve
+  -p 127.0.0.1:8080:8080 -v ~/models:/models ghcr.io/vega-bench/ruby-gfx900:latest serve
 ```
 
 (`python3 scripts/ruby.py serve` from a clone, with `g9-server` on the `PATH` or `--server-bin`.)
