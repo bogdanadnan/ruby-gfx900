@@ -2,7 +2,9 @@
 // state and the prefill buffers, against the free memory on the card. Picks a context that fits (or says why not)
 // instead of failing half-way through loading.
 #pragma once
+#include <functional>
 #include <string>
+#include <vector>
 #include "config.h"
 #include "gguf_file.h"
 
@@ -47,9 +49,30 @@ FitPlan fit_qwen_ts_est(const GGUFFile & f, const QwenConfig & c, bool load_mtp,
 FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                       int lo, int hi, bool head, int dev);
 
-// fit_ctx(fit_qwen(...)), with G9_TSPLIT=a,b the tensor split's two ranks (the card with the least room decides), or with
-// G9_SPLIT=far,home[:K] both cards of the layer split (no K: picks the K that fits the
-// most context and writes it back into G9_SPLIT for the model constructor)
+// One card of a run and what it must hold (dev -1: the current card)
+struct FitCard { int dev = -1; const char * role = ""; FitPlan p; };
+
+// The cards of a run: one, or the two of G9_RSPLIT=a,b (row split), G9_TSPLIT=a,b (tensor split) or G9_SPLIT=far,home[:K]
+// (layer split). A context fits when it fits on every card.
+struct FitCards {
+    const char * kind = "one card";   // or "row split", "tensor split", "layer split"
+    std::vector<FitCard> c;           // layer split: far, home; else rank 0 (home), rank 1
+    int split_k = 0;                  // layer split: layers [0, K) are on the far card
+    bool k_chosen = false;            // K was not given: this one fits the most context
+    int tight(int n_slots) const;     // the card with the least room (ties: the first)
+    int max_ctx(int n_slots) const;
+};
+using FitRoom = std::function<void(int dev, FitPlan & p)>;   // sets p.free and p.total of a card
+void fit_room_gpu(int dev, FitPlan & p);                     // from the card itself
+
+// The cards g9-server and g9-gen use for this model under the split variables set, sized as fit_qwen_ctx checks them. Throws
+// what the engine would refuse. n_dev: the visible cards (0: not checked, no GPU needed unless `room` reads one). Counts
+// fit_extra (the DFlash2 drafter) on the home card. Does not write G9_SPLIT.
+FitCards fit_qwen_cards(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
+                        int n_slots, int n_dev, const FitRoom & room);
+
+// fit_ctx over fit_qwen_cards with the cards' own free memory: the card with the least room decides. A layer split without
+// K writes the K it picked back into G9_SPLIT for the model constructor.
 extern size_t fit_extra;   // VRAM fit_qwen_ctx keeps free on one card for what is loaded beside the model (the DFlash2 drafter)
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path);
@@ -62,7 +85,9 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 // rank -1: one card; 0 / 1: that rank of the tensor split G9_TSPLIT=a,b (half of each tensor glimmer_ts_slice cuts, rank 1
 // without the lm head). No card needed (free / total 0).
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int rank);
-// fit_ctx over one card, or with G9_TSPLIT=a,b over both ranks (the card with the least room decides)
+// the cards of a Glimmer run: one, or both ranks of G9_TSPLIT=a,b (as fit_qwen_cards)
+FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_dev, const FitRoom & room);
+// fit_ctx over fit_glimmer_cards (the card with the least room decides)
 int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_ctx, bool ctx_given, const std::string & model_path);
 
 // Flint: n_ubatch the prefill chunk, swa_keep the extra ring rows (FlintOptions), ckpt the checkpoints kept in VRAM (g9-server). Sets G9_LAYOUT=v4
