@@ -30,10 +30,11 @@ jobs:
     steps:
       - name: Free runner disk space for ROCm Docker build
         run: |
-          df -h
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
-          docker system prune -af || true
-          df -h
+          df -h /
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /usr/share/dotnet &
+          wait
+          df -h /
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -83,6 +84,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
+          target: runtime
           push: true
           load: false
           platforms: linux/amd64
@@ -93,29 +95,34 @@ jobs:
             BUILD_JOBS=4
             RUBY_VERSION=${{ steps.meta.outputs.version }}
             RUBY_COMMIT=${{ steps.meta.outputs.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache
+          cache-to: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache,mode=max
+
+      - name: Export binaries from local Buildx cache
+        if: ${{ github.event_name == 'push' || inputs.upload_release }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: dist
+          platforms: linux/amd64
+          build-args: |
+            RUBY_PORTABLE=ON
+            GPU_TARGETS=gfx900
+            BUILD_JOBS=4
+            RUBY_VERSION=${{ steps.meta.outputs.version }}
+            RUBY_COMMIT=${{ steps.meta.outputs.sha }}
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache
+          outputs: type=local,dest=dist/ruby-gfx900-${{ steps.meta.outputs.tag }}
 
       - name: Package Linux x86_64 ROCm 6.3.4 binary tarball
         if: ${{ github.event_name == 'push' || inputs.upload_release }}
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE_REF="${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}"
           TARBALL="ruby-gfx900-${{ steps.meta.outputs.tag }}-linux-x86_64-rocm634.tar.gz"
           STAGE="dist/ruby-gfx900-${{ steps.meta.outputs.tag }}"
-          mkdir -p "${STAGE}/bin" dist
-
-          docker pull "${IMAGE_REF}"
-          CID="$(docker create "${IMAGE_REF}")"
-          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
-
-          for bin in g9-server g9-gen g9-info g9-kld; do
-            docker cp "${CID}:/usr/local/bin/${bin}" "${STAGE}/bin/${bin}"
-          done
-          docker cp "${CID}:/usr/local/tune" "${STAGE}/tune"
           cp LICENSE README.md "${STAGE}/"
-
           tar -C dist -czf "dist/${TARBALL}" "ruby-gfx900-${{ steps.meta.outputs.tag }}"
           (cd dist && sha256sum "${TARBALL}" > SHA256SUMS.txt)
           ls -lh dist/

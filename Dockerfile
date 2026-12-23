@@ -28,14 +28,12 @@
 FROM rocm/dev-ubuntu-24.04:6.3.4 AS toolchain
 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      cmake ninja-build rocblas-dev hipblas-dev \
+      cmake ninja-build ccache rocblas-dev hipblas-dev \
     && rm -rf /var/lib/apt/lists/*
 ENV CMAKE_PREFIX_PATH=/opt/rocm
 
-# scripts/build.sh image (ruby-dev): the toolchain plus ccache, for incremental builds from a checkout
+# scripts/build.sh image (ruby-dev): toolchain with ccache for incremental builds from a checkout
 FROM toolchain AS dev
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ccache \
-    && rm -rf /var/lib/apt/lists/*
 
 # Build stage: RUBY_PORTABLE=ON targets any x86-64 CPU with AVX (used for published GHCR images);
 # OFF (default) tunes CPU-side code (tokenizer, sampler, CPU vision) for the machine building the image.
@@ -51,25 +49,38 @@ COPY src src
 COPY tools tools
 COPY tests tests
 
-RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+RUN --mount=type=cache,id=ruby-gfx900-ccache,target=/ccache \
+    CCACHE_DIR=/ccache CCACHE_NOHASHDIR=1 CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=6G \
+    cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
       -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
       -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+      -DCMAKE_HIP_COMPILER_LAUNCHER=ccache \
       -DCMAKE_PREFIX_PATH=/opt/rocm \
       -DRUBY_PORTABLE=${RUBY_PORTABLE} \
       -DGGML_HIP=ON \
       -DAMDGPU_TARGETS=${GPU_TARGETS} \
       -DGPU_TARGETS=${GPU_TARGETS} \
-    && ninja -C build ${BUILD_JOBS:+-j$BUILD_JOBS} \
-      g9-server g9-gen g9-info g9-kld g9-api-test \
+    && CCACHE_DIR=/ccache CCACHE_NOHASHDIR=1 CCACHE_COMPILERCHECK=content \
+      ninja -C build ${BUILD_JOBS:+-j$BUILD_JOBS} \
+        g9-server g9-gen g9-info g9-kld g9-api-test \
     && ./build/bin/g9-api-test \
     && if [ -f tests/test_glimmer_chat.cpp ]; then \
+         CCACHE_DIR=/ccache CCACHE_NOHASHDIR=1 CCACHE_COMPILERCHECK=content \
          ninja -C build ${BUILD_JOBS:+-j$BUILD_JOBS} test_glimmer_chat test_glimmer_api \
          && ./build/bin/test_glimmer_chat \
          && ./build/bin/test_glimmer_api; \
        fi \
+    && CCACHE_DIR=/ccache ccache -s \
     && install -d /out/bin \
     && install -m 0755 build/bin/g9-server build/bin/g9-gen build/bin/g9-info build/bin/g9-kld /out/bin/
+
+# Standalone binary/tune export stage (used by CI to package release tarballs without re-pulling the runtime image)
+FROM scratch AS dist
+COPY --from=builder /out/bin /bin
+COPY tune /tune
 
 # Final runtime image: ROCm 6.3.4 base + rocBLAS/hipBLAS runtime + ffmpeg (video input)
 FROM rocm/dev-ubuntu-24.04:6.3.4 AS runtime
