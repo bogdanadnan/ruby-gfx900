@@ -6,8 +6,13 @@
 // the same attention kernel, so a forward_n column's logits are decode()'s bit for bit (g9-gen --check-n).
 //
 // KV cache, f16 [row][n_head_kv][128]: a global (NoPE) layer keeps every position (row = position); the sliding-window
-// layers keep a window of n_swa + max(prefill_chunk, NMAX) rows that slides (swa_base(): the position of row 0) when a pass
-// would run past its end. A rewind (set_n_past) is possible down to min_rewind().
+// layers a ring of W = n_swa - 1 + max(prefill_chunk, NMAX) rows, position p in row p % W (nothing is ever moved). The ring
+// holds the last W positions a pass wrote (swa_base(): the oldest of them), committed or not, so a rewind (set_n_past) is
+// possible down to min_rewind(): W - n_swa + 1 tokens (the prefill chunk) below the furthest position once it has wrapped.
+// Further back: state_regions() / set_restored(), a copy of the rings taken at that length (g9-server's checkpoints).
+//
+// Decode graphs (glimmer_graph.inc, G9_GL_GRAPH, default 1; G9_GRAPH=0 turns every engine's off): decode() and forward_n()
+// past position 64 replay their layers and lm head as one hipGraph a card.
 //
 // Hooks for DFlash2 (phase 2) and vision (phase 3):
 //   - set_tap_layers: the residual stream entering the listed layers (llama.cpp's t_layer_inp[il], what dflash2 reads
@@ -38,7 +43,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "ckpt.h"
 #include "config.h"
+#include "dgraph.h"
 #include "gguf_file.h"
 #include "model.h"
 #include "gl_w4.h"
@@ -48,6 +55,7 @@ namespace g9 {
 class Gemm;
 struct GlTsGroup;
 struct GlTsComm;
+struct GlGraphs;
 
 // P2P all-reduce slot pointers for one sequence step (shared with fused DFlash-2 P2P kernels)
 struct GlTsSlot {
@@ -108,7 +116,18 @@ public:
     // the longest prefix <= want this state can go back to without throwing: want itself when want >= min_rewind() (or 0),
     // else 0 (reset: the sliding-window rows of shorter prefixes are gone). A server's prefix reuse calls set_n_past on it.
     int rewind_floor(int want) const { return want <= 0 ? 0 : want >= min_rewind() ? want : 0; }
-    int swa_base() const { return sbase_; }
+    int swa_base() const { return sbase_; }   // the oldest position the sliding-window rings hold
+    int swa_rows() const { return W_; }
+
+    // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind cannot get back, the sliding-window rings. rank: this
+    // card's (1: the peer's, each region with its stream; empty without a tensor split)
+    std::vector<StateRegion> state_regions(int rank) const;
+    std::vector<StateRegion> seq_regions(int rank, int n) const;   // rows [0, n) of the global layers' K and V (chat resume)
+    void set_restored(int n);         // the rings hold a checkpoint taken at length n again, the global layers rows [0, n)
+
+    // ---- decode graphs: off / on for this object (tests, A/B in one process); captured graphs stay
+    void set_graphs(bool on);
+    void graph_stats(int & captured, int64_t & replayed) const;   // this rank's
 
     // ---- decode: one token at n_past; returns its device logits (home card; n_vocab floats), n_past + 1
     const float * decode(int32_t token);
@@ -175,7 +194,14 @@ private:
     // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
     void tap(int il, int nt);
-    void swa_slide(int p0, int nt);           // before a pass: keep its window in the SWA buffers
+    void swa_ring(int p0, int nt);            // before a pass: its window is held; where the ring wraps (ring_), what it still holds after
+    int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn for these columns
+    // glimmer_graph.inc
+    bool graph_begin(int nt, int lm, const float * host, bool gemm, bool w4y_direct);
+    void graph_run(const std::function<void()> & body);
+    bool graph_on() const;                    // a pass with a graph form is being launched or recorded
+    DInt gd_p0(int p0) const;                 // the pass's first position / the ring's wrap, as such a pass's kernels take them
+    DInt gd_sb() const;
     const DevMat & M(int il, const char * n) const;
     const float * V(int il, const char * n) const;
 
@@ -196,10 +222,12 @@ private:
     bool lm_split_ = false;
     int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / 2 under lm_split_) and vocab offset
 
-    // KV: per layer K, V; SWA layers W_ rows from sbase_
+    // KV: per layer K, V; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
-    DevBuf slide_;                            // the shift's scratch
-    int W_ = 0, sbase_ = 0;
+    int W_ = 0, sbase_ = 0;                   // sbase_: the oldest position the rings hold
+    int ring_ = 0;                            // this pass's wrap (gl_row's base)
+    std::unique_ptr<GlGraphs> gg_;
+    bool gr_on_ = true, rec_ok_ = true;
     int64_t kvrow_ = 0;                       // halves a KV row (n_head_kv * head_dim)
 
     // pass buffers, T_ rows

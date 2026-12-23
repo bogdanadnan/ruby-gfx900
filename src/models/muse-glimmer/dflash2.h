@@ -288,6 +288,10 @@ struct DFlash2Ctx {
     int lo1 = 0, hi1 = 0;
     void reset() { lo = hi = lo1 = hi1 = 0; }
     int n_past() const { return hi; }
+    // a copy of the state (checkpoints): the rings (rank 1's: the peer card's, copied on that card's stream) and these bounds
+    struct Bounds { int lo, hi, lo1, hi1; };
+    Bounds bounds() const { return {lo, hi, lo1, hi1}; }
+    void set_bounds(const Bounds & b) { lo = b.lo; hi = b.hi; lo1 = b.lo1; hi1 = b.hi1; }
     static size_t bytes() { return (size_t) dfl2::NL * dfl2::NKV * 2 * dfl2::CAP * dfl2::HD * 2; }
 };
 
@@ -343,6 +347,8 @@ public:
     }
     // after draft_finish: the lattice of the last draft (host), for debugging / probabilistic walks
     const dfl2::LatticeRow * lattice() const { return lat_h_; }
+    void alloc_ctx(DFlash2Ctx & c);   // both rings now (else at the first ingest), so their addresses are settled
+    void set_graphs(bool on);   // draft graphs off / on for this object (tests, A/B in one process)
     const float * hidden() const { return xn_.as<float>(); }   // [T][E] output_norm rows of the last draft (device)
 
 private:
@@ -358,7 +364,10 @@ private:
     const DevMat & M(const std::string & n) const;
     const float * V(const std::string & n) const;
     void ingest_rows(DevBuf & ring, const float * taps, int n, int pos0);
-    void draft_rank(DevBuf & ring, int32_t id_last, int pos, int * cand_peer, float * cval_peer);
+    struct Graphs;                          // draft graphs (docs/dev/decode-graphs.md), G9_DFL_GRAPH (default 1)
+    std::unique_ptr<Graphs> gg_;
+    bool gr_on_ = true;
+    bool graph_ok();                        // this rank's draft has a graph form
     void load_q4k(const GGUFFile & f);   // the Q4_K matrices in v4 layout (qm_), whatever pick_layout would choose
 
     // G9_DFL_PROF=N (N >= 1; default off): GPU time of every stage of every draft and ingest (hip events between the

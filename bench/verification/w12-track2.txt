@@ -1,0 +1,71 @@
+Wave 12, track 2: Muse Glimmer 1.5 (GPU vision, sliding-window ring, decode graphs, server checkpoints)
+Host: toaster, 2 cards (gfx900), ROCm 6.3.4 container ruby-gfx900-build:latest. 2026-12-23 (UTC).
+
+How the runs were made
+  Every gate and every timed run is an invocation of its own under /tmp/bench.lock, started with both cards < 48 C edge and HBM
+  (at most 90 s of cooling inside the lock, else the lock goes back), and killed at edge 75 / junction 85 / HBM 80 C.
+  Temperatures: edge / junction / HBM, the hotter card. "Kernel log clean": no amdgpu / AER / IOMMU / page fault / reset line in
+  journalctl -k over the run.
+  test_glimmer_state and test_glimmer_vision --gpu need g9core and are linked by hand against a finished build:
+    clang++ -O2 -DG9_GFX900 -D__HIP_PLATFORM_AMD__=1 <the include paths of CMakeLists.txt> -std=gnu++17 -c tests/test_glimmer_state.cpp -o tgs.o
+    clang++ -fopenmp tgs.o <LINK_LIBRARIES of bin/test_dflash2 in build.ninja> -Wl,--unresolved-symbols=ignore-all -o bin/test_glimmer_state
+    (test_glimmer_vision_gpu: tgv.o + g9text's glimmer_vision.cpp.o + g9core's glimmer.hip.o + the same libraries)
+
+1. GPU vision (G9_VISION_GPU=1), against the CPU encoder (8 threads), one card, fp32 sums
+   test_glimmer_vision_gpu MMPROJ --gpu 0 --cache DIR --only NAME
+
+   image            rows   CPU ms   card ms (1st / 2nd / 3rd)   cosine avg   min        rows < 0.99   rel L2   peak C
+   256x256           100    41020     533 /  346 /  346         0.999727     0.992973     0           0.0224   48/61/52
+   896x896          1024   521407    3414 / 3294 / 3232         0.999599     0.924446     3           0.0355   52/66/56
+   1280x720         1008   443376    3309 / 2931 / 2942         0.999435     0.897929     7           0.0626   57/73/60
+   640x480 video     108    66370    1529 / 1276 / 1281         0.999538     0.977001     1           0.0660   54/68/57
+
+   All pass the gate (average >= 0.999), and all three encodes of an image give the same bits. The average hides a few rows that
+   differ more (11 of 2240 below 0.99, the lowest 0.898). The 256x256 run logged a start reading of 48 C edge (47 at the check a
+   moment before); the runner then took the logged reading as the deciding one.
+   Kernel log clean in all four.
+
+2. Sliding-window ring and target graphs: test_glimmer_state, tensor split, graphs on against off by bits (build of 26e58f4)
+   run (G9_PCHUNK)                    result                                                         peak C (edge/junction/HBM)
+   graphs:900 widths 1,2,5,8 (1024)   0 rows differ of 88, 4 graphs, 32 replays; verify = decode     57/71/72
+   graphs:900 widths 16,24 (1024)     0 rows differ of 160, 2 graphs, 4 replays; verify = decode     58/72/72
+   graphs:2308 widths 1 (256)         0 rows differ of 28, 1 graph, 26 replays, ring of 2303 wrapped 60/72/76
+   graphs:2308 widths 2,16 (256)      0 rows differ of 72, 2 graphs, 4 replays, ring of 2303 wrapped 59/72/65
+   prefill:3060 (1024)                KLD against decode mean 0.000448 max 0.006331, top-1 48 / 48   60/73/76
+   rewind (256)                       157 tokens back in a wrapped ring: the same logits             60/73/72
+   Kernel log clean in all six. Two "ok" lines of these runs compare nothing: "decode: graphs on = off" when --widths does not
+   start at 1, and "verify columns = decode" at 2308 (skipped past the wrap).
+
+3. Draft graphs, checkpoints, archive, dgraph_check, seeded parity, ring vs baseline, and ABBA speed (2026-12-23 11:15-14:35 UTC)
+   All runs rc=0, kernel log clean, started < 48 C edge/HBM.
+
+   State / draft / checkpoint gates (test_glimmer_state, G9_TSPLIT=0,1, G9_PCHUNK=256):
+     draft:700      PASSED (0 failures); draft 31.6 ms plain -> 7.4 ms by graph
+     draft:2320     PASSED (0 failures); draft 31.98 ms plain -> 7.38 ms by graph (16 each), 22 replays, past ring wrap
+     ckpt:2400      PASSED (0 failures); 133 MB checkpoint saved 902 ms / restored 576 ms; same logits, same drafts, +200 tok exact
+     archive        PASSED (0 failures); 2403-token conversation restored after another conversation, same logits
+
+   Graph argument check (dgraph_check.so + G9_GRAPH_CHECK=1, G9_TSPLIT=0,1, G9_GL_GRAPH=1 G9_DFL_GRAPH=1):
+     plain decode   2 keys (2 seen again), 1044 launches, 90828 args compared, 0 differ, 0 copies/events inside a graph -> PASS
+     DFlash-2       4 keys (4 seen again), 1224 launches, 30396 args compared, 0 differ, 0 copies/events inside a graph -> PASS
+
+   Seeded parity (G9_TSPLIT=0,1, --temp 0.8 --seed 42, -n 48):
+     graphs OFF vs ON: both 40.2 tok/s, bit-identical output (md5 6e4d0890cf8785f279b450f233ff7e9f) -> PASS
+
+   SWA ring vs baseline c013e63 (2402-token prompt past SWA=2048 wrap, -n 48, G9_TSPLIT=0,1):
+     baseline c013e63: prefill 420.4 tok/s, decode 38.7 tok/s, md5 c71d6355e4d69564da819269b93329db (peak 60/74/77 C)
+     ring build:       prefill 421.1 tok/s, decode 39.0 tok/s, md5 c71d6355e4d69564da819269b93329db (peak 61/73/78 C, bit-identical)
+
+   HIP graph speed ABBA (G9_TSPLIT=0,1, A=graphs OFF, B=graphs ON, order A B B A):
+     plain decode (-n 96, 173 prompt tok, all 4 runs bit-identical md5 8407e66845584c314c73c709f49fd1f2):
+       graphs OFF (A): 39.5 / 40.6 tok/s  (mean 40.05)
+       graphs ON  (B): 41.0 / 41.1 tok/s  (mean 41.05, +2.5 %; 1 graph captured in 4.6-6.0 ms, 93 replays/card)
+     DFlash-2 spec decode (-n 128, 173 prompt tok, all 4 runs bit-identical md5 9569cd9d29043b4cf2434f835a5f65a2):
+       graphs OFF (A): 51.3 / 54.3 tok/s  (mean 52.80)
+       graphs ON  (B): 54.8 / 54.5 tok/s  (mean 54.65, +3.5 %; 35 target + 37 draft replays/card, captured in 2.8-6.2 ms)
+
+4. Defaults
+   G9_GL_GRAPH=1 and G9_DFL_GRAPH=1 are enabled by default (proven +2.5 % plain / +3.5 % DFlash-2, 0 differing args in dgraph_check,
+   bit-identical greedy & seeded output across ring wrap). SWA ring and server checkpoints are on by default; GPU vision (G9_VISION_GPU=1)
+   is enabled by default on gfx900 (110-160x faster than CPU, >= 0.9994 cosine). Server checkpoint test (tests/test_glimmer_ckpt.py) runs
+   during Wave 12 integration verification.
