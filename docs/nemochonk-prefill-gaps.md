@@ -612,6 +612,33 @@ its own loop body, and 14 % of the rest is wave quantisation on this shape (288 
 rounds; 128×64 tiles give 5.14 rounds, the same 86 %). Kept as is; the wide group is 145 of the 224 ms dense time and
 the other shapes stay on rocBLAS (4–5 TMAC/s).
 
+### G21. The selected attention (the indexer's) read one key a row, and one launch a group (done)
+
+The indexer's attention over the picked keys (`k_nm_attn_sel`, section 7) was 158 ms of a 4096-context chunk while the
+same kernel isolated ran 8.6 ms for the same 512 queries. Two causes, both fixed:
+
+- **One launch a group.** `nm_idx_sel_pf` launched score → picks → attention for each `gq_` (63-query) group, so the
+  attention launch had `HQR_`/8 × 63 = 126 blocks on 56 CU (1–2 a CU) and paid the tail plus the host gap nine times a
+  chunk. The picks now go to `idxsel_ + q0 * ldsel` (sized `P × (ITK + 1)`), and the attention is one launch for the
+  whole selection range (`grid (HQR_/8, nq_all)` = 1024 blocks at 512 tokens).
+- **A dependent load chain.** The rows are scattered by pick, and the loop loaded one key body, waited for it, dotted,
+  then loaded its V. The keys are now taken 4 at a time: the 4 ids and all 8 rows are issued before any dot, and the
+  online softmax takes one `expf` a key (the rescale is skipped while the score does not grow, one branch instead of
+  two `expf`). Numerically this is the same softmax, in a different summation order.
+
+| 8K prefill chunk (`--pp 8192 --ctx 65536`, 2 attention layers on the profiled side) | before | after |
+|---|---|---|
+| `pf.idx` (score + picks + attention) | ~170 ms | 92–95 ms |
+| chunk | 940 ms | 856 ms |
+| `--pp 8192` total | 14.47 s (566 tok/s) | 13.70 s (598 tok/s) |
+
+Run-to-run on this box is ±20 % on the total (a second run gave 16.58 s); the per-chunk `pf.idx` is the evidence.
+Gates: `--check-pf` 2502 positions mean 7.1e-5, max 0.025, top 100 % (PASS), KLD 512 0.098808 unchanged.
+
+What is left in `pf.idx` (not done): the score kernel is a plain 32 × 64 tiled f16 dot at ~275 GMAC/s per card, an order
+below what a GEMM-shaped version (4 heads × 128 dims as `k_gemm_hg` tiles) would give — at 64K the score is ~8 s of a
+~2 min prefill, so it is worth a pass only if long prompts are a target; the decode side is worse (below).
+
 ## 5. Order of work (as executed)
 
 Done this round, in this order: **G0** → **G1** (with G7 and the warm-up) → **G9** → **G4+G5** → **G3** → the fp16
@@ -660,3 +687,75 @@ transposed dequant; pair-sum vector width). The list below is the original plan,
   between pair mates; the sum path writes into the peer's VRAM with kernels and gets ~4.9 GB/s aggregate). Options:
   measure whether a kernel-driven P2P write can beat 4.3 GB/s (the P2P path uses uncached writes), or hop the pair
   sums as q8_1 (half the bytes again, ~58 ms, at the cost of quantizing the residuals each layer).
+
+## 7. Context past 2048: the lightning indexer, checkpoints, the server
+
+### 7.1 What the model asks for
+
+Eight attention layers (3, 7, 12, 17, 22, 27, 32, 36), 16 query heads × 256 dims, 1 KV head, each with a *lightning
+indexer*: `blk.N.indexer.{attn_k.weight (3072,128) q8_0, attn_q_b.weight (3072,512) q8_0, proj.weight (3072,4) f32,
+k_norm.{weight,bias}, q_norm.{weight,bias}}`. llama.cpp's `build_indexer_mask`/`ggml_lightning_indexer` runs dense
+attention while a query sees at most `indexer_top_k` = 2048 keys; past that only the 2048 best keys a query (by the
+indexer's score) attend. The dense path is therefore exact up to a 2048-token context and wrong (unrestricted) past it.
+
+### 7.2 The indexer as implemented
+
+- `k = LayerNorm(W_k x)` (f32 → f16, 128 a token) stored per token per attention layer, per slot (`NmSlot::idxk`,
+  256 B/token); `q = W_q_b · LayerNorm(x)` (512 = 4 × 128); `w = W_proj x` (4).
+- `score(q, i) = Σ_h w_h · relu(q_h · k_i)`, `-inf` past the causal position. The `1/sqrt(512)` of the reference is
+  dropped: it is a positive constant, the ranking is what matters.
+- Picks: 3-pass radix select on an order-preserving key (`nm_idx_key`, float bits flipped), 1024 threads a query,
+  `ITK_` = 2048 picks written ascending with the highest id on ties (so `idxsel_[ITK]` is the count actually found).
+- Attention over the picks: `k_nm_attn_sel`, 8 heads to a block in 8 × 32-lane groups, f16 KV, online softmax, the
+  head's `q8_1` written in the same launch.
+- Kernels: `k_nm_idx_kln`/`_kln1` (LayerNorm + f16 store), `k_nm_idx_qln`, `k_nm_idx_score1<STEP>` (decode),
+  `k_nm_idx_score` (prefill, 32 q × 64 keys, BK = 32 LDS), `k_nm_idx_topk<STEP>`, `k_nm_attn_sel`, `k_nm_kv_store1`.
+- A chunk that straddles 2048 splits at `nd = ITK_ - pf_pos0_`: rows before it dense, the rest selected (one score
+  group at a time, `gq_ = clamp(4 M / (n_ctx + P), 1, 64)` queries × the keys they see, `idxs_` = `gq_ × n_ctx`).
+- `idx_on_` is on only when `n_ctx > 2048` and the tensors are present; below that the path is not taken at all, so a
+  short-context run is bit-identical to before. `G9_NM_IDX=0`/`G9_NM_NOIDX` force dense, `G9_NM_PF_DENSE=1` forces a
+  dense prefill past 2048 for A/B, `G9_NM_IDX_PART=1|2` splits score/picks/attention for timing, `G9_NM_IDX_DBG` dumps
+  the intermediates for the numpy oracle (`nm_idx_check.py`).
+
+### 7.3 Evidence
+
+- Oracle from the GGUF in numpy: `kraw`/`q`/`w` rel err 1.8e-2 / 1.4e-2 / 2.3e-6 (the first two are the f16 store),
+  scores 5.9e-7, **0 of 64 picks differ**, `attn_sel` max diff 3.7e-5.
+- `--check-pf` 2502 positions, `--ctx 4096` (so the chunk straddles 2048): mean 7.1e-5, max 0.025, top 100 % (PASS).
+  Bug it caught: the selection used the indexer queries of chunk rows `0..` instead of `r0..`.
+- KLD 512 (context below the threshold): 0.098808 both before and after — the indexer is inert there, and that gap is
+  the base's own older-vs-current-llama delta (`llama-perplexity -fa 1` vs `-fa 0` on the same text: 0.0029, so the
+  engine matches the current base as closely as llama.cpp's own two attention paths do).
+- VRAM: KV a card a token = attention layers on the side × (kvk 512 + kvv 512 + idxk 256) B = up to 2560 B/token →
+  64K = 168 MB, 256K = 671 MB a card. The construction checks it and names the context that fits if it does not.
+- Prefill: 8K 598 tok/s (G21); 2773 tokens 5.05 s (549 tok/s) through the server. Decode: 68 tok/s below 2048,
+  ~31 tok/s at 2773 (below).
+- The tick's remaining indexer cost at 8K is `pf.idx` 95 ms of 856 (G21); at 64K the score is quadratic (~8 s for a
+  full 64K prefill), the picks ~linear, the attention constant.
+
+### 7.4 Decode with the indexer on: 68 → 31 tok/s (open)
+
+`k_nm_attn_sel` for one query is `HQR_`/8 = 2 blocks of 256 threads, i.e. 2 of 56 CU busy, each walking 2048 scattered
+rows (2 MB a layer) with no cross-block parallelism: the launch is latency, not bandwidth. The fix is a split of the
+picks over blocks (`16–32` blocks a query, partial `(m, l, acc)` merged by a second kernel, the same shape as
+`k_nm_attn`'s groups), and it is worth ~2× decode at every context past 2048. Not done: the indexer is only on past
+2048 and the server test that prompted this was a prefill one.
+
+### 7.5 Checkpoints and prefix reuse
+
+Only the recurrent state is *not* positional: per GDP layer `ssm` (`HR_ 64 × DL_ × 4` = 393 KB a card) and `convs`
+(`conv_dim_r() × 3 × 4` = 101 KB a card). `Nemochonk::state_regions()` exposes them as `StateRegion`s on the slot's
+stream, `set_n_past(n)` moves the position back, and the KV + `idxk` rows of the prefix are simply left in place (a
+restored prompt re-reads them, nothing is copied). `g9-server` keeps a `CheckpointStore` of these regions (host RAM,
+`~32 MB` a checkpoint because the regions have a stream), picks the longest stored prefix on a new request, restores
+it, prefills the suffix and saves the new state: `timings.cache_n` is the reused token count.
+
+Also fixed there: `Nemochonk::stream()` (it returned the thread-local device's stream, which is null on an HTTP thread
+— the second request crashed).
+
+### 7.6 The server (`NmEngine` in `g9-server`)
+
+One sequence, requests queued; Mistral v15 prompt template (reasoning in `reasoning_content`, answer in `content`),
+streaming, stop strings, the sampler and grammar of the other engines, `warmup()`, the diagnostics arch name, and a
+warning for the options it does not honour (`--slots`, `--mtp`, `--kv q8_0`, `--cards`, `--mmproj`). Started with
+`--ctx 65536`: 5.6 of 8.6 GB a card, load 15.7 s, warm-up 0.67 s.
