@@ -407,17 +407,18 @@ int main(int argc, char ** argv) {
         return run_glimmer(f, mc.glim, tx, toks, prompt, argv[1], chat, pfile, n_gen, n_ctx, sp, check_n, check_pf_, pp, lookup, dflash,
                            dfl_n_max, batch || depth || !image.empty());
     }
-    if (mc.arch == Arch::NEMOCHONK) {   // NemoChonk: plain decode only (prompt token by token; no prefill GEMM yet)
-        if (mtp_d > 0 || mtp_d == -2 || !mtp_file.empty() || check_n || batch || depth || pp || !image.empty() || lookup ||
-            !dflash.empty() || kv_q8 || kv_host) {
-            fprintf(stderr, "g9-gen: NemoChonk runs plain decode only (no --mtp, --check-n, --check-pf, --batch, --depth, --pp, --lookup, --dflash, --kv q8_0, --kv-host, --image)\n");
+    if (mc.arch == Arch::NEMOCHONK) {   // NemoChonk: decode, chunked prefill, --check-pf, --pp
+        if (mtp_d > 0 || mtp_d == -2 || !mtp_file.empty() || check_n || batch || depth || !image.empty() || lookup || !dflash.empty() ||
+            kv_q8 || kv_host) {
+            fprintf(stderr, "g9-gen: NemoChonk runs decode, --check-pf and --pp (no --mtp, --check-n, --batch, --depth, --lookup, --dflash, "
+                            "--kv q8_0, --kv-host, --image)\n");
             return 1;
         }
-        // the dense attention limit: past idx_topk positions the lightning indexer selects the keys, and it is not implemented
-        const int nm_ctx = std::min(n_ctx, mc.nmc.idx_topk);
+        // the context: up to --ctx; past idx_topk the lightning indexer selects each query's keys (the KV is in VRAM, so
+        // --ctx is bounded by the cards' free memory: the engine says what fits)
+        const int nm_ctx = pp > 0 ? std::max(n_ctx, pp + 64) : n_ctx;
         if ((int) toks.size() + n_gen > nm_ctx) {
-            fprintf(stderr, "g9-gen: prompt %zu + %d tokens past the context %d (%s)\n", toks.size(), n_gen, nm_ctx,
-                    n_ctx > mc.nmc.idx_topk ? "the dense attention limit: the indexer is not implemented" : "--ctx");
+            fprintf(stderr, "g9-gen: prompt %zu + %d tokens past the context %d (--ctx)\n", toks.size(), n_gen, nm_ctx);
             return 1;
         }
         if (show) fprintf(stderr, "--- prompt (%zu tokens) ---\n%s\n---\n", toks.size(), rendered.c_str());
@@ -426,6 +427,20 @@ int main(int argc, char ** argv) {
             Nemochonk m(f, mc.nmc, no);
             print_vram_use("g9-gen");
             const int V = m.n_vocab();
+            if (pp > 0) {   // prefill bench: random tokens, a warm-up then 2 timed runs
+                std::vector<int32_t> r(pp);
+                uint32_t sd = 12345;
+                for (auto & t : r) { sd = sd * 1664525u + 1013904223u; t = (int32_t) (sd % 100000u) + 1000; }
+                for (int it = 0; it < 3; ++it) {
+                    m.reset();
+                    auto t0 = clk::now();
+                    m.prefill(r.data(), pp);
+                    G9_CK(hipStreamSynchronize(m.stream()));
+                    const double dt = std::chrono::duration<double>(clk::now() - t0).count();
+                    if (it) fprintf(stderr, "pp %d: %.2f s (%.1f tok/s)\n", pp, dt, pp / dt);
+                }
+                return 0;
+            }
             if (check_pf_) {   // decode's logits against the chunked prefill's: every prompt position
                 std::vector<std::vector<float>> la;
                 std::vector<float> row(V);

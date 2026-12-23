@@ -39,6 +39,7 @@
 #include "config.h"
 #include "qwen35.h"
 #include "inkling.h"
+#include "nemochonk.h"
 #include "text.h"
 #include "ckpt.h"
 #include "img_ident.h"
@@ -2154,6 +2155,145 @@ private:
 // together (Inkling::decode_batch, one graph a batch size). Per token the reply rules of InkEngine (control-token text,
 // stop strings in text blocks only, the forced tool block, the grammar's pick among allowed tokens). Greedy runs from
 // the device top-1 of each row (no greedy chain: that is the single-slot InkEngine's).
+// NemoChonk Nano 95B-A7B (src/models/nemochonk): one sequence at a time (requests queue, like Inkling), the prompt
+// through the chunked prefill (512-token chunks; past idx_topk keys a query's attention runs over the lightning
+// indexer's top keys), then a token a step. The reply path is the Mistral v15 family (Text::mistral_chat /
+// Text::mistral_parse); the sampler reads topk_to_host's device top-K (K <= 64) or the row. No checkpoints: a request
+// starts from reset() and re-reads its prompt.
+class NmEngine : public GenEngine {
+public:
+    NmEngine(const std::string & path, int n_ctx, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+        tx = std::make_unique<Text>(path);
+        G9_CK(hipSetDevice(dev));
+        f_.open(path);
+        mc_ = load_config(f_);
+        NemochonkOptions o; o.n_ctx = n_ctx;
+        m_ = std::make_unique<Nemochonk>(f_, mc_.nmc, o);
+        // prefix reuse: a checkpoint of the GDP layers' recurrent state (every card a region on its own stream, so the
+        // store keeps them in pinned host RAM; ~32 MB a checkpoint). The KV and indexer rows below a restored prefix
+        // are the same tokens' rows: they are re-read from there.
+        ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), ckpt_vram_per_slot(1), ckpt_host_bytes());
+        warmup();
+    }
+    // G9_WARMUP=0 (--no-warmup): skip; else a small chunk and a decode step at load (the decode graphs, the shapes)
+    void warmup() {
+        if (getenv("G9_WARMUP") && atoi(getenv("G9_WARMUP")) == 0) return;
+        const auto t0 = clk::now();
+        Nemochonk & m = *m_;
+        const int n = std::min(64, n_ctx_ - 32);
+        if (n < 2) return;
+        std::vector<int32_t> w((size_t) n);
+        for (int i = 0; i < n; ++i) w[(size_t) i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
+        m.reset();
+        m.prefill(w.data(), n, nullptr);
+        m.decode(w[0]);
+        G9_CK(hipStreamSynchronize(m.stream()));
+        m.reset();
+        fprintf(stderr, "g9-server: warm-up %.2f s (--no-warmup skips)\n", std::chrono::duration<double>(clk::now() - t0).count());
+    }
+    int n_slots() const override { return 1; }
+    int n_embd() const override { return mc_.nmc.n_embd; }
+    GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
+        if (T.empty()) throw std::runtime_error("empty prompt");
+        if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
+        if (!r.imgs.empty()) throw std::runtime_error("nemochonk: no image input");
+        std::lock_guard<std::mutex> lk(mu_);
+        if (dev_) G9_CK(hipSetDevice(dev_));
+        Nemochonk & m = *m_;
+        GenOut out;
+        const int N = (int) T.size(), V = m.n_vocab();
+        out.n_prompt = N;
+        const auto t0 = clk::now();
+        try {
+            // the state's longest prefix that is a prefix of this prompt; else the longest checkpoint at or below it
+            size_t L = 0;
+            while (L < cur_.size() && L < (size_t) N && cur_[L] == T[L]) ++L;
+            if (L < cur_.size() || m.n_past() != (int) cur_.size()) {
+                const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, (size_t) N));
+                const size_t rr = ck_->restore_longest(pre, m.stream());
+                if (rr == 0) m.reset();
+                m.set_n_past((int) rr);
+                cur_.assign(T.begin(), T.begin() + rr);
+                L = rr;
+            }
+            out.n_reused = (int) L;
+            if (ckpt_drop_past()) ck_->drop_after(L);
+            auto feed = [&](int a, int e) {
+                if (e > a) {
+                    m.prefill(T.data() + a, e - a, nullptr);   // the last row fed is the next token's logits
+                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + e);
+                }
+            };
+            if (edit_checkpoint)
+                ck_->prefill(T, (int) L, m.stream(), feed, [] {});
+            else if ((int) L < N - 1) {
+                feed((int) L, N - 1);
+                ck_->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream());   // the editable end
+            }
+            feed(std::max((int) L, N - 1), N);   // the prompt's last token
+            ck_->save(T, m.stream());            // the prompt's end: the next turn's prompt shares it
+            out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
+            Sampler smp(r.sp, V);
+            if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
+            std::vector<float> lg((size_t) V);
+            const int tkK = !r.grammar && r.logprobs < 0 ? smp.topk_needed() : 0;   // the device top-K, else the whole row
+            int32_t tki[64]; float tkv[64];
+            auto fetch = [&] { if (tkK > 0) m.topk_to_host(tkK, tki, tkv); else m.logits_to_host(lg.data()); };
+            fetch();
+            const auto t1 = clk::now();
+            const int max_new = std::min(r.max_tokens, n_ctx_ - N - 8);
+            size_t maxstop = 0;
+            for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
+            out.finish = "length";
+            while (out.n_gen < max_new) {
+                int32_t y = tkK > 0 ? smp.sample_topk(tki, tkv, tkK) : smp.sample(lg.data());
+                if (!smp.allowed(y)) {   // the grammar refuses it: the pick among the tokens it allows
+                    int32_t ki[64]; float kv[64];
+                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
+                    if (n) y = smp.sample_topk(ki, kv, n);
+                }
+                smp.accept(y);
+                if (tx->is_eog(y)) { out.finish = "stop"; break; }
+                if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
+                out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
+                ++out.n_gen;
+                bool stopped = false;
+                for (auto & s : r.stop) {
+                    const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
+                    const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
+                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; stopped = true; break; }
+                }
+                if (stopped) { out.finish = "stop"; break; }
+                if (out.n_gen >= max_new) break;
+                const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
+                if (r.gone && r.gone->load(std::memory_order_relaxed)) { out.finish = "cancelled"; break; }
+                m.decode(y);
+                cur_.push_back(y);
+                fetch();
+            }
+            out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
+        } catch (...) {
+            m.reset();   // the state is unknown after an error: the next request starts over
+            cur_.clear();
+            throw;
+        }
+        fprintf(stderr, "g9-server: nemochonk: prompt %d (%d reused) %.2f s, prefill %.0f tok/s, %d generated (%s), decode %.1f tok/s\n",
+                out.n_prompt, out.n_reused, out.t_prompt, prefill_tps(out), out.n_gen, out.finish.c_str(), decode_tps(out));
+        on_text(out.text, true);
+        return out;
+    }
+
+private:
+    GGUFFile f_;
+    ModelConfig mc_;
+    std::unique_ptr<Nemochonk> m_;
+    std::unique_ptr<CheckpointStore> ck_;
+    std::vector<int32_t> cur_;   // the tokens the state holds
+    int n_ctx_ = 0, dev_ = 0;
+    std::mutex mu_;
+};
+
 class InkSlots : public GenEngine {
 public:
     InkSlots(const std::string & path, int n_ctx, bool kv_q8, int n_slots, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
@@ -2742,7 +2882,18 @@ int main(int argc, char ** argv) {
         ff.open(argv[1]);
         const ModelConfig mc = load_config(ff);
         arch = mc.arch;
-        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER) throw std::runtime_error("unsupported architecture");
+        if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::NEMOCHONK)
+            throw std::runtime_error("unsupported architecture");
+        if (arch == Arch::NEMOCHONK) {   // one sequence, f16 KV, no MTP head, no projector: the split is G9_SPLIT
+            if (n_slots > 1) fprintf(stderr, "g9-server: NemoChonk runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
+            n_slots = 1;
+            if (mtp_d > 0 || !mtp_file.empty()) fprintf(stderr, "g9-server: NemoChonk has no MTP head: --mtp off\n");
+            mtp_d = 0; mtp_file.clear();
+            if (kv_q8) fprintf(stderr, "g9-server: NemoChonk has an f16 KV cache only: --kv q8_0 is not used\n");
+            kv_q8 = false;
+            if (!cards_arg.empty()) fprintf(stderr, "g9-server: NemoChonk: --cards is not used (G9_SPLIT=d0,d1,...:K0,... or d0,d1;e0,e1:...)\n");
+            if (!mmproj.empty()) throw std::runtime_error("NemoChonk has no image projector (--mmproj)");
+        }
         if (arch == Arch::GLIMMER) {
             if (n_slots > 1) fprintf(stderr, "g9-server: Muse Glimmer runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
             n_slots = 1;
@@ -2831,6 +2982,7 @@ int main(int argc, char ** argv) {
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
+        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NmEngine>(argv[1], n_ctx, 0);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;
@@ -2861,11 +3013,12 @@ int main(int argc, char ** argv) {
         strftime(b, sizeof b, "%Y-%m-%d", &lt);
         glim_date = getenv("G9_GL_DATE") ? getenv("G9_GL_DATE") : b;
     }
-    g9diag::Diag diag({argv[1], alias, arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : "qwen35", kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
+    const char * arch_s = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : arch == Arch::NEMOCHONK ? "nemochonk" : "qwen35";
+    g9diag::Diag diag({argv[1], alias, arch_s, kv_q8 ? "q8_0" : "f16", mmproj, n_ctx, eng.n_slots(), mtp_d,
                        eng.kv_host(), think_default});
     diag.start([] { return g_met.inflight.load() > 0; });
 
-    const std::string arch_name = arch == Arch::INKLING ? "inkling" : glim ? "muse-glimmer" : "qwen35";
+    const std::string arch_name = arch_s;
     const int64_t model_bytes = file_size(argv[1]);
     std::string digest;   // Ollama lists a sha256 digest: a stable stand-in from the path and size (no hashing of GBs)
     {

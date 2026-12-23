@@ -4,8 +4,8 @@
 //       rows (a head, or half the rows) and their column matrices by the same half of the hidden dim, so each card holds
 //       half the weights of its side's blocks; the block's output vector is one all-reduce over the pair's P2P link.
 // The arithmetic is llama.cpp src/models/nemochonk.cpp (the KLD reference); NemochonkConfig (config.h) has the block.
-// Attention is dense here (n_kv <= idx_topk keys: llama.cpp's own threshold), so the lightning indexer is not run and a
-// token past idx_topk positions is refused.
+// Attention: the lightning indexer selects the top idx_topk keys of every query once the context passes idx_topk
+// (llama.cpp's own threshold: below it the selection is every key and the dense kernels run, bit for bit as before).
 #pragma once
 #include <cstdint>
 #include <exception>
@@ -20,6 +20,7 @@
 #include "model.h"
 #include "mv.h"
 #include "gemm.h"
+#include "ckpt.h"
 
 namespace g9 {
 
@@ -37,6 +38,7 @@ struct NmSlot {
     Weights w;
     std::vector<DevBuf> gv;                     // its GDP vectors: a layer's conv, alpha, beta, dt, a, norm (6 a layer)
     std::vector<DevBuf> kvk, kvv, ssm, convs;   // per layer of its side
+    std::vector<DevBuf> idxk;                   // per attention layer: the indexer keys, [kvr][idx_dim] f16
     std::vector<DevBuf> rt;                     // per layer: this rank's router rows as v4 BF16 (G4; G9_NM_RB16=0: none)
     DevBuf tsb;                                 // G16 (G9_NM_FTS): k_nm_ffn's per-phase wall clocks, 64 x 16 a layer
     NmComm * comm = nullptr;                    // the pair's all-reduce (nullptr: a one card side)
@@ -71,6 +73,9 @@ struct NmLive {
     DevBuf embd_d_;
     DevBuf xf_, xf8_, logits_;
     DevBuf tkv_, tki_;                       // the top-K passes' candidates (values / ids)
+    // the lightning indexer: the token's key (before its LayerNorm), the layer-normed query input and its q8_1, the
+    // indexer query (idx_heads x idx_dim), the head weights, the scores against every key, the selected key ids
+    DevBuf idxk1_, idxqn_, idxqn8_, idxq_, idxw_, idxs_, idxsel_;
 };
 
 // a slot's chunked-prefill scratch: P tokens of activations, row-major [P][n] (a token a row)
@@ -81,6 +86,8 @@ struct NmPf {
     DevBuf y16_;                                  // G15: the expert matvecs' y rows as fp16 (the MXFP4 fp16 dot)
     DevBuf it_, slots_, map_;                     // the MoE items of a layer: (expert, row) pairs, the slot table, the gather map
     DevBuf hstreams_;                             // the hop's fp16 copy of the chunk's streams (G10: the hop crosses as fp16)
+    DevBuf idxkraw_, idxqn_, idxqn8_, idxq_, idxw_, idxs_, idxsel_;   // the chunk's indexer keys / queries / scores / picks
+    int gq_ = 0;                                    // the score tile's queries (scores are gq_ x the key bound)
     std::vector<int32_t> h_it, h_slot, h_map, h_ids;   // their host side (the grouping of the chunk's routes)
     int ns_max = 0;                                  // the packed rows the buffers hold
     int hostP = 0;                                   // the chunk size the pinned staging holds
@@ -101,7 +108,7 @@ public:
     int n_vocab() const { return c_.n_vocab; }
     int n_ctx() const { return o_.n_ctx; }
     int n_past() const { return n_past_; }
-    hipStream_t stream() const { return LV().st_; }
+    hipStream_t stream() const;   // the current slot's stream (live_[0]'s on a thread that has run no pass yet)
     void reset();                            // empty sequence: zero the recurrent state, n_past 0
     // one token at n_past; returns device logits (a pair's head splits the vocabulary: use logits_to_host), n_past + 1
     const float * decode(int32_t token);
@@ -113,6 +120,10 @@ public:
     // have the row).
     const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr);
     void logits_to_host(float * out) const;  // n_vocab floats, synchronous
+    // the recurrent state of a sequence (the GDP layers' ssm and conv state, every card a region on its own stream):
+    // the checkpoint of a prefix. The KV and the indexer keys are positional rows, restored by re-reading the prefix.
+    std::vector<StateRegion> state_regions();
+    void set_n_past(int n);                  // after a checkpoint's restore: the state holds n tokens
     // the K (1 .. 64) largest logits, largest first, the lower id on ties: a synchronous device top-K of each card's
     // half of the vocabulary and a merge of the halves (no 1 MB row copy)
     void topk_to_host(int K, int32_t * ids, float * vals) const;
@@ -141,6 +152,9 @@ private:
     bool pf_gemm_multi(const DevMat * const * W, int nw, const float * x, int64_t xs, float * const * out, const int64_t * os, int ng);
     void mv_pf(int il, const char * name, const float * x, const void * xq, float * out, int64_t os, int P, bool do_reduce,
                int64_t xs = -1, int64_t ysb = -1);
+    void nm_idx_dec(int il);                 // the indexer's key / query for a decode token
+    void nm_idx_pf(int il, int P);           // the indexer's keys (into the cache) and queries for a chunk
+    void nm_idx_sel_pf(int il, int r0, int P);   // the top-idx_topk attention of chunk rows [r0, P)
     // a group of no-reduce matrices sharing K and x (q / k / v / gate): one Gemm::run_multi (one shape, one call)
     void mv_pf_multi(int il, const char * const * names, int nw, const float * x, const void * xq, float * const * out,
                      const int64_t * os, int P);
@@ -181,6 +195,8 @@ private:
     const TensorInfo * emb_ = nullptr;
     int n_past_ = 0;
     int E_ = 0, Hq_ = 0, HD_ = 0, G_ = 0, VG_ = 0, SR_ = 0, DL_ = 0, FD_ = 0;   // embd, q heads, head dim, groups, v head, steps, state, ff
+    int ID_ = 0, IH_ = 0, ITK_ = 0;         // the indexer's head dim, heads and top-k
+    bool idx_on_ = false;                   // the indexer's weights are present (G9_NM_IDX=0: off, dense to n_ctx)
     int HQR_ = 0, HR_ = 0;                  // the q heads / ssm groups one rank runs
     int NG_ = 1, nside_ = 0;                // cards a side, sides
     bool paired_ = false;                   // a side is a pair: the row split

@@ -707,6 +707,328 @@ __global__ void __launch_bounds__(256) k_nm_attn(const float * __restrict__ q, c
     }
 }
 
+// ---------------------------------------------------------------- lightning indexer (context past idx_topk)
+// llama.cpp's NemoChonk indexer (src/models/nemochonk.cpp build_indexer_mask, ggml_lightning_indexer): per attention
+// layer k_i = LayerNorm(W_k x_i) is cached a token a row (f16); a query at position p attends to the top idx_topk of
+// its p + 1 keys by score = sum_h w[h] * relu(q_h . k_i), q = W_q_b LayerNorm(x), w = W_proj x (upstream scales w by
+// 1/sqrt(idx_dim * idx_heads): a positive constant, the ranking is the same). While p + 1 <= idx_topk the selection
+// is every key and the dense kernels run, unchanged.
+static constexpr int NM_ID = 128, NM_IH = 4;
+
+// the indexer key's LayerNorm (a row of NM_ID) and its f16 store into the cache: 32 lanes, 4 dims a lane
+static __device__ __forceinline__ void nm_idx_kln_body(const float * __restrict__ x, const float * __restrict__ w,
+                                                      const float * __restrict__ b, __half * __restrict__ dst, float eps, int lane) {
+    float v[4], s = 0.0f, s2 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = lane + j * 32;
+        v[j] = x[d];
+        s += v[j]; s2 += v[j] * v[j];
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) { s += __shfl_xor(s, o, 32); s2 += __shfl_xor(s2, o, 32); }
+    const float mean = s * (1.0f / NM_ID), var = fmaxf(s2 * (1.0f / NM_ID) - mean * mean, 0.0f), rstd = rsqrtf(var + eps);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = lane + j * 32;
+        dst[d] = __float2half((v[j] - mean) * rstd * w[d] + b[d]);
+    }
+}
+// a chunk's rows: grid P, 32 threads
+__global__ void __launch_bounds__(32) k_nm_idx_kln(const float * __restrict__ kraw, const float * __restrict__ w,
+                                                  const float * __restrict__ b, __half * __restrict__ kc, int pos0, float eps) {
+    nm_idx_kln_body(kraw + (size_t) blockIdx.x * NM_ID, w, b, kc + (size_t) (pos0 + blockIdx.x) * NM_ID, eps, threadIdx.x);
+}
+// a decode token: its row is the step's position (a recorded graph reads it on the card)
+__global__ void __launch_bounds__(32) k_nm_idx_kln1(const float * __restrict__ kraw, const float * __restrict__ w,
+                                                   const float * __restrict__ b, __half * __restrict__ kc, float eps) {
+    __shared__ int sh[1];
+    const int p = nm_step_1(g_nm_step.pos, sh);
+    nm_idx_kln_body(kraw, w, b, kc + (size_t) p * NM_ID, eps, threadIdx.x);
+}
+
+// the indexer query's LayerNorm over the other norm's width (embd, a multiple of 1024): grid rows, 256 threads
+__global__ void __launch_bounds__(256) k_nm_idx_qln(const float * __restrict__ x, int64_t xs, const float * __restrict__ w,
+                                                   const float * __restrict__ b, float * __restrict__ out, int64_t os, int n, float eps) {
+    __shared__ float sh[4];
+    const int r = blockIdx.x, t = threadIdx.x;
+    const float * xr = x + (size_t) r * xs;
+    float * o = out + (size_t) r * os;
+    float s = 0.0f, s2 = 0.0f;
+    for (int i = t; i < n; i += 256) { const float v = xr[i]; s += v; s2 += v * v; }
+    s = nm_sum(s, sh);
+    s2 = nm_sum(s2, sh);
+    const float mean = s / n, var = fmaxf(s2 / n - mean * mean, 0.0f), rstd = rsqrtf(var + eps);
+    for (int i = t; i < n; i += 256) o[i] = (xr[i] - mean) * rstd * w[i] + b[i];
+}
+
+// scores of one query against its p + 1 keys: a thread a key (16-byte loads), the NM_IH heads accumulated in
+// registers, q in LDS. nk = 0: the step's position + 1 (a recorded graph); grid ceil((n_ctx + 1) / 256)
+template <bool STEP>
+__global__ void __launch_bounds__(256) k_nm_idx_score1(const float * __restrict__ qv, const float * __restrict__ wv,
+        const __half * __restrict__ kc, float * __restrict__ sc, int nk) {
+    __shared__ float lq[NM_IH * NM_ID];
+    for (int i = threadIdx.x; i < NM_IH * NM_ID; i += 256) lq[i] = qv[i];
+    int n;
+    if (STEP) {
+        __shared__ int sh[1];
+        n = nm_step_1(g_nm_step.pos, sh) + 1;
+    } else {
+        n = nk;
+    }
+    __syncthreads();
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const __half * kr = kc + (size_t) i * NM_ID;
+    float acc[NM_IH];
+#pragma unroll
+    for (int h = 0; h < NM_IH; ++h) acc[h] = 0.0f;
+#pragma unroll
+    for (int d = 0; d < NM_ID; d += 8) {
+        const uint4 kv = *(const uint4 *) (kr + d);
+        const __half2 * h2 = (const __half2 *) &kv;
+        float kf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(h2[j]); kf[2 * j] = f.x; kf[2 * j + 1] = f.y; }
+#pragma unroll
+        for (int h = 0; h < NM_IH; ++h) {
+            const float4 qa = *(const float4 *) (lq + h * NM_ID + d), qb = *(const float4 *) (lq + h * NM_ID + d + 4);
+            acc[h] = fmaf(qa.x, kf[0], acc[h]); acc[h] = fmaf(qa.y, kf[1], acc[h]);
+            acc[h] = fmaf(qa.z, kf[2], acc[h]); acc[h] = fmaf(qa.w, kf[3], acc[h]);
+            acc[h] = fmaf(qb.x, kf[4], acc[h]); acc[h] = fmaf(qb.y, kf[5], acc[h]);
+            acc[h] = fmaf(qb.z, kf[6], acc[h]); acc[h] = fmaf(qb.w, kf[7], acc[h]);
+        }
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < NM_IH; ++h) s += wv[h] * fmaxf(acc[h], 0.0f);
+    sc[i] = s;
+}
+
+// scores of nq queries (positions qbase .. qbase + nq - 1) against keys 0 .. nk - 1: sc[q][i] (ldsc a row) is
+// sum_h w[q][h] relu(qv[q][h] . k_i) for i <= qbase + q, -INFINITY past it. Grid (ceil(nk / 64), ceil(nq / 32)),
+// 256 threads: a thread 2 queries x 4 keys, NM_ID dims in 4 stages through LDS (q 16 KB, k 4 KB).
+__global__ void __launch_bounds__(256) k_nm_idx_score(const float * __restrict__ qv, const float * __restrict__ wv,
+        const __half * __restrict__ kc, float * __restrict__ sc, int64_t ldsc, int nq, int nk, int qbase) {
+    __shared__ float qs[32][NM_IH][32];
+    __shared__ __half ks[64][32];
+    const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
+    const int i0 = blockIdx.x * 64, q0 = blockIdx.y * 32;
+    float acc[2][4][NM_IH];
+#pragma unroll
+    for (int a = 0; a < 2; ++a)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int h = 0; h < NM_IH; ++h) acc[a][j][h] = 0.0f;
+    for (int d0 = 0; d0 < NM_ID; d0 += 32) {
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {   // the q tile: 1024 float4 slots, 4 a thread
+            const int f = (r * 256 + threadIdx.x) * 4;
+            const int d = f & 31, qh = f >> 5, q = qh / NM_IH, h = qh % NM_IH;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (q0 + q < nq) v = *(const float4 *) (qv + (size_t) (q0 + q) * (NM_IH * NM_ID) + h * NM_ID + d0 + d);
+            *(float4 *) &qs[q][h][d] = v;
+        }
+        {   // the key tile: 64 keys x 32 halves, a thread a uint4
+            const int key = threadIdx.x >> 2, d8 = (threadIdx.x & 3) * 8;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (i0 + key < nk) v = *(const uint4 *) (kc + (size_t) (i0 + key) * NM_ID + d0 + d8);
+            *(uint4 *) &ks[key][d8] = v;
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int dp = 0; dp < 32; dp += 2) {
+            float2 kk[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) kk[j] = __half22float2(*(const __half2 *) &ks[tx * 4 + j][dp]);
+#pragma unroll
+            for (int a = 0; a < 2; ++a)
+#pragma unroll
+                for (int h = 0; h < NM_IH; ++h) {
+                    const float2 qq = *(const float2 *) &qs[ty * 2 + a][h][dp];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) acc[a][j][h] = fmaf(qq.x, kk[j].x, fmaf(qq.y, kk[j].y, acc[a][j][h]));
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        const int q = q0 + ty * 2 + a;
+        if (q >= nq) continue;
+        const int pos = qbase + q;
+        float wh[NM_IH];
+#pragma unroll
+        for (int h = 0; h < NM_IH; ++h) wh[h] = wv[(size_t) q * NM_IH + h];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int key = i0 + tx * 4 + j;
+            if (key >= nk) continue;
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < NM_IH; ++h) s += wh[h] * fmaxf(acc[a][j][h], 0.0f);
+            sc[(size_t) q * ldsc + key] = key <= pos ? s : -INFINITY;
+        }
+    }
+}
+
+// order-preserving map of a float to uint32 (-INFINITY smallest); the radix select's keys
+static __device__ __forceinline__ uint32_t nm_idx_key(float x) {
+    const uint32_t u = __float_as_uint(x);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+// exclusive prefix count of f over the block (1024 threads, 16 waves of 64); *tot: the block's count
+static __device__ __forceinline__ int nm_idx_scan(bool f, int * wsum, int * tot) {
+    const int t = threadIdx.x, lane = t & 63, w = t >> 6;
+    const unsigned long long b = __ballot(f);
+    const int below = __popcll(b & ((1ull << lane) - 1ull));
+    __syncthreads();
+    if (lane == 0) wsum[w] = __popcll(b);
+    __syncthreads();
+    int off = 0, all = 0;
+    for (int i = 0; i < 16; ++i) { const int v = wsum[i]; off += i < w ? v : 0; all += v; }
+    *tot = all;
+    return off + below;
+}
+
+// the ITK largest scores of a query (blockIdx.x = query, 1024 threads): the ITK-th largest by a 3-pass radix select
+// on nm_idx_key, then the picks in key order: every score above it and the highest-id ties. out[0 .. ITK-1]: the
+// key ids ascending; out[ITK]: the count. nk = 0: the step's position + 1, qbase = the position (a recorded graph)
+template <bool STEP>
+__global__ void __launch_bounds__(1024) k_nm_idx_topk(const float * __restrict__ sc, int64_t ldsc, int * __restrict__ sel,
+                                                      int ldsel, int ITK, int nq, int nk, int qbase) {
+    __shared__ int hist[2048], wsum[16], sh_d, sh_above;
+    const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
+    int nv, pos;
+    if (STEP) {
+        __shared__ int sh[1];
+        pos = nm_step_1(g_nm_step.pos, sh);
+        nv = pos + 1;
+    } else {
+        pos = qbase + q;
+        nv = min(pos + 1, nk);
+    }
+    const float * row = sc + (size_t) q * ldsc;
+    int * out = sel + (size_t) q * ldsel;
+    if (nv <= ITK) {
+        for (int j = t; j < nv; j += 1024) out[j] = j;
+        if (t == 0) out[ITK] = nv;
+        return;
+    }
+    uint32_t prefix = 0, mask = 0;
+    int need = ITK, neq = 0;
+    for (int ps = 0; ps < 3; ++ps) {
+        const int sh = ps == 0 ? 21 : ps == 1 ? 10 : 0, nb = ps == 2 ? 1024 : 2048, per = nb / 1024;
+        for (int i = t; i < 2048; i += 1024) hist[i] = 0;
+        __syncthreads();
+        for (int j = t; j < nv; j += 1024) {
+            const uint32_t u = nm_idx_key(row[j]);
+            if ((u & mask) == prefix) atomicAdd(&hist[(u >> sh) & (nb - 1)], 1);
+        }
+        __syncthreads();
+        int L = 0;
+        for (int i = 0; i < per; ++i) L += hist[nb - per * (t + 1) + i];
+        int x = L;
+#pragma unroll
+        for (int o = 1; o < 64; o <<= 1) { const int y = __shfl_up(x, o, 64); if (lane >= o) x += y; }
+        if (lane == 63) wsum[w] = x;
+        __syncthreads();
+        int off = 0;
+        for (int i = 0; i < w; ++i) off += wsum[i];
+        const int pin = x + off, pex = pin - L;
+        if (pex < need && need <= pin) {
+            int c = pex;
+            for (int b = nb - per * t - 1; b >= nb - per * (t + 1); --b) {
+                if (c + hist[b] >= need) { sh_d = b; sh_above = c; break; }
+                c += hist[b];
+            }
+        }
+        __syncthreads();
+        const int d = sh_d;
+        need -= sh_above;
+        neq = hist[d];
+        prefix |= (uint32_t) d << sh;
+        mask |= (uint32_t) (nb - 1) << sh;
+        __syncthreads();
+    }
+    int base = 0, ebase = 0;
+    for (int j0 = 0; j0 < nv; j0 += 1024) {
+        const int j = j0 + t;
+        bool gt = false, eq = false;
+        if (j < nv) { const uint32_t u = nm_idx_key(row[j]); gt = u > prefix; eq = u == prefix; }
+        int teq, ttk;
+        const int xe = nm_idx_scan(eq, wsum, &teq);
+        const bool take = gt || (eq && ebase + xe >= neq - need);
+        const int xt = nm_idx_scan(take, wsum, &ttk);
+        if (take) out[base + xt] = j;
+        base += ttk; ebase += teq;
+    }
+    if (t == 0) out[ITK] = ITK;
+}
+
+// a decode token's k / v into the cache (the selected attention reads them from there)
+__global__ void k_nm_kv_store1(const float * __restrict__ kd, const float * __restrict__ vd, __half * __restrict__ kc,
+                               __half * __restrict__ vc, int HD) {
+    __shared__ int sh[1];
+    const int p = nm_step_1(g_nm_step.pos, sh);
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        kc[(size_t) p * HD + d] = __float2half(kd[d]);
+        vc[(size_t) p * HD + d] = __float2half(vd[d]);
+    }
+}
+
+// attention over a query's selected keys (sel[0 .. nsel-1], ascending): grid (HQR_ / 8, nq), 256 threads = 8 groups of
+// 32 lanes, a group a head; a lane 8 of the HD = 256 dims. Online softmax as k_nm_attn's groups, one key list a query;
+// the head's q8_1 written in the same launch. (Each group covers all the keys: no cross-group merge.)
+__global__ void __launch_bounds__(256) k_nm_attn_sel(const float * __restrict__ q, const __half * __restrict__ kc,
+        const __half * __restrict__ vc, const int * __restrict__ sel, int64_t ldsel, int nsel, float * __restrict__ out,
+        nm_q8_1 * __restrict__ outq, int HD, float scale, int64_t qs, int64_t os, int64_t oqs) {
+    __shared__ float so[8][256];
+    const int g = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = blockIdx.x * 8 + g, qrow = blockIdx.y;
+    const float * qp = q + (size_t) qrow * qs + (size_t) h * HD;
+    float qv[8], acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { qv[j] = qp[lane * 8 + j]; acc[j] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    const int * sl = sel + (size_t) qrow * ldsel;
+    for (int c = 0; c < nsel; ++c) {
+        const int pk = sl[c];
+        union { uint4 u; __half2 h2[4]; } kk, vv;
+        kk.u = *(const uint4 *) (kc + (size_t) pk * HD + lane * 8);
+        float sp = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(kk.h2[j]); sp += qv[2 * j] * f.x + qv[2 * j + 1] * f.y; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor(sp, o, 32);
+        const float sc = sp * scale;
+        const float mn = fmaxf(m, sc);
+        const float corr = expf(m - mn), ex = expf(sc - mn);
+        vv.u = *(const uint4 *) (vc + (size_t) pk * HD + lane * 8);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(vv.h2[j]);
+            acc[2 * j] = acc[2 * j] * corr + ex * f.x;
+            acc[2 * j + 1] = acc[2 * j + 1] * corr + ex * f.y;
+        }
+        l = l * corr + ex;
+        m = mn;
+    }
+    float * o = out + (size_t) qrow * os + (size_t) h * HD;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { const float v = acc[j] / l; so[g][lane * 8 + j] = v; o[lane * 8 + j] = v; }
+    if (outq) {
+        nm_q8_1 * oq = outq + (size_t) qrow * oqs;
+        __syncwarp();
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {   // the head's 8 q8_1 blocks, a lane a value (the group's 32 lanes)
+            const int i = c * 32 + lane;
+            nm_q8_store(so[g][i], (int64_t) h * HD + i, oq);
+        }
+    }
+}
+
 // the chunk's streams: streams[t][s][i] = e[t][i] (k_nm_init with blockIdx.y the token)
 __global__ void k_nm_init_n(const float * __restrict__ e, float * __restrict__ st, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, tk = blockIdx.y;
@@ -878,11 +1200,11 @@ static bool nm_attnp() { static const bool v = nm_env("G9_NM_ATTNP", 1) != 0; re
 enum NmTag { NM_READ, NM_HOP, NM_MIXER, NM_WRITE, NM_FFN, NM_HEAD, NM_INIT,
              NM_PF_RD, NM_PF_MIX, NM_PF_ATTN, NM_PF_PACK, NM_PF_GDP, NM_PF_OUT, NM_PF_SH, NM_PF_RT, NM_PF_UP, NM_PF_DN,
              NM_PF_SUM, NM_PF_LU, NM_PF_WR, NM_PF_HEAD, NM_PF_HOP, NM_PF_INIT, NM_PF_XS, NM_PF_KVS, NM_PF_Q8,
-             NM_PF_CONVK, NM_PF_L2N, NM_PF_AB, NM_PF_GATE, NM_NTAG };
+             NM_PF_CONVK, NM_PF_L2N, NM_PF_AB, NM_PF_GATE, NM_PF_IDX, NM_NTAG };
 static const char * const nm_tag_name[NM_NTAG] = {"read", "hop", "mixer", "write", "ffn", "head", "init",
     "pf.rd", "pf.mix", "pf.attn", "pf.pack", "pf.gdp", "pf.out", "pf.sh", "pf.rt", "pf.up", "pf.dn",
     "pf.sum", "pf.lu", "pf.wr", "pf.head", "pf.hop", "pf.init", "pf.xsum", "pf.kvs", "pf.q8",
-    "pf.convk", "pf.l2n", "pf.ab", "pf.gate"};
+    "pf.convk", "pf.l2n", "pf.ab", "pf.gate", "pf.idx"};
 struct NmProf {
     std::vector<hipEvent_t> ev;   // pool, created once
     std::vector<int> tag, dev;
@@ -2285,12 +2607,17 @@ __global__ void __launch_bounds__(256) k_nm_rbf16(const uint8_t * __restrict__ s
 static std::vector<DevBuf *> nm_live_regs(NmLive & v) {
     return {&v.streams_, &v.xa_, &v.xb_, &v.aq8_, &v.bq8_, &v.out_, &v.qk_, &v.ao_, &v.ao8_, &v.kd_, &v.vd_, &v.qkv_, &v.galpha_, &v.gbeta_, &v.gg_,
             &v.gdp_, &v.gdp8_, &v.mid_, &v.mid8_, &v.sh_, &v.part_, &v.ou2_, &v.bar_, &v.lat_, &v.lat8_, &v.up10_, &v.up10_8_, &v.dn10_, &v.glat_,
-            &v.moe_logits_, &v.moe_ids_, &v.moe_w_, &v.embd_d_, &v.xf_, &v.xf8_, &v.logits_, &v.tkv_, &v.tki_};
+            &v.moe_logits_, &v.moe_ids_, &v.moe_w_, &v.embd_d_, &v.xf_, &v.xf8_, &v.logits_, &v.tkv_, &v.tki_,
+            &v.idxk1_, &v.idxqn_, &v.idxqn8_, &v.idxq_, &v.idxw_, &v.idxs_, &v.idxsel_};
 }
 
 static thread_local NmLive * nm_tl_live = nullptr;   // this thread's slot
 
 NmLive & Nemochonk::LV() const { return *nm_tl_live; }
+
+// a server thread (an HTTP request thread) has not run a pass yet: its live pointer is unset, and a caller syncing the
+// model's stream before the first prefill needs a valid one (the first slot's)
+hipStream_t Nemochonk::stream() const { return nm_tl_live ? nm_tl_live->st_ : live_[0].st_; }
 
 void Nemochonk::set_live(int si) {
     if (nm_tl_live == &live_[si]) return;
@@ -2375,6 +2702,11 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
     if (HD_ != 256) throw std::runtime_error("nemochonk: head_dim " + std::to_string(HD_) + " (the attention kernel is for 256)");
     HR_ = G_ / NG_; HQR_ = Hq_ / NG_;
     if (G_ % NG_ || Hq_ % NG_) throw std::runtime_error("nemochonk: the hybrid needs an even head / group count");
+    ID_ = c_.idx_dim; IH_ = c_.idx_heads; ITK_ = c_.idx_topk;
+    // the lightning indexer runs when the context can pass its selection width; at or below idx_topk the selection is
+    // every key and the dense kernels are the whole path (bit for bit)
+    idx_on_ = ITK_ > 0 && ID_ == NM_ID && IH_ == NM_IH && o_.n_ctx > ITK_ && (!getenv("G9_NM_IDX") || atoi(getenv("G9_NM_IDX")) != 0) &&
+              !getenv("G9_NM_NOIDX");
     if (paired_) {
         comms_.reserve(nside_);
         for (int s = 0; s < nside_; ++s) {
@@ -2405,6 +2737,18 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
                      },
                      true, sl, r);
         }
+    if (idx_on_) {   // the indexer's tensors on every attention layer, else the context stays dense-limited
+        for (int il = 0; il < c_.n_layer && idx_on_; ++il) {
+            if (c_.is_recr[il]) continue;
+            const Weights & w = slots_[slot_of(side_of_layer(il), 0)].w;
+            const std::string bp = "blk." + std::to_string(il) + ".indexer.";
+            if (!w.find_mat(bp + "attn_k.weight") || !w.find_mat(bp + "attn_q_b.weight") || !w.find_mat(bp + "proj.weight") ||
+                !w.find_vec(bp + "k_norm.weight") || !w.find_vec(bp + "q_norm.weight")) {
+                fprintf(stderr, "nm: layer %d has no indexer tensors: attention stays dense (context <= %d)\n", il, ITK_);
+                idx_on_ = false;
+            }
+        }
+    }
     // the scratch: a slot's live state, its own stream, pinned stage and buffers on its card
     G9_CK(hipSetDevice(slots_[0].dev));
     {
@@ -2424,7 +2768,11 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             (int64_t) std::max(c_.n_expert, 1) * 4, (int64_t) std::max(NZ, 1) * 4, (int64_t) std::max(NZ, 1) * 4,
             (int64_t) E * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) (c_.n_vocab / NG_ + 64) * 4,
             (int64_t) ((c_.n_vocab / NG_ + 4095) / 4096 + 1) * 64 * 4,
-            (int64_t) ((c_.n_vocab / NG_ + 4095) / 4096 + 1) * 64 * 4};   // the top-K candidates: values, ids
+            (int64_t) ((c_.n_vocab / NG_ + 4095) / 4096 + 1) * 64 * 4,   // the top-K candidates: values, ids
+            // the indexer (NM_ID x NM_IH): the token's key, the normed query input and its q8_1, the query, the head
+            // weights, the scores against n_ctx + 1 keys, the picks (NM_ITK + 1 ints a query)
+            (int64_t) NM_ID * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) NM_IH * NM_ID * 4, 64,
+            (int64_t) (o_.n_ctx + 1) * 4, (int64_t) (c_.idx_topk + 1) * 4};
         live_.resize(slots_.size());
         for (int si = 0; si < (int) slots_.size(); ++si) {
             NmSlot & T = slots_[si];
@@ -2447,11 +2795,34 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
         xbase_.assign((size_t) nside_, 0);
         G9_CK(hipSetDevice(slots_[0].dev));
     }
+    {   // the context's KV and indexer keys against the cards' free VRAM: say what fits before the allocator fails
+        const size_t kvr = (size_t) o_.n_ctx + 1536, per = (size_t) HD_ * 4 + (idx_on_ ? (size_t) NM_ID * 2 : 0);
+        const size_t margin = 768ull << 20;   // the chunk's scratch (NmPf) on top of the live buffers
+        for (int s = 0; s < nside_; ++s) {
+            int na = 0;
+            for (int il = 0; il < c_.n_layer; ++il) if (side_of_layer(il) == s && !c_.is_recr[il]) ++na;
+            if (!na) continue;
+            const int dev = slots_[slot_of(s, 0)].dev;
+            G9_CK(hipSetDevice(dev));
+            size_t fr = 0, tot = 0;
+            G9_CK(hipMemGetInfo(&fr, &tot));
+            const size_t need = kvr * per * (size_t) na;
+            if (need + margin > fr) {
+                const size_t room = fr > margin ? fr - margin : 0;
+                const long long fit = (long long) (room / (per * (size_t) na)) - 1536;
+                throw std::runtime_error("nemochonk: --ctx " + std::to_string(o_.n_ctx) + " needs " + std::to_string(need >> 20) +
+                                         " MB of KV + indexer keys a card (card " + std::to_string(dev) + " has " +
+                                         std::to_string(fr >> 20) + " MB free): this split fits about " + std::to_string(std::max(fit, 0ll)) +
+                                         " tokens");
+            }
+        }
+    }
     // the per-layer state and the GDP vectors (its half of them under the hybrid)
     for (int si = 0; si < (int) slots_.size(); ++si) {
         NmSlot & T = slots_[si];
         G9_CK(hipSetDevice(T.dev));
         T.kvk.resize(c_.n_layer); T.kvv.resize(c_.n_layer); T.ssm.resize(c_.n_layer); T.convs.resize(c_.n_layer);
+        T.idxk.resize(c_.n_layer);
         T.rt.resize(c_.n_layer);
         T.gv.resize((size_t) c_.n_layer * 6);
         if (nm_fts_on()) T.tsb.alloc((size_t) c_.n_layer * 64 * 28 * 8);   // G16: k_nm_ffn phase ticks
@@ -2471,9 +2842,11 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
                 const size_t kvr = (size_t) o_.n_ctx + 1536;   // G1: the padded key tile reads past the context
                 T.kvk[il].alloc(kvr * (size_t) HD_ * 2);
                 T.kvv[il].alloc(kvr * (size_t) HD_ * 2);
+                if (idx_on_) T.idxk[il].alloc(kvr * (size_t) NM_ID * 2);
                 const hipStream_t st = live_[slot_of(T.side, T.rank)].st_;
                 G9_CK(hipMemsetAsync(T.kvk[il].p, 0, T.kvk[il].n, st));
                 G9_CK(hipMemsetAsync(T.kvv[il].p, 0, T.kvv[il].n, st));
+                if (T.idxk[il].p) G9_CK(hipMemsetAsync(T.idxk[il].p, 0, T.idxk[il].n, st));
                 continue;
             }
             T.ssm[il].alloc((size_t) HR_ * 64 * DL_ * 4);
@@ -2574,7 +2947,9 @@ Nemochonk::~Nemochonk() {
         if (v.pin_) (void) hipHostFree(v.pin_);
         if (v.pin_ev_) (void) hipEventDestroy(v.pin_ev_);
         if (v.st_) (void) hipStreamDestroy(v.st_);
-        for (size_t il = 0; il < T.kvk.size(); ++il) { T.kvk[il].release(); T.kvv[il].release(); T.ssm[il].release(); T.convs[il].release(); }
+        for (size_t il = 0; il < T.kvk.size(); ++il) {
+            T.kvk[il].release(); T.kvv[il].release(); T.ssm[il].release(); T.convs[il].release(); T.idxk[il].release();
+        }
         for (auto & b : T.rt) b.release();
         T.tsb.release();
         for (auto & b : T.gv) b.release();
@@ -2585,6 +2960,27 @@ Nemochonk::~Nemochonk() {
 }
 
 // ------------------------------------------------------------------ the pass
+
+// the recurrent state of a sequence: every card's GDP layers' ssm and conv state (CheckpointStore; a prefix reuse
+// restores it and re-reads the tokens past it). The attention KV and the indexer keys are rows by position: those below
+// the restored prefix are the same tokens' rows and need no copy.
+std::vector<StateRegion> Nemochonk::state_regions() {
+    std::vector<StateRegion> r;
+    for (int si = 0; si < (int) slots_.size(); ++si) {
+        const NmSlot & T = slots_[si];
+        for (int il = 0; il < c_.n_layer; ++il) {
+            if (!c_.is_recr[il] || side_of_layer(il) != T.side) continue;
+            if (T.ssm[il].p) r.push_back({T.ssm[il].p, T.ssm[il].n, live_[si].st_});
+            if (T.convs[il].p) r.push_back({T.convs[il].p, T.convs[il].n, live_[si].st_});
+        }
+    }
+    return r;
+}
+
+void Nemochonk::set_n_past(int n) {
+    if (n < 0 || n > o_.n_ctx) throw std::runtime_error("nemochonk: set_n_past " + std::to_string(n) + " outside 0 .. " + std::to_string(o_.n_ctx));
+    n_past_ = n;
+}
 
 void Nemochonk::reset() {
     G9_CK(hipDeviceSynchronize());
@@ -2685,6 +3081,92 @@ void Nemochonk::write_hc(int il, const char * mix, const char * wr, const float 
     k_nm_write<<<dim3((E_ + 255) / 256, 1), 256, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, mix), V(il, wr), upd, upd2, E_, E_);
 }
 
+// ---- lightning indexer: the query / key preparation (both paths) and the selected attention of a chunk
+void Nemochonk::nm_idx_dec(int il) {
+    mv(il, "indexer.attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().idxk1_.as<float>());
+    k_nm_idx_kln1<<<1, 32, 0, LV().st_>>>(LV().idxk1_.as<float>(), V(il, "indexer.k_norm.weight"), V(il, "indexer.k_norm.bias"),
+                                          S().idxk[il].as<__half>(), c_.ln_eps);
+    k_nm_idx_qln<<<1, 256, 0, LV().st_>>>(LV().xa_.as<float>(), E_, V(il, "indexer.q_norm.weight"), V(il, "indexer.q_norm.bias"),
+                                         LV().idxqn_.as<float>(), E_, E_, c_.ln_eps);
+    quantize_q8_1(LV().idxqn_.as<float>(), LV().idxqn8_.p, E_, 1, LV().st_);
+    mv(il, "indexer.attn_q_b.weight", LV().idxqn_.as<float>(), LV().idxqn8_.p, LV().idxq_.as<float>());
+    mv(il, "indexer.proj.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().idxw_.as<float>());
+}
+
+void Nemochonk::nm_idx_pf(int il, int P) {
+    NmPf & pf = PF();
+    const int64_t E = E_;
+    mv_pf(il, "indexer.attn_k.weight", pf.xa_.as<float>(), pf.aq8_.p, pf.idxkraw_.as<float>(), NM_ID, P, false);
+    k_nm_idx_kln<<<P, 32, 0, LV().st_>>>(pf.idxkraw_.as<float>(), V(il, "indexer.k_norm.weight"), V(il, "indexer.k_norm.bias"),
+                                         S().idxk[il].as<__half>(), pf_pos0_, c_.ln_eps);
+    k_nm_idx_qln<<<P, 256, 0, LV().st_>>>(pf.xa_.as<float>(), E, V(il, "indexer.q_norm.weight"), V(il, "indexer.q_norm.bias"),
+                                         pf.idxqn_.as<float>(), E, (int) E, c_.ln_eps);
+    quantize_q8_1(pf.idxqn_.as<float>(), pf.idxqn8_.p, E, P, LV().st_);
+    mv_pf(il, "indexer.attn_q_b.weight", pf.idxqn_.as<float>(), pf.idxqn8_.p, pf.idxq_.as<float>(), NM_IH * NM_ID, P, false);
+    mv_pf(il, "indexer.proj.weight", pf.xa_.as<float>(), pf.aq8_.p, pf.idxw_.as<float>(), NM_IH, P, false);
+}
+
+static void nm_dump(const char * what, const void * p, size_t bytes) {
+    char fn[256];
+    snprintf(fn, sizeof fn, "/tmp/nm_idx_%s.bin", what);
+    FILE * f = fopen(fn, "wb");
+    if (!f) return;
+    std::vector<char> h(bytes);
+    G9_CK(hipMemcpy(h.data(), p, bytes, hipMemcpyDeviceToHost));
+    fwrite(h.data(), 1, bytes, f);
+    fclose(f);
+    fprintf(stderr, "nm idx dbg: dumped %s (%zu bytes)\n", fn, bytes);
+}
+
+void Nemochonk::nm_idx_sel_pf(int il, int r0, int P) {
+    NmPf & pf = PF();
+    const int hd = HD_, qbl = (int) (q8_bytes((int64_t) HQR_ * hd) / sizeof(nm_q8_1));
+    const int nq_all = P - r0;
+    if (nq_all <= 0) return;
+    const int qbase0 = pf_pos0_ + r0;
+    for (int q0 = 0; q0 < nq_all; q0 += pf.gq_) {
+        const int nq = std::min(pf.gq_, nq_all - q0);
+        const int qb = qbase0 + q0, nkb = qb + nq;   // the keys these queries can see: 0 .. nkb - 1
+        const int ldsc = nkb;
+        const float * qv = pf.idxq_.as<float>() + (size_t) (r0 + q0) * NM_IH * NM_ID;   // the queries are a chunk a row
+        const float * wv = pf.idxw_.as<float>() + (size_t) (r0 + q0) * NM_IH;
+        if (nq >= 8)
+            k_nm_idx_score<<<dim3((unsigned) ((nkb + 63) / 64), (unsigned) ((nq + 31) / 32)), 256, 0, LV().st_>>>(
+                qv, wv, S().idxk[il].as<__half>(), pf.idxs_.as<float>(), ldsc, nq, nkb, qb);
+        else
+            for (int j = 0; j < nq; ++j)
+                k_nm_idx_score1<false><<<(unsigned) ((nkb + 255) / 256), 256, 0, LV().st_>>>(
+                    qv + (size_t) j * NM_IH * NM_ID, wv + (size_t) j * NM_IH, S().idxk[il].as<__half>(),
+                    pf.idxs_.as<float>() + (size_t) j * ldsc, nkb);
+        k_nm_idx_topk<false><<<nq, 1024, 0, LV().st_>>>(pf.idxs_.as<float>(), ldsc, pf.idxsel_.as<int>(), ITK_ + 1, ITK_, nq, nkb, qb);
+        k_nm_attn_sel<<<dim3((unsigned) (HQR_ / 8), (unsigned) nq), 256, 0, LV().st_>>>(
+            pf.qk_.as<float>() + (size_t) (r0 + q0) * HQR_ * hd, S().kvk[il].as<__half>(), S().kvv[il].as<__half>(),
+            pf.idxsel_.as<int>(), ITK_ + 1, ITK_, pf.ao_.as<float>() + (size_t) (r0 + q0) * HQR_ * hd,
+            (nm_q8_1 *) pf.ao8_.p + (size_t) (r0 + q0) * qbl, hd, c_.attn_scale, (int64_t) HQR_ * hd, (int64_t) HQR_ * hd, qbl);
+        if (const char * dbg = getenv("G9_NM_IDX_DBG"); dbg && atoi(dbg) && LV().rank_ == 0 && il == (getenv("G9_NM_IDX_IL") ? atoi(getenv("G9_NM_IDX_IL")) : 3)) {
+            static int done = 0;
+            if (!done) {
+                done = 1;
+                G9_CK(hipStreamSynchronize(LV().st_));
+                fprintf(stderr, "nm idx dbg: il %d r0 %d P %d q0 %d nq %d qb %d nkb %d ldsc %d ITK %d pos0 %d P %d\n", il, r0, P, q0, nq, qb, nkb,
+                        ldsc, ITK_, pf_pos0_, pf.P);
+                nm_dump("x", pf.xa_.p, (size_t) P * E_ * 4);
+                nm_dump("kraw", pf.idxkraw_.p, (size_t) P * NM_ID * 4);
+                nm_dump("kq", S().idxk[il].p, (size_t) (pf_pos0_ + P) * NM_ID * 2);
+                nm_dump("q", pf.idxq_.p, (size_t) P * NM_IH * NM_ID * 4);
+                nm_dump("w", pf.idxw_.p, (size_t) P * NM_IH * 4);
+                nm_dump("sc", pf.idxs_.p, (size_t) nq * ldsc * 4);
+                nm_dump("sel", pf.idxsel_.p, (size_t) nq * (ITK_ + 1) * 4);
+                nm_dump("qk", pf.qk_.p, (size_t) P * HQR_ * HD_ * 4);
+                nm_dump("kvk", S().kvk[il].p, (size_t) (pf_pos0_ + P) * HD_ * 2);
+                nm_dump("kvv", S().kvv[il].p, (size_t) (pf_pos0_ + P) * HD_ * 2);
+                nm_dump("ao", pf.ao_.p, (size_t) P * HQR_ * HD_ * 4);
+                nm_dump("ao8", pf.ao8_.p, (size_t) P * qbl * sizeof(nm_q8_1));
+            }
+        }
+    }
+}
+
 bool Nemochonk::run_attn(int il) {
     mv(il, "attn_q.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().qk_.as<float>());
     if (nm_no_mv() || !mv_q8_pair(M(il, "attn_k.weight"), LV().aq8_.p, LV().kd_.as<float>(), M(il, "attn_v.weight"), LV().aq8_.p, LV().vd_.as<float>(), LV().st_)) {
@@ -2695,8 +3177,21 @@ bool Nemochonk::run_attn(int il) {
     nm_dbg("Kcur", il, LV().kd_.as<float>(), HD_);
     nm_dbg("Vcur", il, LV().vd_.as<float>(), HD_);
     nm_tr("attn core", il);
-    k_nm_attn<<<HQR_, HD_, 0, LV().st_>>>(LV().qk_.as<float>(), LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
-                                          S().kvv[il].as<__half>(), LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, HD_, c_.attn_scale);
+    if (idx_on_) nm_idx_dec(il);
+    if (idx_on_ && n_past_ >= ITK_) {   // the selection: scores -> top idx_topk -> attention over the picks
+        const int hd = HD_, qbl = (int) (q8_bytes((int64_t) HQR_ * hd) / sizeof(nm_q8_1));
+        k_nm_kv_store1<<<1, hd, 0, LV().st_>>>(LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
+                                              S().kvv[il].as<__half>(), hd);
+        k_nm_idx_score1<true><<<(unsigned) ((o_.n_ctx + 1 + 255) / 256), 256, 0, LV().st_>>>(
+            LV().idxq_.as<float>(), LV().idxw_.as<float>(), S().idxk[il].as<__half>(), LV().idxs_.as<float>(), 0);
+        k_nm_idx_topk<true><<<1, 1024, 0, LV().st_>>>(LV().idxs_.as<float>(), o_.n_ctx + 1, LV().idxsel_.as<int>(), ITK_ + 1, ITK_, 1, 0, 0);
+        k_nm_attn_sel<<<dim3((unsigned) (HQR_ / 8), 1), 256, 0, LV().st_>>>(
+            LV().qk_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), LV().idxsel_.as<int>(), ITK_ + 1, ITK_,
+            LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, hd, c_.attn_scale, (int64_t) HQR_ * hd, (int64_t) HQR_ * hd, qbl);
+    } else {
+        k_nm_attn<<<HQR_, HD_, 0, LV().st_>>>(LV().qk_.as<float>(), LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
+                                              S().kvv[il].as<__half>(), LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, HD_, c_.attn_scale);
+    }
     nm_dbg("attn_out", il, LV().ao_.as<float>(), HQR_ * HD_);
     nm_tr("attn wo", il);
     return mv_wo_hc(il, "attn_output.weight", LV().ao_.as<float>(), LV().ao8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
@@ -3145,6 +3640,7 @@ uint64_t Nemochonk::nm_graph_key(int si, int r) const {
     uint64_t h = 1469598103934665603ull;   // the card and the kernel choices: what the recorded buffers hold
     auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
     mix((uint64_t) si); mix((uint64_t) r); mix((uint64_t) ffn_g_);
+    mix((uint64_t) (idx_on_ && n_past_ >= ITK_));   // the selection's kernels are a different graph
     mix((uintptr_t) v.streams_.p); mix((uintptr_t) v.bar_.p); mix((uintptr_t) v.logits_.p);
     return h;
 }
@@ -3176,8 +3672,9 @@ void Nemochonk::nm_run_side(int s, int r) {
 }
 
 void Nemochonk::pass(int32_t token) {
-    if (n_past_ + 1 > c_.idx_topk) throw std::runtime_error("nemochonk: position " + std::to_string(n_past_) + " is past the dense attention limit (" +
-                                                            std::to_string(c_.idx_topk) + "): the lightning indexer is not implemented");
+    if (!idx_on_ && n_past_ + 1 > c_.idx_topk)
+        throw std::runtime_error("nemochonk: position " + std::to_string(n_past_) + " is past the dense attention limit (" +
+                                 std::to_string(c_.idx_topk) + "): the lightning indexer is off or its tensors are missing");
     nm_dbg_cur = n_past_;
     nm_seq_alloc();
     // both ranks enqueue at once: rank 0 on this thread, rank 1 on a worker with its own live state
@@ -3338,7 +3835,8 @@ static void nm_pf_zero(NmPf & p, hipStream_t s) {
     DevBuf * b[] = {&p.emb, &p.streams_, &p.xa_, &p.xb_, &p.out_, &p.aq8_, &p.bq8_, &p.mid_, &p.mid8_, &p.mids_, &p.mids8_, &p.ou_,
         &p.qk_, &p.kd_, &p.vd_, &p.ao_, &p.ao8_, &p.gate_, &p.qvec_, &p.kvec_, &p.vvec_, &p.qkv_, &p.galpha_, &p.gbeta_, &p.gg_,
         &p.gdp_, &p.gdp8_, &p.lat_, &p.lat8_, &p.lat8r_, &p.up10_, &p.up10_8_, &p.dn10_, &p.glat_, &p.moe_logits_, &p.moe_ids_,
-        &p.moe_w_, &p.logits_, &p.it_, &p.slots_, &p.map_};
+        &p.moe_w_, &p.logits_, &p.it_, &p.slots_, &p.map_,
+        &p.idxkraw_, &p.idxqn_, &p.idxqn8_, &p.idxq_, &p.idxw_, &p.idxs_, &p.idxsel_};
     for (DevBuf * x : b) if (x->p) G9_CK(hipMemsetAsync(x->p, 0, x->n, s));
 }
 
@@ -3394,6 +3892,18 @@ void Nemochonk::nm_pf_alloc(int si, int P) {
     p.glat_.alloc((size_t) P * (NE + L) * 4);   // [P][NE] the router's logits, then [P][L] the latent (a row L apart)
     p.moe_logits_.alloc((size_t) P * NE * 4); p.moe_ids_.alloc((size_t) P * NZ * 4); p.moe_w_.alloc((size_t) P * NZ * 4);
     p.logits_.alloc((size_t) NM_HEAD_BLK * (c_.n_vocab / NG_) * 4);   // the head: a block of tokens' logit rows
+    if (idx_on_) {   // the indexer: the chunk's keys / queries, the score tile (gq_ queries x the keys they can see)
+        p.idxkraw_.alloc((size_t) P * NM_ID * 4);
+        p.idxqn_.alloc((size_t) P * E * 4); p.idxqn8_.alloc((size_t) P * qb(E));
+        p.idxq_.alloc((size_t) P * NM_IH * NM_ID * 4); p.idxw_.alloc((size_t) P * NM_IH * 4);
+        const int64_t nkv = (int64_t) o_.n_ctx + P;
+        const int gq = (int) std::max<int64_t>(1, std::min<int64_t>(64, (4ll << 20) / std::max<int64_t>(nkv, 1)));
+        p.idxs_.alloc((size_t) gq * nkv * 4);
+        p.idxsel_.alloc((size_t) gq * (ITK_ + 1) * 4);
+        p.gq_ = gq;
+    } else {
+        p.gq_ = 1;
+    }
     const unsigned hp = hipHostMallocDefault;
     if (p.hostP < P) {   // the pinned staging a chunk's size (a later, bigger one reallocates)
         if (p.xfer) G9_CK(hipHostFree(p.xfer));
@@ -3506,6 +4016,11 @@ bool Nemochonk::run_attn_pf(int il, int P) {
     nm_dbg("Kcur", il, pf.kd_.as<float>(), hd);
     nm_dbg("Vcur", il, pf.vd_.as<float>(), hd);
     const int qbl = (int) (q8_bytes((int64_t) HQR_ * hd) / sizeof(nm_q8_1));
+    if (idx_on_) nm_idx_pf(il, P);   // the indexer's keys (rows pos0 ..) and queries for the whole chunk
+    // the rows whose query sees <= idx_topk keys take the dense kernels: all of them below the selection width
+    // (G9_NM_PF_DENSE=1: every row dense -- an A/B of the selection against the dense attention past idx_topk)
+    static const bool pf_dense = getenv("G9_NM_PF_DENSE") && atoi(getenv("G9_NM_PF_DENSE")) != 0;
+    const int nd = (idx_on_ && !pf_dense) ? std::max(0, std::min(P, ITK_ - pf_pos0_)) : P;
     nm_prof_mark(NM_PF_KVS, LV().st_);
     if (nm_attnp() && PF().gemm) {
         // Qwen4's prefill attention (Gemm::attn): the chunk's keys and values into the cache first (every query row reads
@@ -3514,28 +4029,33 @@ bool Nemochonk::run_attn_pf(int il, int P) {
         k_nm_kv_store_p<<<dim3((hd + 255) / 256, P), 256, 0, LV().st_>>>(pf.kd_.as<float>(), pf.vd_.as<float>(), S().kvk[il].as<__half>(),
                                                                         S().kvv[il].as<__half>(), hd, pf_pos0_, hd);
         nm_prof_mark(NM_PF_ATTN, LV().st_);
-        {
+        if (nd > 0) {
             const auto t0 = std::chrono::steady_clock::now();
-            PF().gemm->attn(pf.qk_.as<float>(), S().kvk[il].p, S().kvv[il].p, nullptr, pf.ao_.as<float>(), ng, pf_pos0_, HQR_, 1, hd,
+            PF().gemm->attn(pf.qk_.as<float>(), S().kvk[il].p, S().kvv[il].p, nullptr, pf.ao_.as<float>(), nd, pf_pos0_, HQR_, 1, hd,
                             c_.attn_scale, ng);
             pf.pfa_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ++pf.pfa_n;
+            quantize_q8_1(pf.ao_.as<float>(), pf.ao8_.p, (int64_t) HQR_ * hd, nd, LV().st_);
         }
+        nm_prof_mark(NM_PF_IDX, LV().st_);
+        if (P > nd) nm_idx_sel_pf(il, nd, P);
         nm_prof_mark(NM_PF_Q8, LV().st_);
-        quantize_q8_1(pf.ao_.as<float>(), pf.ao8_.p, (int64_t) HQR_ * hd, P, LV().st_);
     } else if (nm_attnp()) {
         k_nm_kv_store_p<<<dim3((hd + 255) / 256, P), 256, 0, LV().st_>>>(pf.kd_.as<float>(), pf.vd_.as<float>(), S().kvk[il].as<__half>(),
                                                                         S().kvv[il].as<__half>(), hd, pf_pos0_, hd);
         nm_prof_mark(NM_PF_ATTN, LV().st_);
-        k_nm_attn_p<<<dim3(HQR_, P), hd, 0, LV().st_>>>(pf.qk_.as<float>(), (const __half *) S().kvk[il].as<__half>(),
-                                                       (const __half *) S().kvv[il].as<__half>(), pf.ao_.as<float>(), (nm_q8_1 *) pf.ao8_.p, hd,
-                                                       c_.attn_scale, pf_pos0_, HQR_ * hd, HQR_ * hd, qbl);
+        if (nd > 0)
+            k_nm_attn_p<<<dim3(HQR_, nd), hd, 0, LV().st_>>>(pf.qk_.as<float>(), (const __half *) S().kvk[il].as<__half>(),
+                                                           (const __half *) S().kvv[il].as<__half>(), pf.ao_.as<float>(), (nm_q8_1 *) pf.ao8_.p, hd,
+                                                           c_.attn_scale, pf_pos0_, HQR_ * hd, HQR_ * hd, qbl);
+        nm_prof_mark(NM_PF_IDX, LV().st_);
+        if (P > nd) nm_idx_sel_pf(il, nd, P);
         nm_prof_mark(NM_PF_Q8, LV().st_);
     } else {
         NmComm * C = S().comm;
         const int seqb = C ? (int) C->seq_base[LV().rank_] : 0;
         nm_prof_mark(NM_PF_ATTN, LV().st_);
-        for (int t = 0; t < P; ++t) {   // the attention itself: its row (the position) and its causal keys, a token a launch
+        for (int t = 0; t < nd; ++t) {   // the attention itself: its row (the position) and its causal keys, a token a launch
             NmStepD v{};
             v.pos = pf_pos0_ + t;
             v.seq = seqb;
@@ -3545,6 +4065,8 @@ bool Nemochonk::run_attn_pf(int il, int P) {
                                                  pf.ao_.as<float>() + (size_t) t * HQR_ * hd, (nm_q8_1 *) pf.ao8_.p + (size_t) t * qbl, hd,
                                                  c_.attn_scale);
         }
+        nm_prof_mark(NM_PF_IDX, LV().st_);
+        if (P > nd) nm_idx_sel_pf(il, nd, P);
         nm_prof_mark(NM_PF_Q8, LV().st_);
     }
     nm_dbg("attn_out", il, pf.ao_.as<float>(), HQR_ * HD_);
@@ -3926,9 +4448,9 @@ void Nemochonk::prefill_rank(const int32_t * toks, int P, int pos0, int r, float
 const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits) {
     if (n < 1) throw std::runtime_error("nemochonk: prefill of no tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("nemochonk: context full");
-    if (n_past_ + n > c_.idx_topk)
+    if (!idx_on_ && n_past_ + n > c_.idx_topk)
         throw std::runtime_error("nemochonk: position " + std::to_string(n_past_ + n - 1) + " is past the dense attention limit (" +
-                                 std::to_string(c_.idx_topk) + "): the lightning indexer is not implemented");
+                                 std::to_string(c_.idx_topk) + "): the lightning indexer is off or its tensors are missing");
     const int pm = nm_pchunk();
     if (pm <= 0) throw std::runtime_error("nemochonk: prefill chunk 0 (G9_NM_PCHUNK)");
     const bool stat = getenv("G9_NM_PF_STAT") != nullptr;
@@ -4002,7 +4524,8 @@ void Nemochonk::nm_pf_warm() {
         for (int il = 0; il < c_.n_layer; ++il) if (side_of_layer(il) == T.side && !c_.is_recr[il]) { ils = il; break; }
         if (ils >= 0) {
             const size_t kvr = T.kvk[ils].n / ((size_t) HD_ * 2);
-            const int64_t maxnk = ((int64_t) o_.n_ctx - 1 + 2 * pm - 1) / pm * pm;
+            const int64_t maxnk = std::min(((int64_t) o_.n_ctx - 1 + 2 * pm - 1) / pm * pm, idx_on_ ? ((int64_t) ITK_ / pm + 2) * pm
+                                                                                                    : (int64_t) 1 << 40);
             for (int64_t nk = pm; nk <= maxnk && (size_t) nk <= kvr; nk += pm)
                 pf.gemm->attn(pf.qk_.as<float>(), T.kvk[ils].p, T.kvv[ils].p, nullptr, pf.ao_.as<float>(), pm, (int) (nk - pm), HQR_, 1,
                               HD_, c_.attn_scale, pm);
