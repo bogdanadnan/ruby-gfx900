@@ -1412,7 +1412,16 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
-    { if (own_queue) sdq_ = stream_own_queue(0); else G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking)); }
+    {
+#ifdef G9_GFX900
+        static const int dq_cus_def = 16;
+#else
+        static const int dq_cus_def = 0;
+#endif
+        static const int dq_cus = getenv("G9_GEMM_DQ_CUS") ? atoi(getenv("G9_GEMM_DQ_CUS")) : dq_cus_def;
+        if (own_queue) sdq_ = stream_own_queue(dq_cus);
+        else G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking));
+    }
     for (int i = 0; i < 2; ++i) { G9_CK(hipEventCreateWithFlags(&ev_dq_[i], hipEventDisableTiming)); G9_CK(hipEventCreateWithFlags(&ev_mm_[i], hipEventDisableTiming)); }
 }
 void Gemm::set_stream(hipStream_t s) {
@@ -1658,6 +1667,17 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
 }
 
 
+// gfx900 (ROCm 6.3.4): Tensile NN solution 603980426 hits 18.2-19.5 TF across ffndn/qkvg/Wo with zero transpose,
+// and NN standard hits 20.37 TF on wide N > 16384 (ffngu 19968). Auto-disables cleanly if unsupported on another ROCm.
+static int & gemm_nn_sol_state() {
+#ifdef G9_GFX900
+    static int v = getenv("G9_GEMM_NN_SOL") ? atoi(getenv("G9_GEMM_NN_SOL")) : 603980426;
+#else
+    static int v = getenv("G9_GEMM_NN_SOL") ? atoi(getenv("G9_GEMM_NN_SOL")) : 0;
+#endif
+    return v;
+}
+
 bool Gemm::wants_nt_h(int64_t N, int64_t K, int nt) {
 #ifdef G9_GFX900
     static const int btrans_def = 1;
@@ -1666,7 +1686,9 @@ bool Gemm::wants_nt_h(int64_t N, int64_t K, int nt) {
 #endif
     static const int btrans_env = getenv("G9_GEMM_BTRANS") ? atoi(getenv("G9_GEMM_BTRANS")) : btrans_def;
     const bool f16c = gemm_f16(K);
-    return f16c && (btrans_env == 2 || (btrans_env == 1 && nt >= 32 && N <= 20480 && (nt <= 1536 || N > 12288) && !(K <= 2048 && nt >= 1024)));
+    if (!f16c || (nt & 3) != 0) return false;
+    if (btrans_env != 2 && gemm_nn_sol_state() > 0) return false;
+    return btrans_env == 2 || (btrans_env == 1 && nt >= 32 && N <= 20480 && (nt <= 1536 || N > 12288) && !(K <= 2048 && nt >= 1024));
 }
 
 void Gemm::run_h(const DevMat & W, const void * x, void * out, int nt, bool x_trans) {
@@ -1690,9 +1712,21 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
     const bool f16c = gemm_f16(K), ch = !f16c && kc > 0 && K > kc && K % kc == 0 && nw == 1;
     const int nc = ch ? (int) (K / kc) : 1;
     const int64_t kk = K / nc;
-    const bool use_nt = !ch && (x_trans || wants_nt_h(N, K, nt));
+    bool ran_nn_sol = false;
+    int & nn_sol = gemm_nn_sol_state();
+    if (!ch && f16c && !x_trans && nn_sol > 0 && nt >= 64 && (nt & 3) == 0 && !wants_nt_h(N, K, nt)) {
+        const rocblas_status st_sol = rocblas_gemm_ex((rocblas_handle) h_, rocblas_operation_none, rocblas_operation_none,
+            (rocblas_int) N, nt, (rocblas_int) K, &ah, wp, rocblas_datatype_f16_r, (rocblas_int) N, xh, rocblas_datatype_f16_r, (rocblas_int) K,
+            &bh, out, rocblas_datatype_f16_r, (rocblas_int) N, out, rocblas_datatype_f16_r, (rocblas_int) N,
+            rocblas_datatype_f16_r, rocblas_gemm_algo_solution_index, nn_sol, 0);
+        if (st_sol == rocblas_status_success) ran_nn_sol = true;
+        else nn_sol = 0;   // unsupported on this ROCm/GPU: fall back cleanly
+    }
+    const bool use_nt = !ran_nn_sol && !ch && (x_trans || wants_nt_h(N, K, nt));
     if (ch) grow(oh_, (size_t) nc * ps * 2, st_);
-    if (use_nt) {
+    if (ran_nn_sol) {
+        // already executed above
+    } else if (use_nt) {
         const void * xb = xh;
         if (!x_trans) {
             grow(xh_, (size_t) nt * K * 2, st_);

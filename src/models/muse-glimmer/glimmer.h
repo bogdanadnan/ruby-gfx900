@@ -49,6 +49,17 @@ class Gemm;
 struct GlTsGroup;
 struct GlTsComm;
 
+// P2P all-reduce slot pointers for one sequence step (shared with fused DFlash-2 P2P kernels)
+struct GlTsSlot {
+    void * mine = nullptr;
+    const void * other = nullptr;
+    int * f_mine = nullptr;
+    const int * f_other = nullptr;
+    int * err = nullptr;
+    unsigned long long limit = 0;
+    int seq = 0;
+};
+
 struct GlimmerOptions {
     int n_ctx = 4096;
     int prefill_chunk = 1024;  // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
@@ -79,6 +90,7 @@ public:
     int peer_device() const;                          // rank 1's card (-1 when not tensor-split)
     hipStream_t peer_stream() const;                  // rank 1's stream (null when not tensor-split)
     void ts_sum_rank(int rank, float * x, size_t n, hipStream_t s);   // P2P all-reduce using Glimmer's GlTsComm
+    GlTsSlot ts_next_slot(int rank);                                  // reserve next P2P slot for fused DFlash-2 kernels
     void ts_exec(const std::function<void()> & f0, const std::function<void()> & f1);   // run f0 on rank 0, f1 on rank 1
     int64_t lm_local_vocab(int rank) const;
     int64_t lm_vocab_off(int rank) const;

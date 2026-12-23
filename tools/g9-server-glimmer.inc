@@ -95,6 +95,10 @@ public:
                 tg.peer.v_loc1 = g->lm_local_vocab(1);
                 tg.peer.v_off1 = g->lm_vocab_off(1);
                 tg.peer.ts_sum = [g](int r, float * x, size_t n, hipStream_t s) { g->ts_sum_rank(r, x, n, s); };
+                tg.peer.ts_next_slot = [g](int r) {
+                    GlTsSlot gs = g->ts_next_slot(r);
+                    return DflTsSlot{gs.mine, gs.other, gs.f_mine, gs.f_other, gs.err, gs.limit, gs.seq};
+                };
                 tg.peer.ts_exec = [g](const std::function<void()> & f0, const std::function<void()> & f1) { g->ts_exec(f0, f1); };
                 tg.peer.lm_head_local = [g](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local(r, h, hq8, rows, lg, ld, st); };
                 if (g->lm_w4_ok())

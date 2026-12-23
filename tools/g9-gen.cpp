@@ -115,6 +115,10 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                 tg.peer.v_loc1 = m.lm_local_vocab(1);
                 tg.peer.v_off1 = m.lm_vocab_off(1);
                 tg.peer.ts_sum = [&m](int r, float * x, size_t n, hipStream_t s) { m.ts_sum_rank(r, x, n, s); };
+                tg.peer.ts_next_slot = [&m](int r) {
+                    GlTsSlot gs = m.ts_next_slot(r);
+                    return DflTsSlot{gs.mine, gs.other, gs.f_mine, gs.f_other, gs.err, gs.limit, gs.seq};
+                };
                 tg.peer.ts_exec = [&m](const std::function<void()> & f0, const std::function<void()> & f1) { m.ts_exec(f0, f1); };
                 tg.peer.lm_head_local = [&m](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_local(r, h, hq8, rows, lg, ld, st); };
                 if (m.lm_w4_ok())

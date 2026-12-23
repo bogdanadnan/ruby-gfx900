@@ -243,12 +243,23 @@ struct DFlash2Host {
 // ---- the target's half of the deal ----
 
 // optional two-card tensor split hooks (from Glimmer's GlTsGroup when G9_TSPLIT is active)
+struct DflTsSlot {
+    void * mine = nullptr;
+    const void * other = nullptr;
+    int * f_mine = nullptr;
+    const int * f_other = nullptr;
+    int * err = nullptr;
+    unsigned long long limit = 0;
+    int seq = 0;
+};
+
 struct DFlash2Peer {
     int dev0 = 0, dev1 = -1;
     hipStream_t st1 = nullptr;
     bool lm_split = false;
     int64_t v_loc0 = 0, v_loc1 = 0, v_off1 = 0;
     std::function<void(int rank, float * x, size_t n, hipStream_t st)> ts_sum;
+    std::function<DflTsSlot(int rank)> ts_next_slot;
     std::function<void(const std::function<void()> &, const std::function<void()> &)> ts_exec;
     std::function<void(int rank, const float * h, const void * hq8, int rows, float * logits, int64_t ld, hipStream_t st)> lm_head_local;
     std::function<void(int rank, const uint32_t * ylg, int rows, float * logits, int64_t ld, hipStream_t st)> lm_head_local_y;
@@ -343,7 +354,7 @@ private:
     void mvq_n(const std::string * names, int nw, const void * q8, int K, float * const * out, int nt);
     void mvq_y(const std::string & name, float * out, int nt);
     void mvq_n_y(const std::string * names, int nw, int K, float * const * out, int nt);
-    void smv(const std::string & name, const float * x, float * out, int nt);   // a BF16 / TQ1R small matrix on fp32 rows
+    void smv(const std::string & name, const float * x, float * out, int nt, const uint32_t * xh = nullptr);   // a BF16 / TQ1R small matrix on fp32 (or fp16) rows
     const DevMat & M(const std::string & n) const;
     const float * V(const std::string & n) const;
     void ingest_rows(DevBuf & ring, const float * taps, int n, int pos0);
@@ -377,11 +388,11 @@ private:
     DevBuf items_;                          // mmqk_pk items for nt = 1 .. ING rows: [nt - 1][ING / 16][2] ints
     DevBuf smvp_;                           // k_smv split-K partials
     float lscale_ = 0, cap_pre_ = 0, cap_post_ = 0;
-    struct SmallDev { ggml_type type = GGML_TYPE_COUNT; int64_t K = 0, N = 0; int k_off = 0, ldx = 0; const uint16_t * bf = nullptr; const uint32_t * codes = nullptr; const float * d = nullptr; };
+    struct SmallDev { ggml_type type = GGML_TYPE_COUNT; bool f16 = false; int64_t K = 0, N = 0; int k_off = 0, ldx = 0; const uint16_t * bf = nullptr; const uint32_t * codes = nullptr; const float * d = nullptr; };
     std::map<std::string, SmallDev> sm_;
     bool sel_tq1_ = false;
     DevBuf sm_arena_, sel_, cbase_, rope_inv_;
-    DevBuf x_, xn_, qa_, qb_, dyn_, q_, k_, v_, part_, g_, u_, mrow_;
+    DevBuf x_, xn_, xnh_, qa_, qb_, dyn_, q_, k_, v_, part_, g_, u_, mrow_;
     DevBuf fq_, fo_, fx_, fk_, fv_;          // ingest
     DevBuf logits_, cand_, cval_, lat_;      // head
     DevBuf cand_peer_, cval_peer_;           // rank 0: receives rank 1's top-TOP candidates (P * TOP)

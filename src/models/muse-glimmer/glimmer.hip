@@ -167,6 +167,8 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
                 }
             } else if constexpr (OUT_MODE == 3) {
                 glw4::store_f4(yi, ylg, i4 >> 3, tk, ntl, nt, tid & 7);
+            } else if constexpr (OUT_MODE == 4) {
+                glw4::store_f4_h(yi, ylg, i4 >> 3, tk, ntl, nt, tid & 7);
             }
         }
     }
@@ -259,7 +261,10 @@ static void launch_mix(int nt, int E, const float * xi, const void * tv, const f
                        float * xo, const float * wn, float eps2, void * yv, gl_q8_1 * yq, hipStream_t st,
                        uint32_t * ylg = nullptr) {
     if (ylg && E % 32 == 0 && E <= MBS * 16) {
-        k_gl_mix_row4<MODE, T_F16, 3><<<nt, MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, ylg, E, nt, gl_w4_ntl(nt));
+        if (gl_w4_use_f16())
+            k_gl_mix_row4<MODE, T_F16, 4><<<nt, MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, ylg, E, nt, gl_w4_ntl(nt));
+        else
+            k_gl_mix_row4<MODE, T_F16, 3><<<nt, MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, ylg, E, nt, gl_w4_ntl(nt));
     } else if (E % 32 == 0 && E <= MBS * 16) {
         constexpr int OM = Y_F16 ? 1 : (WRITE_Q8 ? 2 : 0);
         k_gl_mix_row4<MODE, T_F16, OM><<<nt, MBS, 0, st>>>(xi, tv, wp, eps1, xo, wn, eps2, yv, yq, nullptr, E, nt, 0);
@@ -357,11 +362,12 @@ __host__ __device__ __forceinline__ int gl_ch(int R, int nchmax) {
 }
 
 // split-K attention for decode / forward_n: block (token, chunk, kv head), 256 threads; the G q heads of the kv head
-// share every K / V load. F16Q: QK^T in packed fp16 (v_pk_fma_f16) with fp32 reduction & online softmax. V is loaded
-// cooperatively into LDS (2 uint4s/thread, zero duplicate loads across head groups).
-template <int G, bool F16Q>
+// share every K / V load. F16Q: QK^T in packed fp16 (v_pk_fma_f16) blocked in 4-head tiles (zero register spills,
+// FUSED_W4Y: 0 = write part_, 1 = direct q8 w4y, 2 = direct fp16 w4y (when nch == 1 & w4y_direct).
+template <int G, bool F16Q, int FUSED_W4Y = 0>
 __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, const __half * __restrict__ K, const __half * __restrict__ V,
-        float * __restrict__ part, int p0, int base, int swa, int64_t kvrow, int Hq, int nchmax, float scale) {
+        float * __restrict__ part, const float * __restrict__ gate, uint32_t * __restrict__ ylg,
+        int p0, int base, int swa, int64_t kvrow, int Hq, int nt, int ntl, int nchmax, float scale) {
     static_assert(G % 2 == 0 && G <= 16, "G");
     constexpr int GH = G / 2;
     constexpr bool USE_G4 = (G >= 4);
@@ -401,51 +407,53 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
     for (int pb = k0; pb < k1; pb += 32) {
         const int pk = pb + key;
         const uint4 * kr = (const uint4 *) (K + (int64_t) (min(pk, k1 - 1) - base) * kvrow + (int64_t) kvh * HD);
-        uint4 kw[2];
-        kw[0] = kr[part8]; kw[1] = kr[part8 + 8];
+        const uint4 kw0 = kr[part8], kw1 = kr[part8 + 8];
         if constexpr (F16Q) {
-            __half2 s2[G];
+            constexpr int HB = (G >= 4) ? 4 : G;
+            const __half2 k00 = __builtin_bit_cast(__half2, kw0.x), k01 = __builtin_bit_cast(__half2, kw0.y);
+            const __half2 k02 = __builtin_bit_cast(__half2, kw0.z), k03 = __builtin_bit_cast(__half2, kw0.w);
+            const __half2 k10 = __builtin_bit_cast(__half2, kw1.x), k11 = __builtin_bit_cast(__half2, kw1.y);
+            const __half2 k12 = __builtin_bit_cast(__half2, kw1.z), k13 = __builtin_bit_cast(__half2, kw1.w);
+            const int b0 = 4 * part8, b1 = 4 * (part8 + 8);
+#pragma clang loop unroll(disable)
+            for (int h0 = 0; h0 < G; h0 += HB) {
+                __half2 s2[HB];
 #pragma unroll
-            for (int h = 0; h < G; ++h) s2[h] = __float2half2_rn(0.0f);
-            auto fma_kw = [&](uint4 kv, int base_i2) {
-                const __half2 k0 = __builtin_bit_cast(__half2, kv.x);
-                const __half2 k1 = __builtin_bit_cast(__half2, kv.y);
-                const __half2 k2 = __builtin_bit_cast(__half2, kv.z);
-                const __half2 k3 = __builtin_bit_cast(__half2, kv.w);
-#pragma unroll
-                for (int h = 0; h < G; ++h) {
-                    __half2 a = s2[h];
-                    a = __hfma2(qsh[h][base_i2],     k0, a);
-                    a = __hfma2(qsh[h][base_i2 + 1], k1, a);
-                    a = __hfma2(qsh[h][base_i2 + 2], k2, a);
-                    a = __hfma2(qsh[h][base_i2 + 3], k3, a);
+                for (int h = 0; h < HB; ++h) {
+                    __half2 a = __hmul2(qsh[h0 + h][b0],     k00);
+                    a = __hfma2(qsh[h0 + h][b0 + 1], k01, a);
+                    a = __hfma2(qsh[h0 + h][b0 + 2], k02, a);
+                    a = __hfma2(qsh[h0 + h][b0 + 3], k03, a);
+                    a = __hfma2(qsh[h0 + h][b1],     k10, a);
+                    a = __hfma2(qsh[h0 + h][b1 + 1], k11, a);
+                    a = __hfma2(qsh[h0 + h][b1 + 2], k12, a);
+                    a = __hfma2(qsh[h0 + h][b1 + 3], k13, a);
                     s2[h] = a;
                 }
-            };
-            fma_kw(kw[0], 4 * part8);
-            fma_kw(kw[1], 4 * (part8 + 8));
 #pragma unroll
-            for (int h = 0; h < G; ++h) {
-                const float2 sf = __half22float2(s2[h]);
-                float sh = sf.x + sf.y;
-                sh += __shfl_xor(sh, 1, 64); sh += __shfl_xor(sh, 2, 64); sh += __shfl_xor(sh, 4, 64);
-                if (part8 == 0) sc[h][key] = pk < k1 ? sh : -INFINITY;
+                for (int h = 0; h < HB; ++h) {
+                    const float2 sf = __half22float2(s2[h]);
+                    float sh = sf.x + sf.y;
+                    sh += __shfl_xor(sh, 1, 64); sh += __shfl_xor(sh, 2, 64); sh += __shfl_xor(sh, 4, 64);
+                    if (part8 == 0) sc[h0 + h][key] = pk < k1 ? sh : -INFINITY;
+                }
             }
         } else {
             float s[G];
 #pragma unroll
             for (int h = 0; h < G; ++h) s[h] = 0.0f;
-#pragma unroll
-            for (int u = 0; u < 2; ++u) {
-                const __half2 * h2 = (const __half2 *) &kw[u];
+            auto acc_u = [&](uint4 kwu, int u) {
+                const uint32_t wu[4] = {kwu.x, kwu.y, kwu.z, kwu.w};
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float2 f = __half22float2(h2[e]);
+                    const float2 f = __half22float2(__builtin_bit_cast(__half2, wu[e]));
                     const int i = 8 * (part8 + 8 * u) + 2 * e;
 #pragma unroll
                     for (int h = 0; h < G; ++h) s[h] += qs[h][i] * f.x + qs[h][i + 1] * f.y;
                 }
-            }
+            };
+            acc_u(kw0, 0);
+            acc_u(kw1, 1);
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 s[h] += __shfl_xor(s[h], 1, 64); s[h] += __shfl_xor(s[h], 2, 64); s[h] += __shfl_xor(s[h], 4, 64);
@@ -454,19 +462,13 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
 #pragma unroll
                 for (int h = 0; h < G; ++h) sc[h][key] = pk < k1 ? s[h] * scale : -INFINITY;
         }
-        // cooperatively load 32 keys of V (2 uint4s/thread) while waiting for sc sync
-        uint4 vq[2];
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int kk = (t >> 4) + 16 * it, c4 = t & 15;
-            vq[it] = ((const uint4 *) (V + (int64_t) (min(pb + kk, k1 - 1) - base) * kvrow + (int64_t) kvh * HD))[c4];
-        }
+        // cooperatively load 32 keys of V (2 scalar uint4s/thread -> 0 scratch spills) while waiting for sc sync
+        const int kk0 = (t >> 4), kk1 = kk0 + 16, c4 = t & 15;
+        const uint4 vq0 = ((const uint4 *) (V + (int64_t) (min(pb + kk0, k1 - 1) - base) * kvrow + (int64_t) kvh * HD))[c4];
+        const uint4 vq1 = ((const uint4 *) (V + (int64_t) (min(pb + kk1, k1 - 1) - base) * kvrow + (int64_t) kvh * HD))[c4];
         __syncthreads();
-#pragma unroll
-        for (int it = 0; it < 2; ++it) {
-            const int kk = (t >> 4) + 16 * it, c4 = t & 15;
-            ((uint4 *) vs[kk])[c4] = vq[it];
-        }
+        ((uint4 *) vs[kk0])[c4] = vq0;
+        ((uint4 *) vs[kk1])[c4] = vq1;
         for (int hb = 0; hb < G; hb += 8) {
             const int h = hb + (t >> 5), kk = t & 31;
             if (h < G) {
@@ -510,6 +512,21 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
         __syncthreads();
     }
     const int64_t row0 = (int64_t) tk * Hq + kvh * G;
+    if constexpr (FUSED_W4Y != 0 && USE_G4) {
+#pragma unroll
+        for (int j = 0; j < GQ; ++j) {
+            const int lh = hh4 * GQ + j;
+            const int h = kvh * G + lh;
+            const float L = ml[lh][1];
+            const float2 gv = ((const float2 *) (gate + (row0 + lh) * HD))[d2];
+            const float2 v = make_float2(
+                (acc2[j].x / L) * (1.0f / (1.0f + expf(-gv.x))),
+                (acc2[j].y / L) * (1.0f / (1.0f + expf(-gv.y))));
+            if constexpr (FUSED_W4Y == 2) glw4::store_f2_h(v, ylg, (h * HD + 2 * d2) >> 5, tk, ntl, nt, d2 & 15);
+            else                          glw4::store_f2(v, ylg, (h * HD + 2 * d2) >> 5, tk, ntl, nt, d2 & 15);
+        }
+        return;
+    }
     if constexpr (USE_G4) {
 #pragma unroll
         for (int j = 0; j < GQ; ++j) ((float2 *) (part + ((row0 + hh4 * GQ + j) * nch + ch) * HD))[d2] = acc2[j];
@@ -521,9 +538,8 @@ __global__ void __launch_bounds__(256) k_gl_attn(const float * __restrict__ q, c
     if (t < G) { pm[((row0 + t) * nch + ch) * 2] = ml[t][0]; pm[((row0 + t) * nch + ch) * 2 + 1] = ml[t][1]; }
 }
 
-// merge the chunks of (q head, token) in chunk order, times sigmoid(gate): W4Y writes k_gl_w4's packed activations
-// directly (zero ao_ / q8_ write and zero k_gl_w4y launch); otherwise writes ao_ and optional q8_1.
-template <bool W4Y>
+// merge the chunks of (q head, token) in chunk order, times sigmoid(gate): W4Y 1 = q8 w4y, 2 = fp16 w4y, 0 = ao_ + optional q8_1.
+template <int W4Y>
 __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part, const float * __restrict__ gate, float * __restrict__ ao,
         int nch, int Hq, int nt, int ntl, gl_q8_1 * __restrict__ aq, uint32_t * __restrict__ ylg) {
     const int h = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
@@ -541,7 +557,9 @@ __global__ void __launch_bounds__(HD) k_gl_comb(const float * __restrict__ part,
     }
     const float g = gate[row * HD + d];
     const float v = (o / L) * (1.0f / (1.0f + expf(-g)));
-    if constexpr (W4Y) {
+    if constexpr (W4Y == 2) {
+        glw4::store_lane_h(v, ylg, (h * HD + d) >> 5, tk, ntl, nt, d & 31);
+    } else if constexpr (W4Y == 1) {
         glw4::store_lane(v, ylg, (h * HD + d) >> 5, tk, ntl, nt, d & 31);
     } else {
         ao[row * HD + d] = v;
@@ -971,8 +989,8 @@ __global__ void __launch_bounds__(256) k_gl_silu_mul_h(const __half * __restrict
     y[(int64_t) tk * F + j] = __float2half((g / (1.0f + expf(-g))) * u);
 }
 
-// vectorized float4 SwiGLU straight into k_gl_w4's activation records (skips q8_1 and k_gl_w4y)
-template <bool GLU>
+// vectorized float4 SwiGLU straight into k_gl_w4's activation records (F16: half2 records for k_gl_w4_f16)
+template <bool GLU, bool F16>
 __global__ void __launch_bounds__(256) k_gl_silu_w4y(const float * __restrict__ g, const float * __restrict__ u,
         uint32_t * __restrict__ ylg, int F, int nt, int ntl) {
     const int j4 = blockIdx.x * 256 + threadIdx.x, F4 = F >> 2;
@@ -985,7 +1003,8 @@ __global__ void __launch_bounds__(256) k_gl_silu_w4y(const float * __restrict__ 
         else return (gg / (1.0f + expf(-gg))) * uu;
     };
     const float4 v = make_float4(act(gv.x, uv.x), act(gv.y, uv.y), act(gv.z, uv.z), act(gv.w, uv.w));
-    glw4::store_f4(v, ylg, j4 >> 3, tk, ntl, nt, j4 & 7);
+    if constexpr (F16) glw4::store_f4_h(v, ylg, j4 >> 3, tk, ntl, nt, j4 & 7);
+    else               glw4::store_f4(v, ylg, j4 >> 3, tk, ntl, nt, j4 & 7);
 }
 
 __global__ void k_gl_silu_mul(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ y, int n) {
@@ -1304,6 +1323,10 @@ void Glimmer::ts_sum_rank(int rank, float * x, size_t n, hipStream_t s) {
     if (comm_) comm_->sum(rank, x, n, s);
 }
 
+GlTsSlot Glimmer::ts_next_slot(int rank) {
+    return comm_ ? comm_->next_slot(rank) : GlTsSlot{};
+}
+
 void Glimmer::ts_exec(const std::function<void()> & f0, const std::function<void()> & f1) {
     if (!ts_) { f0(); return; }
     GlTsGroup & g = *ts_;
@@ -1436,13 +1459,18 @@ void Glimmer::upload_rows(const float * rows, int nt) {
 void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out, int nt) {
     const int64_t K = W.L.K;
     if (!W.quant()) { mv_f32(W, 0, x ? x : xn_.as<float>(), K, out, W.L.N, nt, st_); return; }
-    if (!xq) { quantize_q8_1(x, q8_.p, K, nt, st_); xq = q8_.p; }
     if (use_w4(W, nt)) {
         const DevMat * w1 = &W;
         const int64_t os = W.L.N;
+        if (gl_w4_use_f16() && x) {
+            gl_w4_mv_f32(&w1, 1, x, &out, &os, nt, st_, w4y_);
+            return;
+        }
+        if (!xq) { quantize_q8_1(x, q8_.p, K, nt, st_); xq = q8_.p; }
         gl_w4_mv(&w1, 1, xq, &out, &os, nt, st_, w4y_);
         return;
     }
+    if (!xq) { quantize_q8_1(x, q8_.p, K, nt, st_); xq = q8_.p; }
     const int64_t ys = K / QK8;
     if (nt <= CMAX) { mv_q8(W, 0, xq, ys, out, W.L.N, nt, st_); return; }
     // past CMAX: launches of nearly equal width (each column's sums are those of one column)
@@ -1465,22 +1493,39 @@ void Glimmer::attn_dec(int il, int nt, int p0, bool w4y_direct) {
     const dim3 grid(nt, nch, c.n_head_kv);
     const __half * K = kc_[il].as<__half>(), * Vv = vc_[il].as<__half>();
     float * part = part_.as<float>();
-    auto launch_dec = [&](auto f16_tag) {
+    const float * gate = g_.as<float>();
+    uint32_t * ylg = w4y_.as<uint32_t>();
+    const int ntl = w4y_direct ? gl_w4_ntl(nt) : 0;
+    const bool f16_w4 = gl_w4_use_f16();
+    const bool fused_w4y = w4y_direct && nch == 1 && G >= 4;
+    auto launch_dec = [&](auto f16_tag, auto fw_tag) {
         constexpr bool F16 = decltype(f16_tag)::value;
+        constexpr int FW   = decltype(fw_tag)::value;
         switch (G) {
-            case 16: k_gl_attn<16, F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 8:  k_gl_attn<8,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 4:  k_gl_attn<4,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
-            case 2:  k_gl_attn<2,  F16><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, p0, base, swa, kvrow_, c.n_head, nchmax_, c.attn_scale); break;
+            case 16: k_gl_attn<16, F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, p0, base, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale); break;
+            case 8:  k_gl_attn<8,  F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, p0, base, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale); break;
+            case 4:  k_gl_attn<4,  F16, FW><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, p0, base, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale); break;
+            case 2:  k_gl_attn<2,  F16, 0><<<grid, 256, 0, st_>>>(q_.as<float>(), K, Vv, part, gate, ylg, p0, base, swa, kvrow_, c.n_head, nt, ntl, nchmax_, c.attn_scale); break;
             default: throw std::runtime_error("glimmer: " + std::to_string(G) + " q heads a kv head (2, 4, 8 or 16)");
         }
     };
-    if (attn_dec_f16_) launch_dec(std::true_type{});
-    else               launch_dec(std::false_type{});
-    if (w4y_direct)
-        k_gl_comb<true><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, g_.as<float>(), ao_.as<float>(), nch, c.n_head, nt, gl_w4_ntl(nt), nullptr, w4y_.as<uint32_t>());
-    else
-        k_gl_comb<false><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, g_.as<float>(), ao_.as<float>(), nch, c.n_head, nt, 0, (gl_q8_1 *) q8_.p, nullptr);
+    if (fused_w4y) {
+        if (attn_dec_f16_) {
+            if (f16_w4) launch_dec(std::true_type{},  std::integral_constant<int, 2>{});
+            else        launch_dec(std::true_type{},  std::integral_constant<int, 1>{});
+        } else {
+            if (f16_w4) launch_dec(std::false_type{}, std::integral_constant<int, 2>{});
+            else        launch_dec(std::false_type{}, std::integral_constant<int, 1>{});
+        }
+        return;
+    }
+    if (attn_dec_f16_) launch_dec(std::true_type{},  std::integral_constant<int, 0>{});
+    else               launch_dec(std::false_type{}, std::integral_constant<int, 0>{});
+    if (w4y_direct) {
+        if (f16_w4) k_gl_comb<2><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, gate, ao_.as<float>(), nch, c.n_head, nt, ntl, nullptr, ylg);
+        else        k_gl_comb<1><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, gate, ao_.as<float>(), nch, c.n_head, nt, ntl, nullptr, ylg);
+    } else
+        k_gl_comb<0><<<dim3(c.n_head, nt), HD, 0, st_>>>(part, gate, ao_.as<float>(), nch, c.n_head, nt, 0, (gl_q8_1 *) q8_.p, nullptr);
 }
 
 static void grow(DevBuf & b, size_t n) { if (b.n < n) b.alloc(n); }
@@ -1678,7 +1723,8 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         const DevMat * W[4] = {&Wq, &Wk, &Wv, &Wg};   // one launch: the four read the same activations
         float * out[4] = {q_.as<float>(), k_.as<float>(), v_.as<float>(), g_.as<float>()};
         const int64_t os[4] = {Wq.L.N, Wk.L.N, Wv.L.N, Wg.L.N};
-        gl_w4_mv(W, 4, q8_.p, out, os, nt, st_, w4y_);
+        if (gl_w4_use_f16()) gl_w4_mv_f32(W, 4, xn_.as<float>(), out, os, nt, st_, w4y_);
+        else                 gl_w4_mv(W, 4, q8_.p, out, os, nt, st_, w4y_);
     } else {
         // same numbers, one launch (or nothing run); not when mv() would take q / gate to k_gl_w4 (G9_GL_W4=1: decode = verify)
         if (!(nt == 1 && !use_w4(Wq, nt) && !use_w4(Wg, nt) && mv_q8_pair(Wq, q8_.p, q_.as<float>(), Wg, q8_.p, g_.as<float>(), st_))) {
@@ -1701,11 +1747,15 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         gl_w4_mv_y(&w1, 1, w4y_.as<uint32_t>(), &o1, &os1, nt, st_);
     } else mv(Wo, ao_.as<float>(), Wo.quant() ? q8_.p : nullptr, t_.as<float>(), nt);
     {
+        const bool w4f16 = gl_w4_use_f16();
         const bool fused = comm_ && (
             gemm       ? comm_->sum_mix<0>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_attention_norm.weight"), c.post_eps,
                              xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, nullptr, 0, st_) :
-            w4y_direct ? comm_->sum_mix<3>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_attention_norm.weight"), c.post_eps,
-                             xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, w4y_.as<uint32_t>(), gl_w4_ntl(nt), st_) :
+            w4y_direct ? (w4f16
+                             ? comm_->sum_mix<4>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_attention_norm.weight"), c.post_eps,
+                                   xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, w4y_.as<uint32_t>(), gl_w4_ntl(nt), st_)
+                             : comm_->sum_mix<3>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_attention_norm.weight"), c.post_eps,
+                                   xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, w4y_.as<uint32_t>(), gl_w4_ntl(nt), st_)) :
                          comm_->sum_mix<2>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_attention_norm.weight"), c.post_eps,
                              xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, nullptr, 0, st_));
         if (!fused) {
@@ -1736,14 +1786,21 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         const int64_t os[2] = {Wfg.L.N, Wfu.L.N};
         gl_w4_mv_y(W, 2, w4y_.as<uint32_t>(), out, os, nt, st_);
         const dim3 sg((unsigned) ((F / 4 + 255) / 256), (unsigned) nt);
-        if (glu) k_gl_silu_w4y<true><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
-        else     k_gl_silu_w4y<false><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+        const bool w4f16 = gl_w4_use_f16();
+        if (w4f16) {
+            if (glu) k_gl_silu_w4y<true, true><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+            else     k_gl_silu_w4y<false, true><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+        } else {
+            if (glu) k_gl_silu_w4y<true, false><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+            else     k_gl_silu_w4y<false, false><<<sg, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), w4y_.as<uint32_t>(), F, nt, gl_w4_ntl(nt));
+        }
         const DevMat * w1 = &Wfd;
         float * o1 = t_.as<float>();
         const int64_t os1 = Wfd.L.N;
         gl_w4_mv_y(&w1, 1, w4y_.as<uint32_t>(), &o1, &os1, nt, st_);
     } else {
         const bool w4gu = use_w4(Wfg, nt) && gl_w4_ok(Wfu) && Wfu.L.K == Wfg.L.K;
+        const bool w4f16 = gl_w4_use_f16();
         if (nt == 1 && glu && !w4gu && mv_q8_glu(Wfu, Wfg, q8_.p, fg_.as<float>(), st_)) {   // decode: gate + up + SwiGLU in one kernel
             mv(Wfd, fg_.as<float>(), nullptr, t_.as<float>(), nt);
         } else {
@@ -1751,12 +1808,13 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
                 const DevMat * W[2] = {&Wfg, &Wfu};
                 float * out[2] = {fg_.as<float>(), fu_.as<float>()};
                 const int64_t os[2] = {Wfg.L.N, Wfu.L.N};
-                gl_w4_mv(W, 2, q8_.p, out, os, nt, st_, w4y_);
+                if (w4f16) gl_w4_mv_f32(W, 2, xn_.as<float>(), out, os, nt, st_, w4y_);
+                else       gl_w4_mv(W, 2, q8_.p, out, os, nt, st_, w4y_);
             } else {
                 mv(Wfg, nullptr, q8_.p, fg_.as<float>(), nt);
                 mv(Wfu, nullptr, q8_.p, fu_.as<float>(), nt);
             }
-            if (Wfd.quant() && n % 256 == 0) {   // the product straight to q8_1 (k_quantize_q8_1's numbers, one launch less)
+            if (Wfd.quant() && n % 256 == 0 && !(w4f16 && use_w4(Wfd, nt))) {   // the product straight to q8_1 (k_quantize_q8_1's numbers, one launch less)
                 if (glu) k_gl_silu_q8<true><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n);
                 else k_gl_silu_q8<false><<<n / 256, 256, 0, st_>>>(fg_.as<float>(), fu_.as<float>(), (gl_q8_1 *) q8_.p, n);
                 mv(Wfd, nullptr, q8_.p, t_.as<float>(), nt);
@@ -1769,11 +1827,15 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
     }
     {
         const float * wn_next = last ? w_.vec("output_norm.weight") : V(il + 1, "attn_norm.weight");
+        const bool w4f16 = gl_w4_use_f16();
         const bool fused = comm_ && (
             (gemm && !last) ? comm_->sum_mix<0>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_ffw_norm.weight"), c.post_eps,
                                   xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, nullptr, nullptr, 0, st_) :
-            w4y_direct      ? comm_->sum_mix<3>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_ffw_norm.weight"), c.post_eps,
-                                  xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, nullptr, w4y_.as<uint32_t>(), gl_w4_ntl(nt), st_) :
+            w4y_direct      ? (w4f16
+                                  ? comm_->sum_mix<4>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_ffw_norm.weight"), c.post_eps,
+                                        xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, nullptr, w4y_.as<uint32_t>(), gl_w4_ntl(nt), st_)
+                                  : comm_->sum_mix<3>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_ffw_norm.weight"), c.post_eps,
+                                        xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, nullptr, w4y_.as<uint32_t>(), gl_w4_ntl(nt), st_)) :
                               comm_->sum_mix<2>(rank_, nt, E, xres_[cur_].as<float>(), t_.as<float>(), V(il, "post_ffw_norm.weight"), c.post_eps,
                                   xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, (gl_q8_1 *) q8_.p, nullptr, 0, st_));
         if (!fused) {
@@ -1802,7 +1864,7 @@ const float * Glimmer::pass_head(int nt, int lm, float * host, bool w4y_ready) {
             const DevMat * w1 = lm_;
             gl_w4_mv_y(&w1, 1, w4y_.as<uint32_t>(), &lg, &V, 1, st_);
         } else {
-            mv(*lm_, nullptr, q8 + (size_t) (nt - 1) * ys, lg, 1);
+            mv(*lm_, xn_.as<float>() + (size_t) (nt - 1) * c_.n_embd, q8 + (size_t) (nt - 1) * ys, lg, 1);
         }
         k_gl_softcap<<<(unsigned) ((V + 255) / 256), 256, 0, st_>>>(lg, V, c_.logit_scale, c_.softcap);
         return lg;
@@ -1820,17 +1882,22 @@ const float * Glimmer::pass_head(int nt, int lm, float * host, bool w4y_ready) {
             const DevMat * w1 = lm_;
             gl_w4_mv_y(&w1, 1, w4y_.as<uint32_t>(), &lg, &V, m, st_);
         } else {
-            mv(*lm_, nullptr, q8 + (size_t) r0 * ys, lg, m);
+            mv(*lm_, xn_.as<float>() + (size_t) r0 * c_.n_embd, q8 + (size_t) r0 * ys, lg, m);
         }
         k_gl_softcap<<<(unsigned) ((m * V + 255) / 256), 256, 0, st_>>>(lg, m * V, c_.logit_scale, c_.softcap);
         if (host) {
             if (lm_split_) {
-                G9_CK(hipMemcpy2DAsync(host + (size_t) r0 * Vfull + v_off_, (size_t) Vfull * 4,
-                                       lg, (size_t) V * 4, (size_t) V * 4, m, hipMemcpyDeviceToHost, st_));
+                // Stage into a per-rank host buffer first so rank 0 and rank 1 never DMA concurrently into overlapping
+                // 4 KiB pages of the same pageable destination array (v_loc_ * 4 = 404096 B is not page-aligned).
+                std::vector<float> tmp((size_t) m * V);
+                G9_CK(hipMemcpyAsync(tmp.data(), lg, (size_t) m * V * 4, hipMemcpyDeviceToHost, st_));
+                G9_CK(hipStreamSynchronize(st_));
+                for (int r = 0; r < m; ++r)
+                    memcpy(host + (size_t) (r0 + r) * Vfull + v_off_, tmp.data() + (size_t) r * V, (size_t) V * 4);
             } else {
                 G9_CK(hipMemcpyAsync(host + (size_t) r0 * V, lg, (size_t) m * V * 4, hipMemcpyDeviceToHost, st_));
+                G9_CK(hipStreamSynchronize(st_));
             }
-            G9_CK(hipStreamSynchronize(st_));
         }
     }
     return lg + (size_t) (m - 1) * V;
@@ -1951,8 +2018,10 @@ void Glimmer::row_to_host(const float * row, float * out) const {
         const int row_idx = (int) ((row - logits_.as<float>()) / v_loc_);
         GlTsGroup & g = *ts_;
         Glimmer * p = g.peer.get();
-        g.worker->post([p, row_idx, out] {
-            G9_CK(hipMemcpyAsync(out + p->v_off_, p->logits_n(row_idx), (size_t) p->v_loc_ * 4, hipMemcpyDeviceToHost, p->st_));
+        std::vector<float> tmp1((size_t) p->v_loc_);
+        float * dst1 = tmp1.data();
+        g.worker->post([p, row_idx, dst1] {
+            G9_CK(hipMemcpyAsync(dst1, p->logits_n(row_idx), (size_t) p->v_loc_ * 4, hipMemcpyDeviceToHost, p->st_));
             G9_CK(hipStreamSynchronize(p->st_));
         });
         G9_CK(hipSetDevice(dev_));
@@ -1960,6 +2029,7 @@ void Glimmer::row_to_host(const float * row, float * out) const {
         G9_CK(hipStreamSynchronize(st_));
         std::exception_ptr e = g.worker->wait();
         if (e) std::rethrow_exception(e);
+        memcpy(out + p->v_off_, tmp1.data(), (size_t) p->v_loc_ * 4);
         return;
     }
     G9_CK(hipMemcpyAsync(out, row, (size_t) v_loc_ * 4, hipMemcpyDeviceToHost, st_));
