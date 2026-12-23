@@ -42,6 +42,7 @@ public:
     void run_h(const DevMat & W, const void * x, void * out, int nt);
     // W again as the previous run_multi (its fp16 weights are still in the slot): no dequant. False: use run()
     bool run_repeat(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
+    size_t cache_bytes() const { return cache_bytes_; }   // G18: fp16 dense weights kept across chunks
     // a new chunk: the matmuls will (probably) come in the order of the last chunk; weights of matmul i + 1 are
     // dequantised on a second stream while matmul i runs (G9_GEMM_SYNC=1: off). A different order falls back.
     void begin();
@@ -70,6 +71,13 @@ private:
     };
     void prefetch(int i);
     void reserve();                // the prefetch slots sized for the schedule
+    // G18: the fp16 weights of a group dequantised once and kept (a chunk re-reads them): the dense set is the same
+    // every chunk and its dequantisation is what a chunk pays when the GEMMs are short and competes with them when not
+    struct CacheEnt { Grp g; DevBuf buf; };
+    std::vector<CacheEnt> cache_;
+    size_t cache_bytes_ = 0, cache_max_ = 0;
+    int cache_find(const Grp & g) const;                 // -1: not kept
+    int cache_get(const Grp & g, bool trans);            // index, dequantising on a miss; -1: not cacheable / over budget
     void mm_f16(const Grp & g, const void * wp, const float * x, int64_t ldx, float * const * out, int nt, int slot);
     const void * take(const Grp & g, bool trans, int & slot);   // the next matmul's fp16 weights: prefetched (slot) or dequantised here (-1)
     void run_i8(const Grp & g, const float * x, int64_t ldx, float * const * out, int nt);
@@ -86,8 +94,9 @@ private:
     int slot_pos_[2] = {-1, -1};
     hipEvent_t ev_dq_[2] = {}, ev_mm_[2] = {};
     std::vector<Grp> sched_, cur_;
-    const DevMat * held_ = nullptr;   // the last run_multi's single matrix and its slot (run_repeat)
+    const DevMat * held_ = nullptr;   // the last run_multi's single matrix and its fp16 weights (run_repeat)
     int held_slot_ = -1;
+    const void * held_p_ = nullptr;
     int pos_ = 0;
     bool off_ = false, pipe_ = true;
     bool prof_ = false, prof_verbose = false;

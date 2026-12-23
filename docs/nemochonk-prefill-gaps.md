@@ -30,6 +30,11 @@ of the same prefill with `all_logits` (511 vocab rows a chunk) — that head is 
 | KLD, layer split (12 sides, NG_ = 1) | never run | 0.099134 ± 0.033, top 96.078 % | (same code path; prefill bench 1265 ms = 404 tok/s) | — |
 | `g9-gen --check-pf` (decode vs prefill) | 22 tokens, 0.0016 | hybrid 0.005911 / 100 %; layer split 0.005733 / 93.8 % | hybrid 0.004457 / 100 % | **hybrid 0.003541 / 100 %** |
 
+After G17 (the last row), **G18 + G19** land the same place: prefill **729.5–733 ms** at 511 tokens (medians of 3 runs,
+~700 tok/s), short prompts 315 / 492 ms at 64 / 256 (`G9_DQ_CACHE_MB` default: +7–10 ms from G18's weight cache; G19's
+16-row items are a wash), KLD 0.098808 / top 96.08 %, `--check-pf` **0.003913 / max 0.0178 / 100 %** (the 0.003541 →
+0.003913 move is G19's k-block stride, not an accuracy loss: `G9_MX4_IT8=1` reproduces 0.003541 exactly).
+
 Section profile of the real path (511-token chunk, `G9_NM_PROF=1 G9_KLD_PF_BENCH=1`, 697.7 ms = 1.37 ms/token, rank 0,
 G16 on; with `G9_NM_PROF` the CUDA-graph path is off, so the wall there is higher than the 727–745 ms with graphs):
 
@@ -64,7 +69,8 @@ chunks, `attn` `nk` tile, balanced split, `Gemm::reserve`, `nm_pf_warm`, `run_re
 (~55 ms of `dq` per rank per chunk incl. the head); **G7** done; **G8** done through G1; **G9** done (512); **G10**
 partly (fp16 hop, no events); **G11** verified on both gates; **G12** analysed (the bottleneck is the rig's host link,
 not the code); **G13/G14** unchanged; **G15** done (fp16 MXFP4 expert kernel, +9 %); **G16** done (own fp16 GEMM for
-the wide groups, +9 %: `pf.mix` 174 → 119 ms).
+the wide groups, +9 %: `pf.mix` 174 → 119 ms); **G17** done (tiled transposed dequant, pair-sum width); **G18** done
+(fp16 dense-weight cache, ~1 %); **G19** done (16-row expert items: 1.26× on the kernel, a wash in the chunk).
 
 ## 0. How to measure
 
@@ -549,7 +555,41 @@ Two small items measured after G16:
    same bench: `G9_RS_P2P=0` (the pair sums through host memory) drops the prefill to **295 tok/s** (vs 690), so the P2P
    path is worth 2.3×, and `G9_NM_FG=1` (fine-grained peer memory instead of uncached) hangs.
 
-## 5. Order of work (as executed)## 5. Order of work (as executed)
+### G18. The dense fp16 weights kept across chunks (done, ~1 %)
+
+The dense matrices are dequantised to fp16 on every chunk: `Gemm`'s two prefetch slots hold the current and the next
+matrix, and the chunk's set is the same set every time (460 MB a card of the 3.8–5.1 GB resident). With G17 the
+dequantisation itself is cheap, but at P=64 it is still 164 ms of `pf.mix` and it competes with the GEMMs at P=512.
+`Gemm::cache_` keeps a group's fp16 buffer (`cache_get` dequantises it once on the compute stream, `take` returns the
+cached pointer with no slot, `prefetch` skips a cached group, `held_p_` gives `run_repeat` its pointer). Budget:
+`G9_DQ_CACHE_MB`, default **15 % of the card's VRAM**, and a group is only cached if 512 MB stay free for the chunk's
+activations — on a rig where the model is 4.5 GB of 8.6 GB that is self-limiting.
+A/B (`G9_DQ_CACHE_MB=0` vs default), second pass, graphs on: **64 tokens 322 → 315 ms, 256 → 497 → 492, 511 → 739 →
+729** (7–10 ms, 1.3 %). Kept: it is bounded, and it removes the last per-chunk fixed cost that is not a bandwidth wall.
+KLD 0.098808 / top 96.08 % and `--check-pf` unchanged → the cache is numerically a no-op (the same fp16 bits and the
+same GEMM; the check-pf moved 0.003541 → 0.003913 from G19 alone, see below).
+
+### G19. Expert items 16 rows wide (done: 1.26× on the kernel, a wash in the engine)
+
+A 511-token chunk has 5110 (token, expert) pairs over 512 experts — ~10 rows an expert, and with 8-row items 640–1024
+of them. `k_mv_q8_items_x4<NT>` is now templated on the width and `mv_q8_items_nt_y16()` returns **16** for an fp16
+MXFP4 matrix with `rem == 0` (`G9_MX4_IT8=1`: 8, the A/B knob): one item an expert for most experts, the expert's
+weights read once instead of 1.25×, and the per-block expansion of the 17-byte blocks amortised over twice the
+columns. 16 partials a lane in LDS means 4 waves a block (`S16 = min(S, 4)`, 16 KB smem, 3 blocks a CU).
+`g9-itembench` (x4f16, 10 tokens an expert): window 8 → 16 gives **1595 → 1263 µs** (2.02 → 2.55 TMAC/s) at 64
+experts, and **12752 → 9878 µs** (2.02 → 2.61) at 512 experts — the same ratio at the engine's scale. Checked against
+the int8 items kernel: 0 bad, max diff 9.4e-4.
+In the engine it is a **tie**: three A/B runs each, graphs on, 511 tokens — 8-row 733.0 / 732.2 / 728.9 ms (median
+732.2) against 16-row 729.7 / 729.5 / 732.2 (median 729.7), i.e. 2.5 ms inside the ±3 ms run-to-run spread (an earlier
+single A/B that read 766 vs 732 was a bad run: `G9_NM_PROF=1` shows the two identical, `pf.up` 157.9 vs 156.9 and
+`pf.dn` 104.4 vs 104.5). That the kernel gains 1.26× on its own and reads 20 % fewer expert bytes yet the chunk does
+not move is left open (candidates: the 16-row stride over the 21 MB `y16`, the partial items' `v_readlane_b32`
+epilogue, the launch's fewer/z-blocks).
+Kept at 16 (no cost, fewer items, less weight traffic) with `G9_MX4_IT8=1` to get the 8-row kernel back.
+`--check-pf` moves 0.003541 → **0.003913** (max 0.0178, same top 100 %, PASS) because the wave stride over the k
+blocks (`SG = S * gridDim.y`) is 4 instead of 8 → a different fp32 accumulation order; KLD unchanged.
+
+## 5. Order of work (as executed)
 
 Done this round, in this order: **G0** → **G1** (with G7 and the warm-up) → **G9** → **G4+G5** → **G3** → the fp16
 pair sums and the fp16 hop (G2's cheap half, G10's cheap half) → **G11** (both gates) → the head instrumentation

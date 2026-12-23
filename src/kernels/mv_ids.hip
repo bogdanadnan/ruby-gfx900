@@ -215,15 +215,18 @@ __global__ void __launch_bounds__(256) k_q8_to_f16_x4(const block_q8_1 * __restr
     }
 }
 
-// G15: the MXFP4 items in fp16 (mv_q8_body_x4f16): y16 = the q8_1 blocks' values as halves, ys16 halves a row
+// G15: the MXFP4 items in fp16 (mv_q8_body_x4f16): y16 = the q8_1 blocks' values as halves, ys16 halves a row.
+// G19: NT 16 -- an expert's weights are read once for up to 16 rows (the chunk's ~10 rows an expert) and the per-block
+// expansion is amortised over twice the columns.
+template <int NT>
 __global__ void __launch_bounds__(512) k_mv_q8_items_x4(const uint8_t * __restrict__ W0, size_t mat_bytes, const int2 * __restrict__ items,
         const __half * __restrict__ y16, int64_t ys16, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb_full, size_t rg_bytes) {
     const int2 it = items[blockIdx.z];
     const int nr = it.x >> 16;
     if (nr <= 0) return;
-    mv_q8_body_x4f16<8>(W0 + (size_t) (it.x & 0xFFFF) * mat_bytes, y16 + (int64_t) it.y * ys16, ys16, y + (int64_t) it.y * ys, ys,
-                         out + (int64_t) it.y * os, os, N, nsb_full, rg_bytes, 0, nr);
+    mv_q8_body_x4f16<NT>(W0 + (size_t) (it.x & 0xFFFF) * mat_bytes, y16 + (int64_t) it.y * ys16, ys16, y + (int64_t) it.y * ys, ys,
+                          out + (int64_t) it.y * os, os, N, nsb_full, rg_bytes, 0, nr);
 }
 
 __global__ void __launch_bounds__(512) k_mv_q8_ids_x4(const uint8_t * __restrict__ W0, size_t mat_bytes, const int * __restrict__ ids,
@@ -249,8 +252,15 @@ static void launch_items(const DevMat & W, const int2 * it, int n, const block_q
     const dim3 grid((unsigned) L.n_rg, 1, (unsigned) n);
     if constexpr (T == GGML_TYPE_MXFP4)
         if (y16 && L.rem == 0 && mv_x4f16()) {
-            k_mv_q8_items_x4<<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, it, y16, ys16, y, ys, out, os, (int) L.N,
-                                                                             (int) L.nsb_full, L.rg_bytes);
+            if (mv_q8_items_nt_y16(W) >= 16) {
+                // NT 16 fills the reduce buffer: 4 waves a block (16 KB LDS) keeps 3 blocks a CU
+                const int S16 = std::min(S, 4);
+                k_mv_q8_items_x4<16><<<grid, 64 * S16, 16 * S16 * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, it, y16, ys16, y, ys, out, os,
+                                                                                          (int) L.N, (int) L.nsb_full, L.rg_bytes);
+            }
+            else
+                k_mv_q8_items_x4<8><<<grid, 64 * S, 8 * S * 64 * sizeof(float), s>>>(W.d, L.mat_bytes, it, y16, ys16, y, ys, out, os,
+                                                                                     (int) L.N, (int) L.nsb_full, L.rg_bytes);
             return;
         }
 #define G9_IA W.d, L.mat_bytes, it, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes
@@ -268,6 +278,15 @@ static void launch_items(const DevMat & W, const int2 * it, int n, const block_q
     C(GGML_TYPE_Q2_0) C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) \
     C(GGML_TYPE_Q6_K) C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S) \
     C(GGML_TYPE_IQ1_M) C(GGML_TYPE_IQ4_NL) C(GGML_TYPE_IQ4_XS)
+
+int mv_q8_items_nt_y16(const DevMat & W) {
+    if (W.L.row || !W.quant()) return 0;
+    if (W.L.type == GGML_TYPE_MXFP4) {
+        if (!(mv_x4f16() && W.L.rem == 0)) return 0;
+        return getenv("G9_MX4_IT8") && *getenv("G9_MX4_IT8") ? 8 : 16;   // G9_MX4_IT8: 8-row items (A/B)
+    }
+    return mv_q8_items_nt(W);
+}
 
 int mv_q8_items_nt(const DevMat & W) {
     if (W.L.row || !W.quant()) return 0;

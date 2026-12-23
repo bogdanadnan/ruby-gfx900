@@ -37,6 +37,7 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
 // G15: q8_1 blocks (y, ys blocks a row) -> the same int8 values as fp16 (y16, ys16 = K halves a row), nb rows of K / 32 blocks
 void mv_q8_to_f16_x4(const void * y, int64_t ys, void * y16, int64_t ys16, int rows, int64_t K, hipStream_t s);
 bool mv_x4f16();   // G15: the fp16 MXFP4 path (G9_MX4_F16=0: off)
+int mv_q8_items_nt_y16(const DevMat & W);   // G19: the item width of mv_q8_items when y16 is given (16 for MXFP4, else 0)
 // mv_q8_ids of two matrices of one type and layout (MoE gate and up) in one launch, each with mv_q8_ids's arithmetic:
 // oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,

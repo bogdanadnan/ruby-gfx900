@@ -1353,6 +1353,15 @@ Gemm::Gemm(hipStream_t s, bool own_queue) : st_(s) {
     G9_RB(rocblas_set_atomics_mode(h, rocblas_atomics_not_allowed));   // the same bits every run (and on both cards of a split)
     h_ = h;
     prof_ = getenv("G9_GEMM_PROF") != nullptr;
+    {   // G18: the fp16 dense weights kept across chunks: G9_DQ_CACHE_MB (0 off), default 15 % of the card's VRAM
+        const char * e = getenv("G9_DQ_CACHE_MB");
+        if (e && *e) cache_max_ = (size_t) atoll(e) << 20;
+        else {
+            size_t tot = 0, fr = 0;
+            if (hipMemGetInfo(&fr, &tot) == hipSuccess) cache_max_ = tot / 100 * 15;
+            else (void) hipGetLastError();
+        }
+    }
     prof_verbose = getenv("G9_GEMM_PROF") && atoi(getenv("G9_GEMM_PROF")) >= 2;
     pipe_ = getenv("G9_GEMM_SYNC") == nullptr && !prof_;
     { if (own_queue) sdq_ = stream_own_queue(0); else G9_CK(hipStreamCreateWithFlags(&sdq_, hipStreamNonBlocking)); }
@@ -1416,6 +1425,28 @@ void Gemm::dq_group(const Grp & g, void * dst, bool trans, hipStream_t s) {
     }
 }
 
+// G18: the fp16 weights of a group kept across chunks
+int Gemm::cache_find(const Grp & g) const {
+    for (int i = 0; i < (int) cache_.size(); ++i) if (cache_[i].g == g) return i;
+    return -1;
+}
+int Gemm::cache_get(const Grp & g, bool trans) {
+    if (cache_max_ == 0 || !trans || g.i8 || g.q8v || g.n < 1) return -1;
+    if (const int f = cache_find(g); f >= 0) return f;
+    const size_t bytes = g.bytes();
+    if (cache_bytes_ + bytes > cache_max_) return -1;
+    size_t fr = 0, tot = 0;
+    if (hipMemGetInfo(&fr, &tot) != hipSuccess) { (void) hipGetLastError(); return -1; }
+    if (fr < bytes + (512ull << 20)) return -1;   // leave headroom for the chunk's activations
+    cache_.emplace_back();
+    CacheEnt & e = cache_.back();
+    e.g = g;
+    e.buf.alloc(bytes);
+    dq_group(g, e.buf.p, true, st_);
+    cache_bytes_ += bytes;
+    return (int) cache_.size() - 1;
+}
+
 // G9_GEMM_HSTAT: the calls whose host time passed 1 ms (a new shape's rocBLAS lookup, a slot alloc) with their shape
 static bool gemm_hstat() { static const bool v = getenv("G9_GEMM_HSTAT") != nullptr; return v; }
 
@@ -1425,6 +1456,7 @@ void Gemm::prefetch(int i) {
     const int s = i & 1;
     const Grp & g = sched_[i];
     if (g.q8v) return;   // read in place: nothing to dequantise; run_i8 prefetches i + 1 when it runs
+    if (cache_find(g) >= 0) { slot_mat_[s] = Grp(); slot_pos_[s] = -1; return; }   // G18: kept, nothing to dequantise
     const size_t bytes = g.bytes();
     const bool hs = gemm_hstat();
     auto t0 = std::chrono::steady_clock::now();
@@ -1455,6 +1487,11 @@ const void * Gemm::take(const Grp & g, bool trans, int & slot) {
     const int i = pos_++;
     cur_.push_back(g);
     slot = -1;
+    if (const int ci = cache_get(g, trans); ci >= 0) {   // G18: kept from an earlier chunk
+        slot_mat_[i & 1] = Grp(); slot_pos_[i & 1] = -1;
+        prefetch(i + 1);
+        return cache_[ci].buf.p;
+    }
     if (pipe_ && trans && !off_ && slot_pos_[i & 1] == i && slot_mat_[i & 1] == g) {   // prefetched
         slot = i & 1;
         auto tw = std::chrono::steady_clock::now();
@@ -1476,7 +1513,7 @@ const void * Gemm::take(const Grp & g, bool trans, int & slot) {
 void Gemm::begin() {
     if (!cur_.empty()) sched_ = cur_;   // the order the last chunk ran its matmuls in
     cur_.clear(); pos_ = 0; off_ = false;
-    held_ = nullptr; held_slot_ = -1;
+    held_ = nullptr; held_slot_ = -1; held_p_ = nullptr;
     slot_mat_[0] = slot_mat_[1] = Grp(); slot_pos_[0] = slot_pos_[1] = -1;
     reserve();
     prefetch(0);
@@ -1565,7 +1602,7 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
     int slot = -1;
     const void * wp = take(g, !notrans, slot);
     const double h_take = hst ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count() : 0.0;
-    held_ = nw == 1 ? g.w[0] : nullptr; held_slot_ = slot >= 0 ? slot : 0;
+    held_ = nw == 1 ? g.w[0] : nullptr; held_slot_ = slot >= 0 ? slot : 0; held_p_ = wp;
     if (prof_) G9_CK(hipEventRecord(e1, st_));
     mm_f16(g, wp, x, ldx, out, nt, slot);
     const double h_mm = hst ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count() : 0.0;
@@ -1789,10 +1826,10 @@ void Gemm::mm_f16(const Grp & g, const void * wp, const float * x, int64_t ldx, 
 // the same matrix as the previous run_multi, its fp16 weights still in the slot: no dequant (the head's blocks)
 bool Gemm::run_repeat(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt) {
     if (ldo != W.L.N) throw std::runtime_error("gemm: ldo != N");
-    if (!pipe_ || held_slot_ < 0 || held_ != &W) return false;
+    if (!pipe_ || held_slot_ < 0 || held_ != &W || !held_p_) return false;
     Grp g; g.n = 1; g.w[0] = &W;
     float * o = out;
-    mm_f16(g, slot_[held_slot_].p, x, ldx, &o, nt, held_slot_);
+    mm_f16(g, held_p_, x, ldx, &o, nt, held_slot_);
     return true;
 }
 

@@ -3653,9 +3653,10 @@ void Nemochonk::run_moe_pf(int il, int P) {
     // width's tokens. G4: the grouping on the card (k_nm_moe_group), the kernels launched for the most items a chunk can
     // have (fillers return): no ids readback, no stream sync a layer. G5: an item carries its row count, the rows are
     // packed (ns = nz), the item computes only its rows.
-    const int nt_it = std::min(8, mv_q8_items_nt(Wu));
-    const bool items = nt_it >= 2 && mv_q8_items_nt(Wu) == mv_q8_items_nt(Wd) && !nm_noitems();
-    const bool x4 = mv_x4f16() && items && Wu.L.type == GGML_TYPE_MXFP4 && Wu.L.rem == 0 && Wd.L.type == GGML_TYPE_MXFP4 && Wd.L.rem == 0;
+    const bool x4 = mv_x4f16() && !nm_noitems() && Wu.L.type == GGML_TYPE_MXFP4 && Wu.L.rem == 0 && Wd.L.type == GGML_TYPE_MXFP4 &&
+                    Wd.L.rem == 0 && mv_q8_items_nt(Wd) >= 2;   // G15/G19: the fp16 MXFP4 items (16 rows an item)
+    const int nt_it = x4 ? std::min(16, mv_q8_items_nt_y16(Wu)) : std::min(8, mv_q8_items_nt(Wu));
+    const bool items = nt_it >= 2 && (x4 || mv_q8_items_nt(Wu) == mv_q8_items_nt(Wd)) && !nm_noitems();
     const int imax = items ? (int) std::min<int64_t>(nz, nz / nt_it + NE) : 0;
     const int ns = nz;
     if (items) {
