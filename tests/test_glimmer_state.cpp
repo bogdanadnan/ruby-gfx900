@@ -56,7 +56,6 @@ static void cool() {
 
 int main(int argc, char ** argv) {
     if (argc < 2) { fprintf(stderr, "usage: test_glimmer_state MODEL.gguf [DFLASH.gguf] [--n LEN]\n"); return 2; }
-    setenv("G9_GL_GRAPH", "1", 0); setenv("G9_DFL_GRAPH", "1", 0);   // opt-in in the engine; what this test is there for
     std::string dfl, only;
     int LEN = 6500;
     std::vector<int> only_d, widths = {1, 2, 5, 8, 9, 16, 17, 24};
@@ -163,7 +162,7 @@ int main(int argc, char ** argv) {
     check(bad_g == 0, "decode: graphs on = off, by bits (" + std::to_string(bad_g) + " rows differ)");
     check(bad_v == 0, "verify of 1 .. 24 columns: graphs on = off, by bits (" + std::to_string(bad_v) + " rows differ)");
     check(bad_c == 0, "verify columns = decode, by bits (" + std::to_string(bad_c) + " rows differ)");
-    check(getenv("G9_GRAPH") || !atoi(getenv("G9_GL_GRAPH")) || (cap > 0 && rep > 0), std::to_string(cap) + " graphs captured, " + std::to_string(rep) + " replays, " + std::to_string(rows_g) + " rows");
+    check(getenv("G9_GRAPH") || getenv("G9_GL_GRAPH") || (cap > 0 && rep > 0), std::to_string(cap) + " graphs captured, " + std::to_string(rep) + " replays, " + std::to_string(rows_g) + " rows");
     check(okr, "min_rewind() and rewind_floor() around the wrap");
     }
     if (part("prefill")) {

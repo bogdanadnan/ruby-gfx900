@@ -47,7 +47,7 @@ static int gl_nch_up(int n, int cap) {
 }
 
 bool Glimmer::graph_begin(int nt, int lm, const float * host, bool gemm, bool w4y_direct) {
-    static const bool env = env_int("G9_GL_GRAPH", 0) != 0 && DGraphs::enabled();
+    static const bool env = env_int("G9_GL_GRAPH", 1) != 0 && DGraphs::enabled();
     // both ranks must decide alike (the order of the head and the ingest depends on it): only on what they share
     if (!env || !gr_on_ || gemm || host || nt > NMAX || !(lm == 2 || (lm == 1 && nt == 1)) || n_past_ < 64) return false;
     if (dev_ < 0 || dev_ >= 16 || (comm_ && comm_->dev[0] == comm_->dev[1])) return false;
