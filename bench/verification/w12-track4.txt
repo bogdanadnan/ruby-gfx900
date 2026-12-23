@@ -1,5 +1,3 @@
-STATUS 2026-12-23: INCOMPLETE. toaster stopped answering while the last GPU runs were queued. Lines marked PENDING have no result.
-
 Wave 12 track 4: split matvec build, two-card fit check, thermal guardrails, release prep
 Base c013e63 (gfx900-mi25). toaster: Xeon W-2125 (4 cores / 8 threads), 2 x MI25 (gfx900, 16 GiB), ROCm 6.3.4 build container
 (ruby-gfx900-build:latest), Release, -DGPU_TARGETS=gfx900. Every GPU run under /tmp/bench.lock, started below 50 C edge, watched by
@@ -43,8 +41,33 @@ Qwen4-35B-A3B UD-Q4_K_XL
   before the fix (same kernels):
     g9-mvtest --match blk., 1 and 4 columns: PASS, 21 tensors each, 0 failed (bit-identical to the generic kernels)
     g9-dqtest, G9_DQ_SKIP_BIG=1, plain and --multi: PASS, 491 matrices each, 0 failed
-  PENDING: kernel launch counts and greedy text, before vs after, on Qwen4, Qwen3.8-27B (G9_TSPLIT) and Muse Glimmer 1.5
-  PENDING: speed before vs after
+
+Kernel launches, before vs after, same g9-gen command (HIP log, both cards summed):       launches  kernels  difference
+  Qwen4, row split + host KV, --mtp auto, 60 tokens                                          31199      124  Q8_0 only, below
+  Qwen4, row split + host KV, G9_R11_PACK=1, no drafts, 20 tokens                            24435       66  none
+  Qwen3.8-27B UD-Q6_K, G9_TSPLIT=0,1, 40 tokens                                              75553       44  none
+  Muse Glimmer 1.5 UD-Q4_K_XL, G9_TSPLIT=0,1, 40 tokens                                      45370       23  none
+  Q8_0 k_mv_fastn at 2, 3 and 4 columns now launches variant 0, not 2 (1276, 180 and 180 launches): one of the pruned duplicates. All
+  variants of it had the same machine code before.
+
+Greedy text, 3 runs a build, alternating, ~2000 token prompt (edit_src.py). Distinct texts of 3:       before   after
+  Qwen4, --mtp auto, 229 tokens                                                                 1       1  (all six the same)
+  Qwen4, no drafts, 300 tokens                                                                  3       3
+  Qwen4, no drafts, G9_R11_PACK=1, 20 tokens                                                    3       2
+  Qwen3.8-27B, G9_TSPLIT, 40 tokens                                                             3       3
+  Muse Glimmer 1.5, G9_TSPLIT, 100 tokens                                                       3       3
+  So a different text before and after says nothing on these prompts: c013e63 differs from itself (docs/verification.md says so for the
+  server). Use --check-n, not a text diff, to test a build.
+
+Speed, before vs after (tok/s, each run listed; Qwen4 with G9_RSPLIT=0,1 G9_KV_HOST=1):
+  Qwen4 --pp 8192 after its warm-up pass      1687 1688 1687 1662      1687 1683 1688 1685
+  Qwen4 decode, --mtp auto (same text)        199  213  213            213  201  199
+  Qwen4 decode, no drafts (texts differ)      104  103  102            101  102  102
+  Muse Glimmer 1.5 decode, G9_TSPLIT          36.2 37.8 37.5           37.6 37.5 38.6
+  No change once warm. The first pass of a process is about 1.8 s shorter (first 8192 tokens 6.8 and 6.7 s before, 5.0 and 5.0 after),
+  so g9-gen's one-shot "prefill" figure rises from about 690 to 1700 tok/s, and the 27B's 40-token decode from 16 to 22, with no change
+  in the kernels: do not quote either as a speedup. Presumably less code to load, and part of it now loaded before the timer starts;
+  not measured separately.
 
 === 2. g9-info --fit on two cards ===
 g9-loader-test: 66 checks, all passed; 69 with the Qwen4 file and its MTP head. New: the cards of a run under G9_TSPLIT, G9_SPLIT,
@@ -61,13 +84,42 @@ most context that fits, f16 KV, MTP on, 16.98 GB free a card (`g9-info MODEL --f
   "before" sized one card whatever was set; Glimmer printed its ranks but took no drafter.
 --fit gpu (17.15 GB free a card): Qwen4, row split + host KV + MTP: --ctx 498688, the number g9-server printed for the same setup in
   wave 10 (w10-integration.txt). Qwen3.8-27B, G9_TSPLIT=0,1: --ctx 103424.
-PENDING: g9-server's own fit line on this build, and the VRAM it really holds, next to these
+
+Against g9-server on this build, same settings and moment (most context); then VRAM in use after a load, GB a card, card 0 / card 1:
+                                                                  g9-info   g9-server    load at --ctx   estimate      in use
+  Qwen4, G9_RSPLIT + G9_KV_HOST=1, MTP                             498688      498688           196608       16.9   15.07 / 15.05
+  Qwen3.8-27B, G9_TSPLIT, MTP off                                  115712      115712            65536       15.5   14.37 / 13.02
+  Qwen3.8-27B, G9_SPLIT, MTP off (K = 35 in both)                  114688      114688                        15.5   14.19 / 14.30
+  Muse Glimmer 1.5, G9_TSPLIT                                     1048576     1166336           131072       10.2    9.47 /  9.47
+  Glimmer: g9-info stops at the model's training context, the server's line does not. The estimate is 0.7 to 1.8 GB above what is used
+  (it is for the fuller card), so it errs towards a smaller context.
 
 === 3. thermal guardrails and power caps ===
 mi25-kit/test-mi25-thermal.sh (fake hwmon files): 15 checks, all passed. On the real cards the watchdog stopped a g9-mvtest run by itself
 at HBM 80 C (card 0; edge 57, junction 66). A fan daemon on that host trims a card's cap too, and the script reported it.
-PENDING: decode, pp8192, power and temperatures at 250 / 220 / 200 W. mi25-kit/cap-sweep.sh is written and was queued; it has produced no
-  result seen here, and --cap has not been seen to work on the real cards.
+The 80 C HBM limit also stopped a Qwen3.8-27B G9_TSPLIT run (2023-token prefill + 100 tokens, started below 50 C edge); the c013e63
+build reached 79 C on the same command. That model at 250 W sits at the limit.
+
+Power caps, mi25-kit/cap-sweep.sh, Qwen4, row split + host KV, two passes a cap (250 220 200 200 220 250), all 18 runs passed, the cap
+held in every sample and was back at 250 W after each run (tok/s of each pass; the highest reading of either card):
+  cap a card                                  250 W            220 W            200 W
+  prefill, --pp 8192, after warm-up           1687  1686       1673  1674       1659  1660     (-0.8 %, -1.6 %)
+    peak W, both cards                        464   472        440   446        414   416
+    peak junction / HBM, C                    79 / 70          77 / 70          76 / 68
+  decode, --mtp auto                          201   205        204   204        206   207
+  decode, no drafts                           109   107        110   107        108   108
+    peak junction / HBM, C                    68 / 68          68 / 68          68 / 68
+  Decode never draws more than 185 W a card, so none of these caps touches it. Prefill does, and loses little. These are short runs
+  (three 5 s prefills, 4 to 8 s of decode): a long load gets hotter, and what a cap is worth there was not measured.
+
+toaster crashed during the first attempt at this sweep (2026-12-23 08:33 UTC; it was rebooted at 11:06). All five --pp 8192 runs of that
+attempt had aborted with "qwen4: context full" (g9-gen's default --ctx is 4096: an error in the script), and the script went on. One
+second after the fifth exited, the kernel logged VT-d "Invalidation Time-out" errors (a card no longer answering the IOMMU), and at
+08:33:40 a hard lockup of the CPU that was releasing that process in amdgpu (kfd_process_wq_release). So the aborted run is the
+likely trigger; four aborts before it did no visible harm. Temperatures were far below the limits (junction 55 C at most in these
+runs) and the cap was 220 W. Since then: the script passes --ctx 16384 and ends at the first failed run or kernel error, and
+w12_gates.sh counts these errors as well. Earlier in that boot (2026-12-22 23:14 to 00:25) both cards had logged IOMMU write faults,
+from runs not identified. None of either in the runs after the reboot.
 
 === 4. release prep ===
 Branches (2026-12-22, after git fetch). Merged into gfx900-mi25 and safe to delete: feat/muse-glimmer-1.5, fix/tsplit-fit-check,

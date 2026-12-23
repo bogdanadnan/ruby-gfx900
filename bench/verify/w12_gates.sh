@@ -8,7 +8,7 @@
 # MOUNT="-v /models:/models" (more docker volumes), PROMPTS="a.txt b.py" (check-n prompts), SPEED=0 (skip the timed runs).
 # Every GPU step holds /tmp/bench.lock, starts below 50 C edge and runs under mi25-kit/mi25-thermal.sh (junction 85, HBM 80).
 # Exit code: the number of failed gates.
-# Not yet run end to end (2026-12-23): its steps were run by hand, see bench/verification/w12-track4.txt.
+# It ends early if the kernel log shows a GPU or IOMMU error: a card in that state can take the host down (w12-track4.txt).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 ROOT=$PWD
@@ -17,7 +17,7 @@ BIN=${BIN:-build/bin} IMAGE=${IMAGE-ruby-gfx900-build:latest} OUT=${1:-bench/ver
 PROMPTS=${PROMPTS:-tests/longprompt.txt} SPEED=${SPEED:-1}
 THERMAL=$ROOT/mi25-kit/mi25-thermal.sh
 NAME=w12gates-$$
-TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT; trap "exit 100" TERM
 fails=0
 : > "$OUT"
 say() { echo "$*" | tee -a "$OUT"; }
@@ -38,6 +38,9 @@ box() {
     $(for g in video render; do getent group $g | awk -F: '{print "--group-add " $3}'; done) \
     -e HOME=/tmp "${e[@]}" "${vols[@]}" ${MOUNT:-} -w "$ROOT" "$IMAGE" "$@"
 }
+kernel_bad() {
+  (sudo -n dmesg --since "@$since" 2>/dev/null || journalctl -k --since "@$since" 2>/dev/null) | grep -ciE 'page fault|ring .* timeout|gpu reset|VM_L2|Invalidation Time-out|DMA (Read|Write).*fault|LOCKUP'
+}
 gpu() {   # box, under the lock and the watchdog
   export -f box; export IMAGE NAME ROOT MOUNT
   exec 9> /tmp/bench.lock; flock 9
@@ -46,6 +49,8 @@ gpu() {   # box, under the lock and the watchdog
   "$THERMAL" run --on-stop "docker kill $NAME" -- bash -c "$lines; box \"\$@\"" _ "$@" 2> >(tee "$TMP/err" >&2)
   local rc=$?
   exec 9>&-
+  local bad; bad=$(kernel_bad)
+  ((bad == 0)) || { echo "FAIL  $bad GPU or IOMMU errors in the kernel log after: $*; stopped" | tee -a "$OUT" >&2; kill -TERM $$; }
   return $rc
 }
 
@@ -81,7 +86,7 @@ for p in $PROMPTS; do
 done
 
 say ""; say "=== g9-info --fit gpu (the cards' free memory now) ==="
-fit() { say "-- $*"; gpu "$@" 2>&1 | grep -v mi25-thermal | tail -8 | tee -a "$OUT"; }
+fit() { say "-- $*"; gpu "$@" 2>&1 | sed -n '/^ *fit (/,$p' | grep -v mi25-thermal | tee -a "$OUT"; }
 fit G9_RSPLIT=0,1 G9_KV_HOST=1 "$BIN/g9-info" "$QWEN4" --fit gpu --mtp-file "$MTP"
 [[ -n ${QWEN27:-} ]] && fit G9_TSPLIT=0,1 "$BIN/g9-info" "$QWEN27" --fit gpu
 [[ -n ${GLIMMER:-} ]] && fit G9_TSPLIT=0,1 "$BIN/g9-info" "$GLIMMER" --fit gpu
@@ -91,14 +96,14 @@ if ((SPEED)); then
   p=${PROMPTS%% *}
   for a in "--mtp 0 -n 400 -f $p" "--mtp auto -n 400 -f $p" "--pp 8192"; do
     # shellcheck disable=SC2086
-    gpu G9_RSPLIT=0,1 G9_KV_HOST=1 "$BIN/g9-gen" "$QWEN4" --mtp-file "$MTP" $a > "$TMP/o" 2>&1; rc=$?
-    verdict $rc "g9-gen $a"; grep -E 'tok/s|mi25-thermal' "$TMP/o" | sed 's/^/      /' | tee -a "$OUT"
+    gpu G9_RSPLIT=0,1 G9_KV_HOST=1 "$BIN/g9-gen" "$QWEN4" --mtp-file "$MTP" --ctx 16384 $a > "$TMP/o" 2>&1; rc=$?
+    verdict $rc "g9-gen $a"; grep -E 'tok/s|mi25-thermal|exceeds|what\(\)' "$TMP/o" | sed 's/^/      /' | tee -a "$OUT"
   done
 fi
 
 say ""; say "=== kernel log since the start ==="
-bad=$( (sudo -n dmesg --since "@$since" 2>/dev/null || journalctl -k --since "@$since" 2>/dev/null) | grep -ciE 'page fault|ring .* timeout|gpu reset|VM_L2')
-((bad == 0)); verdict $? "$bad page faults, ring timeouts or GPU resets"
+bad=$(kernel_bad)
+((bad == 0)); verdict $? "$bad page faults, ring timeouts, GPU resets or IOMMU errors"
 "$THERMAL" status | tee -a "$OUT"
 say ""; say "$fails gate(s) failed"
 exit $((fails > 99 ? 99 : fails))

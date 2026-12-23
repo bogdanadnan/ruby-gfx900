@@ -132,8 +132,19 @@ sudo ./mi25-thermal.sh run --floor 180 --soft 80 -- ./long-prefill.sh
 
 ### What a lower cap costs
 
-Not measured yet. [`cap-sweep.sh`](cap-sweep.sh) runs decode and an 8192-token prefill at 250, 220 and 200 W and prints
-speed, power and peak temperatures for each:
+Qwen4-35B-A3B UD-Q4_K_XL on two MI25s (row split, host KV), mean of two passes, 2026-12-23:
+
+| Cap per card | Prefill, 8192 tokens | Decode, MTP drafts | Decode, no drafts | Peak power in prefill, both cards | Peak junction / HBM2 |
+|---|---|---|---|---|---|
+| 250 W | 1686 tok/s | 203 tok/s | 108 tok/s | 472 W | 79 / 70 °C |
+| 220 W | 1674 tok/s (-0.8 %) | 204 tok/s | 109 tok/s | 446 W | 77 / 70 °C |
+| 200 W | 1659 tok/s (-1.6 %) | 207 tok/s | 108 tok/s | 416 W | 76 / 68 °C |
+
+Decode never drew more than 185 W a card, so these caps do not touch it; its differences are run-to-run spread. The runs
+were short (5 s a prefill), so the temperatures of a long load, and what a cap saves there, are not measured.
+
+[`cap-sweep.sh`](cap-sweep.sh) made the table. It stops at the first run that fails or leaves a GPU or IOMMU error in the
+kernel log:
 
 ```bash
 MODEL=/models/model.gguf MTP=/models/mtp.gguf PROMPT=/path/prompt.txt ./cap-sweep.sh /tmp/sweep
