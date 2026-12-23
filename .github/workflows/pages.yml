@@ -1,0 +1,201 @@
+name: Publish Write-Up to GitHub Pages
+
+on:
+  push:
+    branches:
+      - gfx900-mi25
+    paths:
+      - 'docs/writeup.md'
+      - 'docs/verification.md'
+      - 'charts/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Render writeup.md and verification.md to static HTML
+        run: |
+          python3 -m pip install --quiet markdown
+          python3 - <<'PY'
+          import html
+          import os
+          import re
+          import shutil
+          from pathlib import Path
+          import markdown
+
+          SITE = Path("_site")
+          SITE.mkdir(exist_ok=True)
+          (SITE / ".nojekyll").write_text("", encoding="utf-8")
+
+          charts_out = SITE / "charts"
+          charts_out.mkdir(exist_ok=True)
+          for p in Path("charts").iterdir():
+              if p.suffix.lower() in {".png", ".gif", ".svg"}:
+                  shutil.copy2(p, charts_out / p.name)
+
+          REPO = "https://github.com/vega-bench/ruby-gfx900"
+          BLOB = f"{REPO}/blob/gfx900-mi25"
+          TREE = f"{REPO}/tree/gfx900-mi25"
+          BASE_URL = "https://vega-bench.github.io/ruby-gfx900"
+
+          def rewrite_links(md_text: str) -> str:
+              # Charts hosted alongside HTML
+              md_text = md_text.replace("(../charts/", "(charts/")
+              # Cross-page link between writeup and verification
+              md_text = md_text.replace("(verification.md)", "(verification.html)")
+              md_text = md_text.replace("(writeup.md)", "(index.html)")
+              # Repo directory & file links
+              md_text = re.sub(r"\(\.\./(bench/verification/?|bench/verify/?|mi25-kit/?)\)", rf"({TREE}/\1)", md_text)
+              md_text = re.sub(r"\(\.\./(bench/[^)]+|charts/[^)]+|mi25-kit/[^)]+)\)", rf"({BLOB}/\1)", md_text)
+              md_text = re.sub(r"\((dev/[^)]+)\)", rf"({BLOB}/docs/\1)", md_text)
+              return md_text
+
+          CSS = """
+          :root {
+            --bg: #ffffff; --fg: #111827; --muted: #4b5563; --border: #e5e7eb;
+            --code-bg: #f3f4f6; --link: #2563eb; --accent: #0f766e; --nav-bg: rgba(255,255,255,0.92);
+          }
+          @media (prefers-color-scheme: dark) {
+            :root {
+              --bg: #0d1117; --fg: #e6edf3; --muted: #8b949e; --border: #30363d;
+              --code-bg: #161b22; --link: #58a6ff; --accent: #2dd4bf; --nav-bg: rgba(13,17,23,0.92);
+            }
+          }
+          * { box-sizing: border-box; }
+          body {
+            margin: 0; background: var(--bg); color: var(--fg);
+            font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+          }
+          header.topbar {
+            position: sticky; top: 0; z-index: 10; backdrop-filter: blur(8px);
+            background: var(--nav-bg); border-bottom: 1px solid var(--border);
+          }
+          nav.inner {
+            max-width: 900px; margin: 0 auto; padding: 0.7rem 1.25rem;
+            display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; justify-content: space-between;
+          }
+          .brand { font-weight: 700; color: var(--fg); text-decoration: none; letter-spacing: -0.01em; }
+          .nav-links { display: flex; flex-wrap: wrap; gap: 0.9rem; font-size: 0.92rem; }
+          .nav-links a { color: var(--muted); text-decoration: none; }
+          .nav-links a:hover, .nav-links a.active { color: var(--link); }
+          main { max-width: 900px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+          h1 { font-size: 1.95rem; line-height: 1.25; margin-top: 0; letter-spacing: -0.02em; }
+          h2 { font-size: 1.4rem; margin-top: 2.25rem; padding-bottom: 0.3rem; border-bottom: 1px solid var(--border); }
+          h3 { font-size: 1.12rem; margin-top: 1.5rem; }
+          a { color: var(--link); }
+          img { max-width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--border); display: block; margin: 1.1rem auto; }
+          code { background: var(--code-bg); padding: 0.14em 0.35em; border-radius: 4px; font-size: 0.9em; }
+          pre { background: var(--code-bg); padding: 1rem; border-radius: 8px; overflow-x: auto; border: 1px solid var(--border); }
+          pre code { background: none; padding: 0; font-size: 0.86rem; }
+          blockquote { margin: 1rem 0; padding: 0.25rem 1rem; border-left: 3px solid var(--accent); color: var(--muted); }
+          table { width: 100%; border-collapse: collapse; margin: 1.2rem 0; font-size: 0.92rem; display: block; overflow-x: auto; }
+          th, td { border: 1px solid var(--border); padding: 0.5rem 0.7rem; text-align: left; }
+          th { background: var(--code-bg); }
+          hr { border: 0; border-top: 1px solid var(--border); margin: 2rem 0; }
+          footer { max-width: 900px; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.9rem; }
+          """
+
+          def render_page(src: Path, out_name: str, title: str, desc: str, og_image: str, active: str) -> None:
+              raw = rewrite_links(src.read_text(encoding="utf-8"))
+              body_html = markdown.markdown(
+                  raw,
+                  extensions=["tables", "fenced_code", "toc", "sane_lists"],
+              )
+              page_url = f"{BASE_URL}/" if out_name == "index.html" else f"{BASE_URL}/{out_name}"
+              doc = f"""<!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>{html.escape(title)}</title>
+            <meta name="description" content="{html.escape(desc)}">
+            <meta property="og:type" content="article">
+            <meta property="og:title" content="{html.escape(title)}">
+            <meta property="og:description" content="{html.escape(desc)}">
+            <meta property="og:url" content="{html.escape(page_url)}">
+            <meta property="og:image" content="{BASE_URL}/{og_image}">
+            <meta name="twitter:card" content="summary_large_image">
+            <meta name="twitter:title" content="{html.escape(title)}">
+            <meta name="twitter:description" content="{html.escape(desc)}">
+            <meta name="twitter:image" content="{BASE_URL}/{og_image}">
+            <style>{CSS}</style>
+          </head>
+          <body>
+            <header class="topbar">
+              <nav class="inner">
+                <a class="brand" href="index.html">ruby-gfx900</a>
+                <div class="nav-links">
+                  <a href="index.html" class="{'active' if active == 'writeup' else ''}">Engineering Write-Up</a>
+                  <a href="verification.html" class="{'active' if active == 'verification' else ''}">Verification Report</a>
+                  <a href="{REPO}">GitHub Repo</a>
+                  <a href="{REPO}/releases/latest">Releases &amp; Docker</a>
+                  <a href="{TREE}/mi25-kit">MI25 250 W Kit</a>
+                  <a href="https://ko-fi.com/vegabench">Hardware Fund</a>
+                </div>
+              </nav>
+            </header>
+            <main>
+              {body_html}
+            </main>
+            <footer>
+              Published from <a href="{REPO}">vega-bench/ruby-gfx900</a> (MIT License).
+              Have a Vega 10 card? <a href="{REPO}/discussions/new?category=show-and-tell">Submit a Hardware Report</a>
+              or <a href="{REPO}/discussions">offer a 30-day GPU loan</a>.
+            </footer>
+          </body>
+          </html>
+          """
+              (SITE / out_name).write_text(doc, encoding="utf-8")
+
+          render_page(
+              Path("docs/writeup.md"),
+              "index.html",
+              "Resurrecting $120 AMD MI25 GPUs (gfx900) for 200+ tok/s Local LLM Inference — ruby-gfx900",
+              "How two $120 2017 AMD Instinct MI25 GPUs hit 179–230 tok/s cold code and 453–485 tok/s Claude Code edits at 196K context with custom HIP kernels, 16 GiB ReBAR, and a 56-line AVFS kernel module.",
+              "charts/progression.png",
+              "writeup",
+          )
+          render_page(
+              Path("docs/verification.md"),
+              "verification.html",
+              "Independent Third-Party Verification — ruby-gfx900",
+              "Zero-trust client wall-clock verification of ruby-gfx900 using llama-benchy 0.4.0, official openai and anthropic SDKs, KLD gates, and live ROCm/sysfs hardware proof.",
+              "charts/verification.png",
+              "verification",
+          )
+          print("Rendered _site/index.html and _site/verification.html")
+          PY
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

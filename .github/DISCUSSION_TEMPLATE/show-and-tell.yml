@@ -1,0 +1,56 @@
+title: "[Hardware Report] <GPU model(s)> — <Model> @ <tok/s>"
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share speeds and compatibility from your own `gfx900` (Vega 10) setup — **MI25, WX 9100, Vega Frontier Edition, RX Vega 56 / 64**, single-card or multi-card, stock power or 250 W unlocked! Verified reports help us expand the Community Hardware Matrix in `README.md`.
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU(s) & VRAM
+      description: Card model, count, VBIOS (stock or flashed), and PCIe link (e.g. x16, x8, OCuLink x4).
+      placeholder: "e.g. 1× Radeon Pro WX 9100 16 GiB (stock VBIOS, PCIe 3.0 x16)"
+    validations:
+      required: true
+
+  - type: input
+    id: power_cooling
+    attributes:
+      label: Power cap, cooling & ReBAR
+      description: Power cap (W), peak HBM2/junction temps, whether 16 GiB ReBAR is active, and whether vega10_avfs_keep is loaded.
+      placeholder: "e.g. 170 W cap, peak HBM2 64 C / junction 71 C, 16 GiB ReBAR on"
+    validations:
+      required: true
+
+  - type: input
+    id: build_info
+    attributes:
+      label: ruby-gfx900 release / commit & ROCm version
+      description: Release tag, Docker image tag, or git short SHA + OS/kernel.
+      placeholder: "e.g. v0.12-wave12 (GHCR image), Ubuntu 24.04, kernel 6.8"
+    validations:
+      required: true
+
+  - type: input
+    id: model_cmd
+    attributes:
+      label: Model, quant & launch flags
+      description: GGUF filename, MTP/DFlash file (if any), and key env vars (G9_RSPLIT, G9_TSPLIT, G9_SPLIT, G9_KV_HOST, --ctx).
+      placeholder: "e.g. Qwen4-35B-A3B-UD-Q4_K_XL, --ctx 32768 --mtp auto, G9_RSPLIT=0,1 G9_KV_HOST=1"
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured speeds (decode / prefill) & notes
+      description: Paste output from `./bench/verify/run_verification.sh`, `llama-benchy`, `g9-gen`, or `g9-info --fit`. Include any quirks or tips for other owners of this card.
+      placeholder: |
+        - Cold decode: ... tok/s
+        - Edit / lookup decode: ... tok/s
+        - Prefill (pp512 / pp2048): ... tok/s
+        - Notes:
+    validations:
+      required: true

@@ -3,7 +3,7 @@
 Each entry gives the symptom (usually the exact message), the cause and the fix. Messages starting with `ruby:` come
 from the Docker entrypoint; the others come from `g9-server`, `g9-gen` or `g9-info`.
 
-Not here? Read the [FAQ](faq.md), then ask in [Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions)
+Not here? Read the [FAQ](faq.md), then ask in [Discussions](https://github.com/vega-bench/ruby-gfx900/discussions)
 with the full log and the output of `g9-info` on your model file.
 
 - [The GPU is not found](#the-gpu-is-not-found)
@@ -15,6 +15,7 @@ with the full log and the output of `g9-info` on your model file.
 - [It is slower than expected](#it-is-slower-than-expected)
 - [MTP head files](#mtp-head-files)
 - [Garbled output, then an illegal instruction (MI25 / WX 9100)](#garbled-output-then-an-illegal-instruction-mi25--wx-9100)
+- [SMU mailbox failure / ring timeout on multi-GPU prefill (OCuLink, risers, x4 links)](#smu-mailbox-failure--ring-timeout-on-multi-gpu-prefill-oculink-risers-x4-links)
 - [Request errors](#request-errors)
 
 ## The GPU is not found
@@ -293,6 +294,25 @@ extra block in the GGUF (`blk.64.nextn.*` for Qwen3.8-27B).
   usually from a modified power table.
 - Fix: check the table and set state 3 back to stock: see
   [Check the HBM2 clock table](../mi25-kit/README.md#check-the-hbm2-clock-table).
+
+## SMU mailbox failure / ring timeout on multi-GPU prefill (OCuLink, risers, x4 links)
+
+**Kernel log prints `Failed to send message 0x39` / `0x63` / `0x3a` (`response 0x0`), followed by `ring gfx timeout` or `GPU Recovery Failed` during large fresh prefills in `G9_RSPLIT` or `G9_TSPLIT`**
+
+- Cause: sustained bidirectional PCIe bursts during multi-GPU prefill can expose a marginal PCIe link (pinched/damaged
+  OCuLink ribbon, loose M.2 adapter, riser cable, or power transient) or untested P2P over narrow x4 links.
+- Diagnose the PCIe link first (before spending another reboot):
+  ```bash
+  sudo lspci -vv -s <BDF> | grep -E 'LnkSta:|CESta:|UESta:|LaneErrStat'
+  ```
+  Look for `BadDLLP+`, `BadTLP+`, `Timeout+`, or non-zero `LaneErrStat` on either the GPU or its upstream bridge/adapter.
+  If those counters are set, inspect and reseat/replace the riser or OCuLink cable before testing further.
+- Safe fallbacks while isolating the link:
+  - **`G9_RS_P2P=0`**: force cross-card exchanges through host RAM instead of direct PCIe P2P (recommended on OCuLink/x4
+    links or topologies without full P2P support).
+  - **`G9_PCHUNK=0`**: read prompts through the decode path instead of large batched prefill bursts (slower prefill,
+    keeps full row-split decode speed).
+  - **`G9_SPLIT=1,0`**: layer split across cards sends minimal traffic between GPUs while keeping batched prefill.
 
 ## Request errors
 
