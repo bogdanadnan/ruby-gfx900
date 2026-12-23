@@ -2239,8 +2239,13 @@ public:
                     cur_.insert(cur_.end(), T.begin() + a, T.begin() + e);
                 }
             };
-            if (edit_checkpoint)
-                ck_->prefill(T, (int) L, m.stream(), feed, [] {});
+            // as the Qwen slots: a checkpoint every ckpt_every() tokens along a long read, and one at the end of the
+            // system prompt and tools (--sys-checkpoint), so a prompt that diverges mid-history restores at the nearest
+            // one instead of from 0
+            const int sys_cut = sys_checkpoint ? r.sys_end : 0;
+            const int every = ckpt_every(ck_->bytes_per_checkpoint(), n_ctx_, 1);
+            if (edit_checkpoint || sys_cut > (int) L || (every > 0 && (int) L < N - 1))
+                ck_->prefill(T, (int) L, m.stream(), feed, [] {}, {}, sys_cut, edit_checkpoint, every);
             else if ((int) L < N - 1) {
                 feed((int) L, N - 1);
                 ck_->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream());   // the editable end

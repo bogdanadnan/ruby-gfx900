@@ -790,6 +790,11 @@ Also fixed there: `Nemochonk::stream()` (it returned the thread-local device's s
 state or a checkpoint restores at most `N - 1` tokens: without that a repeated prompt sampled stale logits (a token
 stream continued from wherever the previous reply left the buffer, or an immediate EOG).
 
+Checkpoints on a grid, as for Qwen (`G9_CKPT_EVERY`, default 4096): `NmEngine` saves one every 4096 tokens along a long
+read (57 MB a checkpoint here: a full 256K context is 64 of them, 3.6 GB, inside the 4 GiB host budget) plus `--sys-checkpoint`
+at the end of the system prompt and tools. Without them a prompt that diverged mid-history restored nothing: the only
+checkpoints were the prompt ends, all deeper than the divergence, so the slot read from 0.
+
 ### 7.6 The server (`NmEngine` in `g9-server`)
 
 One sequence, requests queued; Mistral v15 prompt template (reasoning in `reasoning_content`, answer in `content`),
