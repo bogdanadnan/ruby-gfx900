@@ -39,6 +39,10 @@ constexpr int GLW4_NT = 16;     // columns a launch at most (more: several launc
 constexpr int GLW4_REC = 20;    // dwords an activation record (q8_1): 16 int16 pairs, d, -(d * sum q), 2 pad
 constexpr int GLW4_REC_H = 16;  // dwords an activation record (fp16): 16 half2 pairs (zero scales/padding)
 
+// the tensor split's all-reduce slots (tsplit.inc: two a rank, by the sum's number & 1), for the kernels that find their own
+constexpr size_t GLTS_SLOT_BYTES = (size_t) 1 << 24;   // GTS_FLOATS floats
+constexpr int GLTS_SLOT_FLAGS = 64 * 16;               // GTS_NB flags, GTS_FS ints apart
+
 // columns a launch for cw real ones (<= GLW4_NT): 1, else even (the kernels instantiated)
 inline int gl_w4_ntl(int cw) { return cw == 1 ? 1 : (cw + 1) & ~1; }
 

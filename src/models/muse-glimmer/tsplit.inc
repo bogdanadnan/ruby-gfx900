@@ -21,10 +21,11 @@ constexpr int GTS_NB = 64;                        // blocks of the all-reduce ke
 constexpr int GTS_FS = 16;                        // ints between flags (a cache line)
 constexpr size_t GTS_FLOATS = (size_t) 1 << 22;   // floats a launch (16 MiB); covers 1024 x 6656 halves in 1 launch
 constexpr size_t GTS_HALVES = GTS_FLOATS * 2;     // halves a launch in the same 16 MiB slot (prefill fp16 all-reduce)
+static_assert(GLTS_SLOT_BYTES == GTS_FLOATS * 4 && GLTS_SLOT_FLAGS == GTS_NB * GTS_FS, "the slots as dflash2.hip finds them");
 
 __global__ void __launch_bounds__(256) k_gl_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
-        int n, int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit) {
-    const int sl = seq & 1;
+        int n, int * f_mine, const int * f_other, DInt seq_, int * err, unsigned long long limit) {
+    const int seq = seq_.get(dint_base(g_gl_step.seq)), sl = seq & 1;
     mine += sl * GTS_FLOATS; other += sl * GTS_FLOATS; f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
     const int n4 = n / 4, ch = (n4 + (int) gridDim.x - 1) / (int) gridDim.x;
     const int lo = (int) blockIdx.x * ch, hi = min(n4, lo + ch), tid = threadIdx.x;
@@ -98,12 +99,12 @@ template <int OUT_MODE, bool P2P_F16 = false>
 __global__ void __launch_bounds__(MBS) k_gl_ts_mix_row4(
         const float * __restrict__ xi, const float * __restrict__ t_in,
         void * __restrict__ mine_v, const void * __restrict__ other_v,
-        int * f_mine, const int * f_other, int seq, int * err, unsigned long long limit,
+        int * f_mine, const int * f_other, DInt seq_, int * err, unsigned long long limit,
         const float * __restrict__ wp, float eps1, float * __restrict__ xo,
         const float * __restrict__ wn, float eps2, void * __restrict__ yv,
         gl_q8_1 * __restrict__ yq, uint32_t * __restrict__ ylg, int n, int nt, int ntl) {
     __shared__ float sh[MBS / 64];
-    const int sl = seq & 1;
+    const int seq = seq_.get(dint_base(g_gl_step.seq)), sl = seq & 1;
     f_mine += sl * (GTS_NB * GTS_FS); f_other += sl * (GTS_NB * GTS_FS);
     const int tk = blockIdx.x, tid = threadIdx.x;
     const int n4 = n >> 2;
@@ -391,6 +392,10 @@ struct GlTsComm {
     int * derr[2] = {};
     unsigned long long limit[2] = {};
     uint32_t seq[2] = {0, 0};
+    // a decode graph is being launched or recorded on rank r: its sums' numbers as offsets from q0[r], the count at the pass's start
+    bool rel[2] = {false, false};
+    uint32_t q0[2] = {0, 0};
+    DInt dseq(int r, uint32_t q) const { return rel[r] ? DInt::rel((int) (q - q0[r])) : DInt((int) q); }
     bool p2p[2] = {};           // rank q's slots and flags are in card q^1's VRAM (p2p_mem[q])
     void * p2p_mem[2] = {};
     static constexpr size_t FLAG_INTS = (size_t) 2 * 2 * GTS_NB * GTS_FS;
@@ -487,7 +492,7 @@ struct GlTsComm {
             const uint32_t q = ++seq[r];
             const int cap = m <= 16384 ? 8 : GTS_NB;
             const int nb = std::max(1, std::min(cap, (m + 1023) / 1024));
-            k_gl_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r]);
+            k_gl_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, dfl[r][r], dfl[r][r ^ 1], dseq(r, q), derr[r], limit[r]);
         }
     }
     // fp16 transfer (half the PCIe bytes) -> fp32 sum in out[0, n) (x_in must not alias out)
@@ -523,11 +528,11 @@ struct GlTsComm {
         const uint32_t q = ++seq[r];
         if (p2p_f16)
             k_gl_ts_mix_row4<OUT_MODE, true><<<nt, MBS, 0, s>>>(xi, t_in, dbuf[r][r], dbuf[r][r ^ 1],
-                dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r],
+                dfl[r][r], dfl[r][r ^ 1], dseq(r, q), derr[r], limit[r],
                 wp, eps1, xo, wn, eps2, yv, yq, ylg, E, nt, ntl);
         else
             k_gl_ts_mix_row4<OUT_MODE, false><<<nt, MBS, 0, s>>>(xi, t_in, dbuf[r][r], dbuf[r][r ^ 1],
-                dfl[r][r], dfl[r][r ^ 1], (int) q, derr[r], limit[r],
+                dfl[r][r], dfl[r][r ^ 1], dseq(r, q), derr[r], limit[r],
                 wp, eps1, xo, wn, eps2, yv, yq, ylg, E, nt, ntl);
         return true;
     }
