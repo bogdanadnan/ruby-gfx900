@@ -11,7 +11,8 @@ namespace fs = std::filesystem;
 namespace g9 {
 
 // "" when the head file fits the model, else why not
-static std::string mismatch(const std::string & path, const GGUFFile & f, const QwenConfig & c, MtpHead * h) {
+template <class Cfg>
+static std::string mismatch(const std::string & path, const GGUFFile & f, const Cfg & c, MtpHead * h) {
     GGUFFile m;
     try { m.open(path); } catch (const std::exception & e) { return std::string("unreadable (") + e.what() + ")"; }
     if (m.arch() != f.arch()) return "architecture " + m.arch() + ", the model is " + f.arch();
@@ -46,7 +47,8 @@ static std::string mismatch(const std::string & path, const GGUFFile & f, const 
     return "";
 }
 
-static MtpHead resolve_file(const std::string & model_path, const GGUFFile & f, const QwenConfig & c, const std::string & arg) {
+template <class Cfg>
+static MtpHead resolve_file(const std::string & model_path, const GGUFFile & f, const Cfg & c, const std::string & arg) {
     MtpHead h;
     if (arg == "none") { h.note = "--mtp-file none: no separate head"; return h; }
     if (!arg.empty()) {
@@ -112,6 +114,12 @@ MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, con
         h.depth = h.gap > 0 && (!getenv("G9_MTP_JOINT") || atoi(getenv("G9_MTP_JOINT")) != 0) ? 6 : 4;
         h.depth_up = true;
     }
+    return h;
+}
+
+MtpHead resolve_mtp_head(const std::string & model_path, const GGUFFile & f, const NemochonkConfig & c, const std::string & arg) {
+    MtpHead h = resolve_file(model_path, f, c, arg);
+    if (h.def_depth == 0) h.def_depth = 3;   // --mtp auto: 3 drafts a cycle (measured: see docs/nemochonk-mtp.md)
     return h;
 }
 

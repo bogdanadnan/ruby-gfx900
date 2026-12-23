@@ -26,6 +26,10 @@ namespace g9 {
 
 struct NemochonkOptions {
     int n_ctx = 4096;
+    // the MTP head file (mtp-*.gguf): its draft layer blk.<n_layer>, the next-token head the trunk has no block for. The
+    // layer runs on the home side's cards (where the trunk's h is); its embedding / output matrix are the trunk's own
+    // (the head file's copies are the same bytes). Empty: no draft head.
+    std::string mtp_path;
 };
 
 bool nemochonk_is_mat(const TensorInfo & t);   // the tensors Nemochonk uploads as matrices (Weights::load is_mat)
@@ -100,6 +104,16 @@ struct NmPf {
     float * hl = nullptr;     // host (pinned): 8 logits rows (the head's blocks)
 };
 
+// the MTP draft head's scratch on a card of the home side: the layer's vectors, one token each (a draft step)
+struct NmMtp {
+    DevBuf e_, hh_, eh_, eh8_, x_, res_, h_, h8_;   // enorm / hnorm results, their concatenation, x, the residual, the layer's h
+    DevBuf ht_, ht8_;                               // the trunk's h at the last position: the first draft step's input
+    DevBuf hr_;                                     // the chunk's h rows (the prompt's draft rows, the verify's)
+    DevBuf hq_, vd_;                                // the verify's h rows as q8_1, the head's rows for them
+    float * vh_ = nullptr;                          // host (pinned): the head's rows' stage
+};
+constexpr int NM_MTP_K = 8;                         // the verify's rows at most (drafts + 1)
+
 class Nemochonk {
 public:
     Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const NemochonkOptions & o);
@@ -118,7 +132,7 @@ public:
     // attention's causal rows, the route, the GDP recurrence). all_logits (optional): n rows of n_vocab floats on the
     // host. Returns the device logits of the last token (a pair splits the vocabulary: logits_to_host / topk_to_host
     // have the row).
-    const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr);
+    const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr, bool mtp_prime = true);
     void logits_to_host(float * out) const;  // n_vocab floats, synchronous
     // the recurrent state of a sequence (the GDP layers' ssm and conv state, every card a region on its own stream):
     // the checkpoint of a prefix. The KV and the indexer keys are positional rows, restored by re-reading the prefix.
@@ -127,6 +141,30 @@ public:
     // the K (1 .. 64) largest logits, largest first, the lower id on ties: a synchronous device top-K of each card's
     // half of the vocabulary and a merge of the halves (no 1 MB row copy)
     void topk_to_host(int K, int32_t * ids, float * vals) const;
+    // ---- the MTP draft head (NemochonkOptions::mtp_path): the layer blk.<n_layer>, one token a step, on the home side
+    bool mtp_on() const { return mtp_on_; }
+    // h of the trunk's last token (after decode / prefill): the first draft step's input, on the home side's cards. The
+    // trunk's head reads the vocabulary from this same vector, so the draft's layer starts where the model's own does.
+    const float * mtp_h_now() const { return mtp_on_ ? mtp_b_[slot_of(home_side(), 0)].ht_.as<float>() : nullptr; }
+    // one draft step: the token at position pos with either the trunk's h (hsrc 0: the cycle's first draft) or the
+    // draft's own (hsrc 1: the rest); the draft's logits land in the home side's logits_ (topk_to_host / logits_to_host
+    // read them). head false: the layer alone (the prompt's draft rows). Returns the draft's h.
+    // hsrc: 0 the trunk's h at the last position (mtp_h_now), 1 the draft's own h (mtp_h), 2 + i row i of
+    // mtp_chunk_h()'s h rows
+    const float * mtp_step(int32_t token, int pos, int hsrc = 1, bool head = true);
+    const float * mtp_h() const;              // the draft's h after the last step (the home side's rank 0 card)
+    // the last prefill chunk's h rows (the trunk's head read over its streams), n rows: the MTP verify keeps them, so the
+    // first draft step after a partial accept starts from the accepted row's h (hsrc 2 + i)
+    void mtp_chunk_h(int n);
+    // the trunk's logits for the last chunk's k rows (the MTP verify): k rows of n_vocab floats on the host (pinned). The
+    // head runs as k-column matvecs (mv_q8): the same numbers as decode's, no dequantised copy of the vocabulary matrix
+    const float * mtp_rows(int k);
+    // the recurrent state's bytes (state_regions), and a snapshot to / from pinned host memory: the MTP verify feeds the
+    // drafted tokens' whole chunk at once, so a rejected draft needs the state of the accepted prefix back (the KV and the
+    // indexer rows are positional and simply rewritten)
+    size_t state_bytes();
+    void state_save(void * host);             // host: a pinned buffer of state_bytes()
+    void state_restore(const void * host);
 
 private:
     NmLive & LV() const;                      // this thread's live state: its rank's current slot
@@ -182,8 +220,10 @@ private:
     int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
     int home_side() const { return nside_ - 1; }
     const Weights & Wof(int il) const { return slots_[slot_of(side_of_layer(il), LV().rank_)].w; }
-    const DevMat & M(int il, const char * n) const { return Wof(il).mat("blk." + std::to_string(il) + "." + n); }
-    const float * V(int il, const char * n) const { return Wof(il).vec("blk." + std::to_string(il) + "." + n); }
+    // il = c_.n_layer: the MTP head's draft layer, its weights in mtp_w_ (one per home-side rank), its own KV rows
+    const Weights & Wt(int il) const { return il >= c_.n_layer ? mtp_w_[(size_t) LV().rank_] : Wof(il); }
+    const DevMat & M(int il, const char * n) const { return Wt(il).mat("blk." + std::to_string(il) + "." + n); }
+    const float * V(int il, const char * n) const { return Wt(il).vec("blk." + std::to_string(il) + "." + n); }
     const float * GV(int il, int k) const { return slots_[cur_slot()].gv[(size_t) il * 6 + k].as<float>(); }
     const DevMat & lm() const { return slots_[cur_slot()].w.mat("output.weight"); }
     const float * Gl(const char * n) const { return slots_[cur_slot()].w.vec(n); }   // a global vector (the head's)
@@ -210,8 +250,25 @@ private:
     std::exception_ptr werr_;               // rank 1's thread failed
     int ffn_g_ = 0;                          // the fused MoE kernel's grid: the least CU count of the slots
     float * lpin_ = nullptr;                // the logits' pinned stage (n_vocab floats)
+    float * lrows_ = nullptr;               // the MTP verify's pinned rows (NM_MTP_K x n_vocab)
     std::vector<NmPf> pf_;                  // the prefill chunk's scratch, a slot
     int pf_pos0_ = 0;                       // the chunk's first position (the attention's rows)
+    // the MTP draft head: its weights and scratch on the home side's cards, the draft's position while a step runs
+    // (the attention kernels read it off the card's step), and the chunk's h rows for the prompt's draft rows
+    std::vector<Weights> mtp_w_;
+    std::vector<NmMtp> mtp_b_;
+    bool mtp_on_ = false;
+    int mtp_dpos_ = -1;
+    int mtp_n_ = 0;                         // the draft's KV rows written (the prompt's positions)
+    int pf_last_P_ = 0;                     // the last prefill chunk's tokens (its streams are in pf_[..].streams_)
+    int pf_ng_ = 0;                         // the chunk GEMMs' column count (G1: the chunk width; 8: the matvec path)
+    int pf_ng(int P) const { return pf_ng_ > 0 ? pf_ng_ : std::max(P, pf_[slot_of(LV().side_, LV().rank_)].P); }
+    int apos() const { return mtp_dpos_ >= 0 ? mtp_dpos_ : n_past_; }
+    void mtp_ranks(const std::function<void(int)> & fn);     // one rank on this thread, rank 1 on a worker (as pass)
+    void nm_live(int si);                                   // set_live and the card (a thread may have left another one current)
+    void mtp_prime(const int32_t * toks, int P, int pos0);   // the chunk's draft KV rows on the home side
+    void mtp_read_h(int P);                                 // the last chunk's h rows -> mtp_b_[..].hr_, ht_ = the last
+    void mtp_h_save();                      // the trunk's h at the last position -> mtp_b_[..].ht_
 
 };
 

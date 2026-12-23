@@ -209,6 +209,12 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 | `G9_MTP_JOINT` | 1 | Qwen4 with a head file that records a gap (the 12-07 head): drafting goes on by the chance that all drafts of the cycle hold, to depth 6. `0`: the head file's gap, to depth 4. `--mtp-gap` or `G9_MTP_GAP` also turns it off. UD-Q4_K_XL on two MI25s: greedy +2 %, sampled +1.8 %. Greedy replies are the same. | A/B only. | default |
 | `G9_MTP_PMIN` | 0.5 | With `G9_MTP_JOINT`: below this chance a draft is checked but is the cycle's last. | Tuning. | default |
 | `G9_MTP_PDROP` | 0.3 | With `G9_MTP_JOINT`: below this chance a draft is left out. | Tuning. | default |
+| `G9_MTP_OFF` | unset | g9-server NemoChonk: load the MTP head file but run plain decode (`--mtp` still applies). | A/B of MTP against the same load. | experimental |
+| `G9_MTP_DEPTH` | unset | g9-server NemoChonk: drafts a cycle (1..7), over the `--mtp` value. | Depth A/B. | experimental |
+| `G9_MTP_TRACE` | unset | g9-server: a line a cycle (draft / snapshot / verify / rows / accept / rerun ms, accepted count); `nm dtor` markers. | Tuning the cycle. | debug |
+| `G9_NM_MTP_PRIME` | 1 | NemoChonk: `0` writes no draft rows for the prompt (the draft then attends only to the rows its own steps write; the replies are the same, the draft is only a suggestion). | A/B of the priming. | experimental |
+| `G9_NM_MTP_TRACE` | unset | NemoChonk: the draft step's pair sum counts and boot bar, the priming chunk. | Debug. | debug |
+| `G9_NM_MTP_SYNC`, `G9_NM_MTP_DUMP=dir` | unset | NemoChonk: a sync a draft phase; the draft's KV rows and the chunk's h rows on disk. | Debug. | debug |
 
 ## Two GPUs
 

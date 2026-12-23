@@ -2174,19 +2174,49 @@ private:
 // indexer's top keys), then a token a step. The reply path is the Mistral v15 family (Text::mistral_chat /
 // Text::mistral_parse); the sampler reads topk_to_host's device top-K (K <= 64) or the row. No checkpoints: a request
 // starts from reset() and re-reads its prompt.
+// the draft layer's top-1 (the highest logit, the lower id on ties): one step from the trunk's h (hsrc 0) or the
+// draft's own (hsrc 1). The draft is only ever a suggestion: the verify decides
+static int32_t nm_draft_top(Nemochonk & m, int32_t tok, int pos, int hsrc) {
+    m.mtp_step(tok, pos, hsrc, true);
+    int32_t id = -1; float val = 0;
+    m.topk_to_host(1, &id, &val);
+    return id < 0 ? tok : id;
+}
+
 class NmEngine : public GenEngine {
 public:
-    NmEngine(const std::string & path, int n_ctx, int dev = 0) : n_ctx_(n_ctx), dev_(dev) {
+    NmEngine(const std::string & path, int n_ctx, int mtp_d, const std::string & mtp_file, int dev = 0)
+        : n_ctx_(n_ctx), dev_(dev), mtp_d_(std::max(0, mtp_d)) {
         tx = std::make_unique<Text>(path);
         G9_CK(hipSetDevice(dev));
         f_.open(path);
         mc_ = load_config(f_);
         NemochonkOptions o; o.n_ctx = n_ctx;
+        if (mtp_d_ > 0) {
+            const MtpHead hd = resolve_mtp_head(path, f_, mc_.nmc, mtp_file);
+            if (hd.path.empty()) {
+                fprintf(stderr, "g9-server: NemoChonk: no MTP head, --mtp off%s%s\n", hd.note.empty() ? "" : ": ", hd.note.c_str());
+                mtp_d_ = 0;
+            } else {
+                o.mtp_path = hd.path;
+                if (const char * e = getenv("G9_MTP_DEPTH")) mtp_d_ = std::max(1, std::min(7, atoi(e)));
+                if (getenv("G9_MTP_OFF")) mtp_d_ = 0;
+                fprintf(stderr, "g9-server: NemoChonk MTP head: %s, the draft layer of %d draft(s) a cycle%s\n", hd.path.c_str(), mtp_d_,
+                        mtp_d_ ? "" : " (off)");
+            }
+        }
         m_ = std::make_unique<Nemochonk>(f_, mc_.nmc, o);
         // prefix reuse: a checkpoint of the GDP layers' recurrent state (every card a region on its own stream, so the
         // store keeps them in pinned host RAM; ~32 MB a checkpoint). The KV and indexer rows below a restored prefix
         // are the same tokens' rows: they are re-read from there.
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), ckpt_vram_per_slot(1), ckpt_host_bytes());
+        if (mtp_d_ > 0 && m_->mtp_on()) {
+            // the verify's snapshot of the recurrent state (in pinned host RAM): a cycle commits the drafted tokens' whole
+            // chunk at once, so a rejected draft needs the state of the accepted prefix back
+            snap_n_ = m_->state_bytes();
+            G9_CK(hipHostMalloc(&snap_, snap_n_, hipHostMallocDefault));
+            if (!snap_) mtp_d_ = 0;
+        } else mtp_d_ = 0;
         warmup();
     }
     // G9_WARMUP=0 (--no-warmup): skip; else a small chunk and a decode step at load (the decode graphs, the shapes)
@@ -2199,7 +2229,7 @@ public:
         std::vector<int32_t> w((size_t) n);
         for (int i = 0; i < n; ++i) w[(size_t) i] = 1000 + (int32_t) ((int64_t) i * 7 % 997);
         m.reset();
-        m.prefill(w.data(), n, nullptr);
+        m.prefill(w.data(), n, nullptr, false);   // no draft rows: the server's prompts prime their own
         m.decode(w[0]);
         G9_CK(hipStreamSynchronize(m.stream()));
         m.reset();
@@ -2275,33 +2305,119 @@ public:
             size_t maxstop = 0;
             for (auto & x : r.stop) maxstop = std::max(maxstop, x.size());
             out.finish = "length";
-            while (out.n_gen < max_new) {
-                int32_t y = whole ? smp.sample(lg.data()) : smp.sample_topk(tki, tkv, peek ? 64 : tkK);
-                if (!smp.allowed(y)) {   // the grammar refuses it: the pick among the tokens it allows
+            // the sampler's own draw from a whole logits row (a verify row): the same picks plain decode makes, so a
+            // sampled MTP cycle is lossless
+            auto draw_row = [&](const float * row) -> int32_t {
+                memcpy(lg.data(), row, (size_t) V * 4);
+                int32_t t = smp.sample(lg.data());
+                if (!smp.allowed(t)) {
                     int32_t ki[64]; float kv[64];
                     const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
-                    if (n) y = smp.sample_topk(ki, kv, n);
+                    if (n) t = smp.sample_topk(ki, kv, n);
                 }
-                smp.accept(y);
-                if (tx->is_eog(y)) { out.finish = "stop"; break; }
+                smp.accept(t);
+                return t;
+            };
+            auto sample_now = [&]() -> int32_t {
+                int32_t t = whole ? smp.sample(lg.data()) : smp.sample_topk(tki, tkv, peek ? 64 : tkK);
+                if (!smp.allowed(t)) {   // the grammar refuses it: the pick among the tokens it allows
+                    int32_t ki[64]; float kv[64];
+                    const int n = smp.topk_allowed(lg.data(), 64, ki, kv);
+                    if (n) t = smp.sample_topk(ki, kv, n);
+                }
+                smp.accept(t);
+                return t;
+            };
+            // one token out: false: the reply ends here (eog, a stop word, a cancel, the token cap)
+            auto emit = [&](int32_t y) -> bool {
+                if (tx->is_eog(y)) { out.finish = "stop"; return false; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
                 ++out.n_gen;
-                bool stopped = false;
                 for (auto & s : r.stop) {
                     const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
                     const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
-                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; stopped = true; break; }
+                    if (p != std::string::npos) { out.text.resize(p); out.stop_word = s; out.finish = "stop"; return false; }
                 }
-                if (stopped) { out.finish = "stop"; break; }
-                if (out.n_gen >= max_new) break;
+                if (out.n_gen >= max_new) return false;
                 const size_t safe = utf8_ok(out.text.substr(0, out.text.size() - std::min(out.text.size(), maxstop ? maxstop - 1 : 0)));
-                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; break; }
-                if (r.gone && r.gone->load(std::memory_order_relaxed)) { out.finish = "cancelled"; break; }
-                m.decode(y);
+                if (!on_text(out.text.substr(0, safe), false)) { out.finish = "cancelled"; return false; }
+                if (r.gone && r.gone->load(std::memory_order_relaxed)) { out.finish = "cancelled"; return false; }
+                return true;
+            };
+            const bool mtp = mtp_d_ > 0 && m.mtp_on();
+            long cyc = 0, nacc = 0;
+            // y: the token the logits in logits_ (position n_past - 1) sampled, emitted, not yet fed
+            int32_t y = sample_now();
+            bool go = emit(y);
+            while (go && out.n_gen < max_new) {
+                if (!mtp) {
+                    m.decode(y);
+                    cur_.push_back(y);
+                    fetch();
+                    y = sample_now();
+                    go = emit(y);
+                    continue;
+                }
+                // ---- an MTP cycle: the draft layer K tokens from (the trunk's h at n0 - 1, y), then y and the drafts
+                // verified in one chunk. The drafts hold while the trunk's own pick at each row agrees with them; the
+                // first row that disagrees is the next token (the cycle's last one).
+                const int n0 = (int) m.n_past();
+                int K = mtp_d_;
+                if (n0 + K + 2 >= n_ctx_) K = n_ctx_ - n0 - 3;
+                if (K < 1 || out.n_gen + 1 >= max_new) {
+                    m.decode(y);
+                    cur_.push_back(y);
+                    fetch();
+                    y = sample_now();
+                    go = emit(y);
+                    continue;
+                }
+                const bool mtr = getenv("G9_MTP_TRACE") != nullptr;
+                const auto c0 = clk::now();
+                int32_t d[NM_MTP_K];
+                d[0] = nm_draft_top(m, y, n0, 0);
+                for (int k = 1; k < K; ++k) d[k] = nm_draft_top(m, d[k - 1], n0 + k, 1);
+                const auto c1 = clk::now();
+                int32_t vt[NM_MTP_K + 1];
+                vt[0] = y;
+                for (int k = 0; k < K; ++k) vt[k + 1] = d[k];
+                m.state_save(snap_);
+                const auto c2 = clk::now();
+                m.prefill(vt, K + 1, nullptr, false);
+                const auto c3 = clk::now();
+                const float * rows = m.mtp_rows(K + 1);
+                const auto c4 = clk::now();
+                int j = 0;
+                int32_t bonus = -1;
+                for (; j < K; ++j) {
+                    const int32_t t = draw_row(rows + (size_t) j * V);
+                    if (t != d[j]) { bonus = t; break; }
+                }
+                if (j == K) bonus = draw_row(rows + (size_t) K * V);
+                const auto c5 = clk::now();
+                if (j < K) {   // the rejected drafts' state is undone and the accepted prefix fed again (the recurrence has no rewind)
+                    m.state_restore(snap_);
+                    m.set_n_past(n0);
+                    m.prefill(vt, j + 1, nullptr, false);
+                }
+                if (mtr) {
+                    auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d j %d: draft %.1f, snap %.1f, verify %.1f, rows %.1f, accept %.1f,"
+                            " rerun %.1f ms\n", cyc, n0, K, j, ms(c0, c1), ms(c1, c2), ms(c2, c3), ms(c3, c4), ms(c4, c5), ms(c5, clk::now()));
+                }
+                cur_.resize((size_t) n0);
                 cur_.push_back(y);
-                fetch();
+                for (int k = 0; k < j; ++k) cur_.push_back(d[k]);
+                for (int k = 0; k < j && go; ++k) go = emit(d[k]);
+                if (go) go = emit(bonus);
+                ++cyc; nacc += j;
+                if (!go) break;
+                fetch();   // the chunk's last row (position n0 + j): the bonus was drawn from it
+                y = bonus;
             }
+            if (cyc) fprintf(stderr, "g9-server: nemochonk MTP: %ld cycles, %.2f drafts accepted a cycle, %d drafts offered\n", cyc,
+                             (double) nacc / cyc, mtp_d_);
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
         } catch (...) {
             m.reset();   // the state is unknown after an error: the next request starts over
@@ -2321,6 +2437,9 @@ private:
     std::unique_ptr<CheckpointStore> ck_;
     std::vector<int32_t> cur_;   // the tokens the state holds
     int n_ctx_ = 0, dev_ = 0;
+    int mtp_d_ = 0;              // the MTP depth (drafts a cycle); 0: off
+    void * snap_ = nullptr;      // pinned host memory: the recurrent state before a verify chunk
+    size_t snap_n_ = 0;
     std::mutex mu_;
 };
 
@@ -2916,11 +3035,19 @@ int main(int argc, char ** argv) {
         arch = mc.arch;
         if (arch != Arch::QWEN35 && arch != Arch::INKLING && arch != Arch::GLIMMER && arch != Arch::NEMOCHONK)
             throw std::runtime_error("unsupported architecture");
-        if (arch == Arch::NEMOCHONK) {   // one sequence, f16 KV, no MTP head, no projector: the split is G9_SPLIT
+        if (arch == Arch::NEMOCHONK) {   // one sequence, f16 KV, no projector: the split is G9_SPLIT
             if (n_slots > 1) fprintf(stderr, "g9-server: NemoChonk runs one sequence: --slots %d is not used (requests queue)\n", n_slots);
             n_slots = 1;
-            if (mtp_d > 0 || !mtp_file.empty()) fprintf(stderr, "g9-server: NemoChonk has no MTP head: --mtp off\n");
-            mtp_d = 0; mtp_file.clear();
+            // the MTP head (its draft layer blk.<n_layer>, mtp-*.gguf next to the model): --mtp D / --mtp auto (3). The
+            // head file's ruby.mtp.depth, when it records one, is the depth of "--mtp" without a value
+            if (mtp_d != 0) {
+                const MtpHead hd = resolve_mtp_head(argv[1], ff, mc.nmc, mtp_file);
+                if (mtp_d == -1) mtp_d = hd.depth;   // not given: off unless the head file records a depth
+                else if (mtp_d == -2) mtp_d = hd.def_depth > 0 ? hd.def_depth : 3;
+                if (mtp_d > 0 && hd.path.empty())
+                    fprintf(stderr, "g9-server: NemoChonk: --mtp %d but no head file: --mtp off%s%s\n", mtp_d, hd.note.empty() ? "" : " (", hd.note.c_str());
+                if (!hd.note.empty() && !hd.path.empty()) fprintf(stderr, "g9-server: MTP head note: %s\n", hd.note.c_str());
+            }
             if (kv_q8) fprintf(stderr, "g9-server: NemoChonk has an f16 KV cache only: --kv q8_0 is not used\n");
             kv_q8 = false;
             if (!cards_arg.empty()) fprintf(stderr, "g9-server: NemoChonk: --cards is not used (G9_SPLIT=d0,d1,...:K0,... or d0,d1;e0,e1:...)\n");
@@ -3022,7 +3149,7 @@ int main(int argc, char ** argv) {
         if (arch == Arch::GLIMMER) engp = std::make_unique<GlimmerEngine>(argv[1], n_ctx, dflash_path, dfl_n_max);
         else if (arch == Arch::INKLING && n_slots > 1) engp = std::make_unique<InkSlots>(argv[1], n_ctx, kv_q8, n_slots, ink_dev);
         else if (arch == Arch::INKLING) engp = std::make_unique<InkEngine>(argv[1], n_ctx, kv_q8, ink_dev);
-        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NmEngine>(argv[1], n_ctx, 0);
+        else if (arch == Arch::NEMOCHONK) engp = std::make_unique<NmEngine>(argv[1], n_ctx, mtp_d, mtp_file);
         else engp = std::make_unique<Engine>(argv[1], n_ctx, mtp_d, mtp_file, kv_q8, n_slots, bmax, cards.empty() ? 0 : cards[0]);
     } catch (const std::exception & e) { fprintf(stderr, "g9-server: %s\n", e.what()); return 1; }
     GenEngine & eng = *engp;

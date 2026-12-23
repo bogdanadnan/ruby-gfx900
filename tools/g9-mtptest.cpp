@@ -1,0 +1,130 @@
+// g9-mtptest MODEL.gguf MTP.gguf T0,T1,... [--ctx N] [--tok T] [--steps K]: the MTP draft layer's numbers, one prompt.
+// Prefills the tokens (which writes the draft's KV rows for them), then runs K draft steps from the trunk's last h and
+// prints each step's top-8 ids / logits. G9_NM_DBG_BIN + G9_NM_DBG_TAGS=mtp_hin,mtp_x,mtp_ao,mtp_res,mtp_routed,mtp_moe,mtp_h
+// dumps the layer's tensors to compare with a reference.
+#include "gguf_file.h"
+#include "config.h"
+#include "nemochonk.h"
+#include "device.h"
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <chrono>
+
+using namespace g9;
+
+int main(int argc, char ** argv) {
+    if (argc < 4) { fprintf(stderr, "usage: g9-mtptest MODEL.gguf MTP.gguf T0,T1,... [--ctx N] [--tok T] [--steps K]\n"); return 1; }
+    int n_ctx = 4096, tok = -1, steps = 2;
+    for (int i = 4; i < argc; ++i) {
+        if (!strcmp(argv[i], "--ctx")) n_ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--tok")) tok = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--steps")) steps = atoi(argv[++i]);
+        else { fprintf(stderr, "g9-mtptest: bad arg %s\n", argv[i]); return 1; }
+    }
+    std::vector<int32_t> toks;
+    for (const char * q = argv[3]; *q;) { toks.push_back(atoi(q)); const char * c = strchr(q, ','); if (!c) break; q = c + 1; }
+    if (toks.empty()) { fprintf(stderr, "g9-mtptest: no tokens\n"); return 1; }
+    GGUFFile f;
+    f.open(argv[1]);
+    ModelConfig mc = load_config(f);
+    if (mc.arch != Arch::NEMOCHONK) { fprintf(stderr, "g9-mtptest: not a nemochonk model\n"); return 1; }
+    NemochonkOptions o;
+    o.n_ctx = n_ctx;
+    o.mtp_path = argv[2];
+    Nemochonk m(f, mc.nmc, o);
+    m.reset();
+    const int N = (int) toks.size();
+    m.prefill(toks.data(), N, nullptr);
+    G9_CK(hipStreamSynchronize(m.stream()));
+    printf("g9-mtptest: %d tokens fed, draft rows primed, h now sum", N);
+    {   // the trunk's h at the last position: the first draft step's input
+        const float * h = m.mtp_h_now();
+        std::vector<float> hh((size_t) mc.nmc.n_embd);
+        G9_CK(hipMemcpy(hh.data(), h, hh.size() * 4, hipMemcpyDeviceToHost));
+        double s = 0; for (float v : hh) s += v;
+        printf(" %.7f\n", s);
+    }
+    if (getenv("G9_MTP_BENCH")) {   // the chunk path's cost against P, then decode and the draft's own step
+        auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        for (int P : {1, 2, 4, 8, 16, 32, 64, 128, 512}) {
+            if (P > n_ctx - 8) continue;
+            std::vector<int32_t> w((size_t) P, 1000);
+            m.reset();
+            m.prefill(w.data(), P, nullptr, false);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            const auto a0 = std::chrono::steady_clock::now();
+            m.reset();
+            m.prefill(w.data(), P, nullptr, false);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            const double t = ms(a0, std::chrono::steady_clock::now());
+            printf("bench prefill P %4d: %7.1f ms (%.2f ms/token)\n", P, t, t / P);
+            fflush(stdout);
+        }
+        {   // the decode path, a token a step
+            m.reset();
+            m.prefill(toks.data(), (int) toks.size(), nullptr, false);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            const auto a0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 20; ++i) m.decode(toks[i % toks.size()]);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            const double t = ms(a0, std::chrono::steady_clock::now());
+            printf("bench decode: %.2f ms/token\n", t / 20);
+            fflush(stdout);
+        }
+        {   // the draft layer's step (no head), then with the head
+            m.reset();
+            m.prefill(toks.data(), (int) toks.size(), nullptr, false);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            auto a0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 20; ++i) m.mtp_step(toks[i % toks.size()], (int) toks.size() + i, 0, false);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            double t = ms(a0, std::chrono::steady_clock::now());
+            printf("bench draft step (no head): %.2f ms\n", t / 20);
+            fflush(stdout);
+            a0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 20; ++i) m.mtp_step(toks[i % toks.size()], (int) toks.size() + i, 0, true);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            t = ms(a0, std::chrono::steady_clock::now());
+            printf("bench draft step (head): %.2f ms\n", t / 20);
+            fflush(stdout);
+            for (int k : {1, 4, 8}) {
+                m.prefill(toks.data(), 8, nullptr, false);
+                G9_CK(hipStreamSynchronize(m.stream()));
+                a0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < 5; ++i) m.mtp_rows(k);
+                printf("bench mtp_rows %d: %.1f ms\n", k, ms(a0, std::chrono::steady_clock::now()) / 5);
+                fflush(stdout);
+            }
+            void * snap = nullptr;
+            G9_CK(hipHostMalloc(&snap, m.state_bytes(), hipHostMallocDefault));
+            a0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 5; ++i) m.state_save(snap);
+            const double tsave = ms(a0, std::chrono::steady_clock::now()) / 5;
+            a0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 5; ++i) m.state_restore(snap);
+            printf("bench state_save %.1f ms, restore %.1f ms (%.0f MB)\n", tsave,
+                   ms(a0, std::chrono::steady_clock::now()) / 5, m.state_bytes() / 1048576.0);
+            fflush(stdout);
+            (void) hipHostFree(snap);
+        }
+        return 0;
+    }
+    if (tok < 0) tok = toks[0];
+    int32_t ids[8]; float vals[8];
+    for (int k = 0; k < steps; ++k) {
+        const float * h = m.mtp_step(tok, N + k, k == 0 ? 0 : 1, true);
+        m.topk_to_host(8, ids, vals);
+        std::vector<float> hh((size_t) mc.nmc.n_embd);
+        G9_CK(hipMemcpy(hh.data(), h, hh.size() * 4, hipMemcpyDeviceToHost));
+        double s = 0; for (float v : hh) s += v;
+        printf("step %d (pos %d, tok %d): h sum %.7f, logits top8:", k, N + k, tok, s);
+        for (int i = 0; i < 8; ++i) printf(" %d:%.4f", ids[i], vals[i]);
+        printf("\n");
+        fflush(stdout);
+        tok = ids[0];
+    }
+    return 0;
+}

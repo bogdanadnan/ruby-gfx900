@@ -53,6 +53,7 @@ bool nemochonk_is_mat(const TensorInfo & t) {
         "indexer.attn_q_b.weight", "indexer.attn_k.weight", "indexer.proj.weight",
         "ffn_up.weight", "ffn_down.weight", "ffn_gate_inp.weight", "ffn_latent_down.weight", "ffn_latent_up.weight",
         "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+        "nextn.eh_proj.weight",   // the MTP draft layer's e / h projection
     };
     for (const char * s : kMats) {
         const size_t l = strlen(s);
@@ -1796,7 +1797,7 @@ static int nm_cut_kind(const NemochonkConfig & c, int il, const std::string & n)
         n == "ffn_latent_up.weight" || n == "ffn_gate_inp.weight") return NM_COLS;
     if (n == "attn_q.weight") return NM_ROWS;
     if (n == "attn_output.weight") return NM_COLS;
-    if (!c.is_recr[il]) return NM_MIRROR;                       // the attention block's k and v: one kv head
+    if (il >= (int) c.is_recr.size() || !c.is_recr[il]) return NM_MIRROR;   // the attention block's k and v: one kv head (and the MTP layer)
     if (n == "attn_k.weight" || n == "attn_v.weight" || n == "attn_gate.weight") return NM_ROWS;
     return NM_MIRROR;
 }
@@ -1813,7 +1814,8 @@ static TensorSlice nm_tslice(const NemochonkConfig & c, const TensorInfo & t) {
     const int k = nm_cut_kind(c, il, n);
     if (k == NM_MIRROR) return {};
     if (k == NM_COLS) return {0, t.ne[0]};
-    const bool steps = c.is_recr[il] && (n == "attn_k.weight" || n == "attn_v.weight");   // a step's heads (r of them)
+    const bool recr = il < (int) c.is_recr.size() && c.is_recr[il];
+    const bool steps = recr && (n == "attn_k.weight" || n == "attn_v.weight");   // a step's heads (r of them)
     return {1, steps ? t.ne[1] / c.ssm_r : t.ne[1]};
 }
 
@@ -2714,6 +2716,13 @@ void Nemochonk::set_live(int si) {
     G9_CK(hipSetDevice(live_[si].dev_));
 }
 
+// set_live without the early return: a thread that has worked on another card since (the hops, the draft's loop over the
+// home side's ranks) has the wrong card current while its live slot still names this one
+void Nemochonk::nm_live(int si) {
+    set_live(si);
+    G9_CK(hipSetDevice(live_[si].dev_));
+}
+
 // ------------------------------------------------------------------ construction
 
 Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const NemochonkOptions & o) : f_(f), c_(c), o_(o) {
@@ -2912,7 +2921,7 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
         NmSlot & T = slots_[si];
         G9_CK(hipSetDevice(T.dev));
         T.kvk.resize(c_.n_layer); T.kvv.resize(c_.n_layer); T.ssm.resize(c_.n_layer); T.convs.resize(c_.n_layer);
-        T.idxk.resize(c_.n_layer);
+        T.idxk.resize(c_.n_layer);   // the MTP block below (and its draft layer's rows) resizes past n_layer
         T.rt.resize(c_.n_layer);
         T.gv.resize((size_t) c_.n_layer * 6);
         if (nm_fts_on()) T.tsb.alloc((size_t) c_.n_layer * 64 * 28 * 8);   // G16: k_nm_ffn phase ticks
@@ -2999,6 +3008,51 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             }
         }
     }
+    // the MTP head: its draft layer blk.<n_layer> on the home side's cards, split as that side's own layers are. Its
+    // token_embd / output matrices are the trunk's (the head file's copies are the same bytes), so only the block's
+    // tensors are read; the layer's KV rows and indexer keys are its own (one attention layer's worth)
+    if (!o_.mtp_path.empty()) {
+        GGUFFile mf;
+        mf.open(o_.mtp_path);
+        const int il = c_.n_layer;
+        if (mf.arch() != f_.arch()) throw std::runtime_error("nemochonk: MTP head " + o_.mtp_path + " is " + mf.arch() + ", the model is " + f_.arch());
+        const std::string pre = "blk." + std::to_string(il) + ".";
+        if (!mf.find(pre + "nextn.eh_proj.weight"))
+            throw std::runtime_error("nemochonk: MTP head " + o_.mtp_path + " has no " + pre + "nextn.eh_proj.weight");
+        mtp_w_.resize((size_t) NG_);
+        mtp_b_.resize(slots_.size());
+        const size_t kvr = (size_t) o_.n_ctx + 1536;
+        for (int r = 0; r < NG_; ++r) {
+            const int si = slot_of(home_side(), r);
+            NmSlot & T = slots_[si];
+            G9_CK(hipSetDevice(T.dev));
+            std::function<TensorSlice(const TensorInfo &)> sl;
+            if (paired_) sl = [&](const TensorInfo & t) { return nm_tslice(c_, t); };
+            mtp_w_[(size_t) r].load(mf, nemochonk_is_mat, [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; }, true, sl, r);
+            NmMtp & B = mtp_b_[si];
+            B.e_.alloc((size_t) E_ * 4); B.hh_.alloc((size_t) E_ * 4);
+            B.eh_.alloc((size_t) 2 * E_ * 4); B.eh8_.alloc(q8_bytes((int64_t) 2 * E_));
+            B.x_.alloc((size_t) E_ * 4); B.res_.alloc((size_t) E_ * 4);
+            B.h_.alloc((size_t) E_ * 4); B.h8_.alloc(q8_bytes(E_));
+            B.ht_.alloc((size_t) E_ * 4); B.ht8_.alloc(q8_bytes(E_));
+            B.hq_.alloc((size_t) NM_MTP_K * q8_bytes(E_)); B.vd_.alloc((size_t) NM_MTP_K * (size_t) (c_.n_vocab / NG_) * 4);
+            G9_CK(hipHostMalloc((void **) &B.vh_, (size_t) NM_MTP_K * (size_t) (c_.n_vocab / NG_) * 4, hipHostMallocDefault));
+            if (T.kvk.size() < (size_t) il + 1) { T.kvk.resize((size_t) il + 1); T.kvv.resize((size_t) il + 1); T.idxk.resize((size_t) il + 1); }
+            T.kvk[il].alloc(kvr * (size_t) HD_ * 2);
+            T.kvv[il].alloc(kvr * (size_t) HD_ * 2);
+            if (idx_on_) T.idxk[il].alloc(kvr * (size_t) NM_ID * 2);
+            const hipStream_t st = live_[si].st_;
+            G9_CK(hipMemsetAsync(T.kvk[il].p, 0, T.kvk[il].n, st));
+            G9_CK(hipMemsetAsync(T.kvv[il].p, 0, T.kvv[il].n, st));
+            if (T.idxk[il].p) G9_CK(hipMemsetAsync(T.idxk[il].p, 0, T.idxk[il].n, st));
+        }
+        mtp_on_ = true;
+        G9_CK(hipHostMalloc((void **) &lrows_, (size_t) NM_MTP_K * (size_t) c_.n_vocab * 4, hipHostMallocDefault));
+        fprintf(stderr, "nm: MTP head %s: the draft layer blk.%d on cards", o_.mtp_path.c_str(), il);
+        for (int r = 0; r < NG_; ++r) fprintf(stderr, " %d%s", slots_[slot_of(home_side(), r)].dev, r + 1 == NG_ ? "" : "+");
+        fprintf(stderr, " (KV %.0f MB, indexer %.0f MB a card)\n", (double) (kvr * (size_t) HD_ * 2) * 2 / 1048576.0,
+                idx_on_ ? (double) (kvr * (size_t) NM_ID * 2) / 1048576.0 : 0.0);
+    }
     for (const NmLive & v : live_) { G9_CK(hipSetDevice(v.dev_)); G9_CK(hipStreamSynchronize(v.st_)); }
     G9_CK(hipSetDevice(slots_[0].dev));
     ffn_g_ = 64;   // the fused MoE kernel's grid: the least CU count of the slots, G9_NM_FFN_G caps it
@@ -3021,6 +3075,8 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
 }
 
 Nemochonk::~Nemochonk() {
+    const bool dt = getenv("G9_NM_MTP_TRACE") != nullptr;
+    if (dt) fprintf(stderr, "nm dtor: start\n");
     G9_CK(hipDeviceSynchronize());
     if (getenv("G9_GRAPH_STAT")) {
         int cap = 0; long long rep = 0;
@@ -3033,6 +3089,13 @@ Nemochonk::~Nemochonk() {
         G9_CK(hipSetDevice(T.dev));
         NmLive & v = live_[si];
         for (DevBuf * b : nm_live_regs(v)) b->release();
+        if (si < (int) mtp_b_.size()) {
+            for (DevBuf * b : {&mtp_b_[si].e_, &mtp_b_[si].hh_, &mtp_b_[si].eh_, &mtp_b_[si].eh8_, &mtp_b_[si].x_, &mtp_b_[si].res_,
+                               &mtp_b_[si].h_, &mtp_b_[si].h8_, &mtp_b_[si].ht_, &mtp_b_[si].ht8_, &mtp_b_[si].hr_,
+                               &mtp_b_[si].hq_, &mtp_b_[si].vd_})
+                b->release();
+            if (mtp_b_[si].vh_) (void) hipHostFree(mtp_b_[si].vh_);
+        }
         if (v.xfer_) (void) hipHostFree(v.xfer_);
         if (v.pin_) (void) hipHostFree(v.pin_);
         if (v.pin_ev_) (void) hipEventDestroy(v.pin_ev_);
@@ -3046,7 +3109,10 @@ Nemochonk::~Nemochonk() {
     }
     G9_CK(hipSetDevice(slots_[0].dev));
     if (lpin_) (void) hipHostFree(lpin_);
+    if (lrows_) (void) hipHostFree(lrows_);
+    if (dt) fprintf(stderr, "nm dtor: pinned freed\n");
     comms_.clear();
+    if (dt) fprintf(stderr, "nm dtor: end\n");
 }
 
 // ------------------------------------------------------------------ the pass
@@ -3094,6 +3160,7 @@ void Nemochonk::reset() {
     }
     G9_CK(hipSetDevice(slots_[0].dev));
     n_past_ = 0;
+    mtp_n_ = 0;   // the draft's KV rows are positional as the trunk's: none of the old sequence's are read past its start
 }
 
 static bool nm_nosum() { static const bool v = getenv("G9_NM_NOSUM") != nullptr; return v; }
@@ -3275,7 +3342,7 @@ bool Nemochonk::run_attn(int il) {
     nm_dbg("Vcur", il, LV().vd_.as<float>(), HD_);
     nm_tr("attn core", il);
     if (idx_on_) nm_idx_dec(il);
-    if (idx_on_ && n_past_ >= ITK_) {   // the selection: scores -> top idx_topk -> attention over the picks
+    if (idx_on_ && apos() >= ITK_) {   // the selection: scores -> top idx_topk -> attention over the picks
         const int hd = HD_;
         k_nm_kv_store1<<<1, hd, 0, LV().st_>>>(LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
                                               S().kvv[il].as<__half>(), hd);
@@ -3293,6 +3360,10 @@ bool Nemochonk::run_attn(int il) {
     }
     nm_dbg("attn_out", il, LV().ao_.as<float>(), HQR_ * HD_);
     nm_tr("attn wo", il);
+    if (il >= c_.n_layer) {   // the MTP draft layer: the mixer's output alone (no hyper-connection, no write)
+        mv(il, "attn_output.weight", LV().ao_.as<float>(), LV().ao8_.p, LV().out_.as<float>());
+        return false;
+    }
     return mv_wo_hc(il, "attn_output.weight", LV().ao_.as<float>(), LV().ao8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
 }
 
@@ -3374,6 +3445,7 @@ bool Nemochonk::run_ffn(int il) {
 
 // the fused MoE block applies to this layer: every FFN matrix in the v4 layout with the shapes the kernel expects
 bool Nemochonk::mffn_ok(int il) const {
+    if (il >= c_.n_layer) return false;   // the MTP draft layer has no hyper-connection streams for k_nm_ffn to read / write
     if (nm_no_mv()) return false;
     static const bool nofuse = getenv("G9_NM_NOFUSE") != nullptr;
     if (nofuse || ffn_g_ < 2) return false;
@@ -3553,7 +3625,9 @@ bool Nemochonk::run_moe(int il) {
     if (mffn_ok(il)) return run_moe_fused(il);
     const int L = c_.moe_latent, E = E_, NZ = c_.n_expert_used, NE = c_.n_expert;
     const int F = (int) M(il, "ffn_up_shexp.weight").L.N;   // the shared expert's rows on this rank
-    read_hc(il, "hc_ffn_read.weight", "ffn_norm.weight", LV().xa_.as<float>(), LV().aq8_.p);   // xb_ (the MoE's read): before the mixer's write
+    // xa_ (the shared expert's input) and xb_ (the router's and the latent's) are the hyper-connection read of the streams;
+    // the MTP draft layer has none: mtp_step sets both (ffn_norm of the residual, ffn_pre_exp_norm of the pre-attention x)
+    if (il < c_.n_layer) read_hc(il, "hc_ffn_read.weight", "ffn_norm.weight", LV().xa_.as<float>(), LV().aq8_.p);
     // the shared expert (relu^2) on xa_; its down is this rank's column half, written after the routed half of ou2_
     float * ou = LV().ou2_.as<float>();
     {
@@ -3868,6 +3942,7 @@ const float * Nemochonk::decode(int32_t token) {
         }
         G9_CK(hipSetDevice(slots_[0].dev));
     }
+    if (mtp_on_) mtp_h_save();   // the trunk's h at this token: the MTP cycle's first draft input
     ++n_past_;
     return LV().logits_.as<float>();   // a pair splits the vocabulary: logits_to_host has the whole row
 }
@@ -3917,6 +3992,266 @@ void Nemochonk::topk_to_host(int K, int32_t * ids, float * vals) const {
         vals[k] = rv[best][pos[best]];
         ++pos[best];
     }
+}
+
+// ------------------------------------------------------------------ the MTP draft head (the layer blk.<n_layer>)
+// llama.cpp's build_mtp in one token's kernels: e = rms(embd(t)) * enorm, h = rms(h_in) * hnorm, x = eh_proj [e; h],
+// cur = rms(x) * attn_norm, the attention over the draft's own KV rows (the draft's position is this step's), the
+// residual x + attn, then the MoE whose router and latent read rms(x) * ffn_pre_exp_norm (the x BEFORE the attention),
+// the sum into the residual, and rms(...) * shared_head_norm on the trunk's own output matrix. The draft's h is the
+// next step's h; its logits are the trunk's logits_ (the same split vocabulary).
+// G9_NM_MTP_DUMP=<dir>: the draft's KV rows and the chunk's h rows, to compare with a reference
+static const char * nm_mtp_dump() { static const char * const v = getenv("G9_NM_MTP_DUMP"); return (v && *v) ? v : nullptr; }
+static void nm_mtp_wf(const char * tag, const float * d, size_t n, const char * ext = "f32") {
+    const char * dir = nm_mtp_dump();
+    if (!dir) return;
+    char fn[512];
+    snprintf(fn, sizeof fn, "%s/%s.%s", dir, tag, ext);
+    if (FILE * f = fopen(fn, "wb")) { fwrite(d, 1, n * (ext[0] == 'f' && ext[1] == '3' ? 4 : 2), f); fclose(f); }
+}
+
+void Nemochonk::mtp_ranks(const std::function<void(int)> & fn) {
+    if (NG_ > 1) {
+        std::thread w;
+        werr_ = nullptr;
+        w = std::thread([this, &fn] {
+            nm_worker = true;
+            try { fn(1); } catch (...) { werr_ = std::current_exception(); }
+            nm_worker = false;
+        });
+        try { fn(0); } catch (...) { w.join(); throw; }
+        w.join();
+        if (werr_) { const std::exception_ptr e = werr_; werr_ = nullptr; std::rethrow_exception(e); }
+    } else {
+        fn(0);
+    }
+}
+
+const float * Nemochonk::mtp_step(int32_t token, int pos, int hsrc, bool head) {
+    if (!mtp_on_) throw std::runtime_error("nemochonk: no MTP head loaded");
+    if (pos < 0 || pos > o_.n_ctx) throw std::runtime_error("nemochonk: draft position " + std::to_string(pos) + " is outside the context");
+    const int il = c_.n_layer, E = E_;
+    nm_dbg_cur = pos;
+    mtp_dpos_ = pos;
+    nm_seq_alloc();
+    const bool tr = getenv("G9_NM_MTP_SYNC") != nullptr;   // debug: a sync a phase, the last one reached a rank
+    mtp_ranks([&](int r) {
+        const int si = slot_of(home_side(), r);
+        nm_live(si);
+        NmMtp & B = mtp_b_[si];
+        const auto t0 = std::chrono::steady_clock::now();
+        auto phk = [&](const char * w) {
+            if (!tr) return;
+            G9_CK(hipStreamSynchronize(LV().st_));
+            fprintf(stderr, "nm mtp r%d pos %d: %s %.1f ms\n", r, pos, w,
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            fflush(stderr);
+        };
+        const float * h_in = hsrc == 0 ? B.ht_.as<float>() : hsrc == 1 ? B.h_.as<float>() : B.hr_.as<float>() + (size_t) (hsrc - 2) * E;
+        {   // the draft's position for the KV store, the attention and the indexer (they read the step off the card)
+            NmStepD v{};
+            v.pos = pos;
+            NmComm * C = S().comm;
+            v.seq = C ? (int) C->seq_base[r] : 0;
+            k_nm_step<<<1, 1, 0, LV().st_>>>(v);
+        }
+        G9_CK(hipEventSynchronize(LV().pin_ev_));   // the pinned stage: the trunk's last pass may still be reading it
+        embed_row(f_, *emb_, token, LV().pin_);
+        G9_CK(hipMemcpyAsync(LV().embd_d_.p, LV().pin_, (size_t) E * 4, hipMemcpyHostToDevice, LV().st_));
+        G9_CK(hipEventRecord(LV().pin_ev_, LV().st_));
+        phk("embed");
+        if (tr) {
+            NmStepD hstep{};
+            G9_CK(hipMemcpyFromSymbol(&hstep, g_nm_step, sizeof hstep));
+            fprintf(stderr, "nm mtp r%d card step: pos %d bar %d seq %d xseq %d (v.seq %d)\n", r, hstep.pos, hstep.bar, hstep.seq,
+                    hstep.xseq, (int) (S().comm ? S().comm->seq_base[r] : 0));
+            fflush(stderr);
+        }
+        k_nm_norm<<<1, 256, 0, LV().st_>>>(LV().embd_d_.as<float>(), V(il, "nextn.enorm.weight"), B.e_.as<float>(), nullptr, E, c_.eps);
+        k_nm_norm<<<1, 256, 0, LV().st_>>>(h_in, V(il, "nextn.hnorm.weight"), B.hh_.as<float>(), nullptr, E, c_.eps);
+        G9_CK(hipMemcpyAsync(B.eh_.p, B.e_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, LV().st_));
+        G9_CK(hipMemcpyAsync(B.eh_.as<float>() + E, B.hh_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, LV().st_));
+        quantize_q8_1(B.eh_.as<float>(), B.eh8_.p, (int64_t) 2 * E, 1, LV().st_);
+        mv(il, "nextn.eh_proj.weight", B.eh_.as<float>(), B.eh8_.p, B.x_.as<float>());   // mirrored: no pair sum
+        nm_dbg("mtp_hin", il, h_in, E);
+        nm_dbg("mtp_x", il, B.x_.as<float>(), E);
+        phk("eh_proj");
+        k_nm_norm<<<1, 256, 0, LV().st_>>>(B.x_.as<float>(), V(il, "attn_norm.weight"), LV().xa_.as<float>(),
+                                          (nm_q8_1 *) LV().aq8_.p, E, c_.eps);
+        run_attn(il);   // -> LV().out_: the attention's output (no hyper-connection write)
+        nm_dbg("mtp_ao", il, LV().out_.as<float>(), E);
+        phk("attn");
+        if (nm_mtp_dump() && r == 0) {   // the draft's KV rows 0 .. pos (halves -> floats)
+            std::vector<__half> hk((size_t) (pos + 1) * HD_), hv((size_t) (pos + 1) * HD_);
+            std::vector<float> fk(hk.size()), fv(hv.size());
+            G9_CK(hipStreamSynchronize(LV().st_));
+            G9_CK(hipMemcpy(hk.data(), S().kvk[il].p, hk.size() * 2, hipMemcpyDeviceToHost));
+            G9_CK(hipMemcpy(hv.data(), S().kvv[il].p, hv.size() * 2, hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < hk.size(); ++i) { fk[i] = __half2float(hk[i]); fv[i] = __half2float(hv[i]); }
+            char t[64];
+            snprintf(t, sizeof t, "k.%03d", pos);
+            nm_mtp_wf(t, fk.data(), fk.size());
+            snprintf(t, sizeof t, "v.%03d", pos);
+            nm_mtp_wf(t, fv.data(), fv.size());
+        }
+        G9_CK(hipMemcpyAsync(B.res_.p, B.x_.p, (size_t) E * 4, hipMemcpyDeviceToDevice, LV().st_));
+        k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>(), LV().out_.as<float>(), E);
+        k_nm_norm<<<1, 256, 0, LV().st_>>>(B.res_.as<float>(), V(il, "ffn_norm.weight"), LV().xa_.as<float>(),
+                                          (nm_q8_1 *) LV().aq8_.p, E, c_.eps);
+        k_nm_norm<<<1, 256, 0, LV().st_>>>(B.x_.as<float>(), V(il, "ffn_pre_exp_norm.weight"), LV().xb_.as<float>(),
+                                          (nm_q8_1 *) LV().bq8_.p, E, c_.eps);
+        nm_dbg("mtp_res", il, B.res_.as<float>(), E);
+        nm_dbg("mtp_routed", il, LV().xb_.as<float>(), E);
+        phk("residual");
+        run_moe(il);    // -> LV().ou2_: the routed and the shared expert's outputs
+        nm_dbg("mtp_moe", il, LV().ou2_.as<float>(), 2 * E);
+        phk("moe");
+        k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>(), LV().ou2_.as<float>(), E);
+        k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>(), LV().ou2_.as<float>() + E, E);
+        k_nm_norm<<<1, 256, 0, LV().st_>>>(B.res_.as<float>(), V(il, "nextn.shared_head_norm.weight"), B.h_.as<float>(),
+                                          (nm_q8_1 *) B.h8_.p, E, c_.eps);
+        nm_dbg("mtp_h", il, B.h_.as<float>(), E);
+        phk("h");
+        if (head) {   // the trunk's output matrix: this rank's half of the vocabulary
+            const DevMat & W = lm();
+            if (!nm_no_mv()) {
+                if (W.quant()) mv_q8(W, 0, B.h8_.p, E / QK8, LV().logits_.as<float>(), W.L.N, 1, LV().st_);
+                else mv_f32(W, 0, B.h_.as<float>(), E, LV().logits_.as<float>(), W.L.N, 1, LV().st_);
+            }
+            nm_dbg("mtp_logits", il, LV().logits_.as<float>(), W.L.N);
+        }
+    });
+    mtp_dpos_ = -1;
+    for (auto & c : comms_) c->check();
+    if (getenv("G9_NM_MTP_TRACE"))
+        fprintf(stderr, "nm mtp step pos %d tok %d hsrc %d: pair sums %u %u, bar %u\n", pos, token, hsrc,
+                comms_.empty() ? 0u : comms_[home_side()]->seq[0], comms_.empty() ? 0u : comms_[home_side()]->seq[1],
+                bar_next_[slot_of(home_side(), 0)]);
+    return mtp_b_[slot_of(home_side(), 0)].h_.as<float>();
+}
+
+const float * Nemochonk::mtp_h() const { return mtp_on_ ? mtp_b_[slot_of(home_side(), 0)].h_.as<float>() : nullptr; }
+
+// the trunk's h at the last position (after a decode: the head's own read, in xf_): the cycle's first draft input
+void Nemochonk::mtp_h_save() {
+    for (int r = 0; r < NG_; ++r) {
+        const int si = slot_of(home_side(), r);
+        nm_live(si);
+        G9_CK(hipMemcpyAsync(mtp_b_[si].ht_.p, live_[si].xf_.p, (size_t) E_ * 4, hipMemcpyDeviceToDevice, live_[si].st_));
+    }
+    nm_live(slot_of(home_side(), 0));
+}
+
+// the prompt's draft rows: the trunk's chunk (positions pos0 .. pos0 + P - 1) gives the h rows; the draft's row at a
+// position q is the layer over (h of q - 1, the token at q). G9_NM_MTP_PRIME=0: no rows (the draft then attends only to
+// the rows its own steps write: the draft is only ever a suggestion, the verify does not change)
+static bool nm_mtp_prime_on() { static const bool on = !getenv("G9_NM_MTP_PRIME") || atoi(getenv("G9_NM_MTP_PRIME")) != 0; return on; }
+
+void Nemochonk::mtp_read_h(int P) {
+    const int E = E_;
+    for (int r = 0; r < NG_; ++r) {   // the chunk's h rows, on the home side's cards
+        const int si = slot_of(home_side(), r);
+        NmPf & pf = pf_[si];
+        NmMtp & B = mtp_b_[si];
+        if (B.hr_.n < (size_t) P * E * 4) B.hr_.alloc((size_t) P * E * 4);
+        nm_live(si);
+        const hipStream_t st = live_[si].st_;
+        k_nm_read<<<dim3(1, P), 512, 0, st>>>(pf.streams_.as<float>(), slots_[si].w.vec("hc_head_read.weight"),
+                                              slots_[si].w.vec("output_norm.weight"), B.hr_.as<float>(), nullptr, E, c_.eps);
+        G9_CK(hipMemcpyAsync(B.ht_.p, B.hr_.as<float>() + (size_t) (P - 1) * E, (size_t) E * 4, hipMemcpyDeviceToDevice, st));
+        if (nm_mtp_dump() && r == 0) {
+            std::vector<float> h((size_t) P * E);
+            G9_CK(hipStreamSynchronize(st));
+            G9_CK(hipMemcpy(h.data(), B.hr_.as<float>(), h.size() * 4, hipMemcpyDeviceToHost));
+            nm_mtp_wf("hrows", h.data(), h.size());
+        }
+    }
+    nm_live(slot_of(home_side(), 0));
+}
+
+void Nemochonk::mtp_chunk_h(int n) {
+    if (!mtp_on_ || n < 1) return;
+    mtp_read_h(n);
+}
+
+void Nemochonk::mtp_prime(const int32_t * toks, int P, int pos0) {
+    if (!mtp_on_ || !nm_mtp_prime_on()) return;
+    // a draft step a position (head false: the logits are not needed). The row at pos0 pairs the token with the h of the
+    // token before it: the previous chunk's last h (ht_, still that one here). Position 0 has no h before it: its row
+    // stays as it was (the draft's attention reads it as one key of thousands)
+    if (getenv("G9_NM_MTP_TRACE")) fprintf(stderr, "nm mtp prime chunk P %d pos0 %d\n", P, pos0);
+    if (pos0 > 0) mtp_step(toks[0], pos0, 0, false);
+    mtp_read_h(P);   // this chunk's h rows (hr_) and its last h into ht_
+    if (getenv("G9_NM_MTP_TRACE")) fprintf(stderr, "nm mtp prime: h rows read (P %d)\n", P);
+    for (int i = 1; i < P; ++i) mtp_step(toks[i], pos0 + i, 2 + i - 1, false);
+    mtp_n_ = pos0 + P;
+}
+
+// the MTP verify's rows: the trunk's logits for the last chunk's positions 0 .. k - 1 (the draft layer's h rows are the
+// chunk's own). The head runs as a k-column matvec (mv_q8), the trunk's own output matrix split as decode's is
+const float * Nemochonk::mtp_rows(int k) {
+    if (!mtp_on_) throw std::runtime_error("nemochonk: no MTP head loaded");
+    if (k < 1 || k > NM_MTP_K) throw std::runtime_error("nemochonk: MTP verify rows 1 .. " + std::to_string(NM_MTP_K));
+    if (pf_last_P_ < k) throw std::runtime_error("nemochonk: MTP verify rows past the last chunk (" + std::to_string(pf_last_P_) + ")");
+    mtp_chunk_h(k);
+    const int hn = c_.n_vocab / NG_;
+    for (int r = 0; r < NG_; ++r) {
+        const int si = slot_of(home_side(), r);
+        nm_live(si);
+        NmMtp & B = mtp_b_[si];
+        const DevMat & W = lm();
+        quantize_q8_1(B.hr_.as<float>(), B.hq_.p, E_, k, LV().st_);
+        if (!nm_no_mv()) {
+            if (W.quant()) mv_q8(W, 0, B.hq_.p, E_ / QK8, B.vd_.as<float>(), hn, k, LV().st_);
+            else mv_f32(W, 0, B.hr_.as<float>(), E_, B.vd_.as<float>(), hn, k, LV().st_);
+        }
+        G9_CK(hipMemcpyAsync(B.vh_, B.vd_.p, (size_t) k * hn * 4, hipMemcpyDeviceToHost, LV().st_));
+        G9_CK(hipStreamSynchronize(LV().st_));
+        for (int i = 0; i < k; ++i) memcpy(lrows_ + (size_t) i * c_.n_vocab + (size_t) r * hn, B.vh_ + (size_t) i * hn, (size_t) hn * 4);
+    }
+    nm_live(slot_of(home_side(), 0));
+    return lrows_;
+}
+
+// the recurrent state's snapshot (the MTP verify: the drafted tokens' chunk is committed at once, so a rejected draft
+// needs the accepted prefix's state back; the KV rows and the indexer keys are positional and simply rewritten)
+size_t Nemochonk::state_bytes() {
+    size_t b = 0;
+    for (auto & r : state_regions()) b += r.bytes;
+    return b;
+}
+
+void Nemochonk::state_save(void * host) {
+    // every card's copies are enqueued before any card is waited on: the cards copy at once (a card a wait was 10x)
+    uint8_t * p = (uint8_t *) host;
+    for (int si = 0; si < (int) slots_.size(); ++si) {   // the same order as state_regions()
+        const NmSlot & T = slots_[si];
+        const hipStream_t st = live_[si].st_;
+        nm_live(si);
+        for (int il = 0; il < c_.n_layer; ++il) {
+            if (!c_.is_recr[il] || side_of_layer(il) != T.side) continue;
+            if (T.ssm[il].p) { G9_CK(hipMemcpyAsync(p, T.ssm[il].p, T.ssm[il].n, hipMemcpyDeviceToHost, st)); p += T.ssm[il].n; }
+            if (T.convs[il].p) { G9_CK(hipMemcpyAsync(p, T.convs[il].p, T.convs[il].n, hipMemcpyDeviceToHost, st)); p += T.convs[il].n; }
+        }
+    }
+    for (int si = 0; si < (int) slots_.size(); ++si) G9_CK(hipStreamSynchronize(live_[si].st_));
+    nm_live(slot_of(home_side(), 0));
+}
+
+void Nemochonk::state_restore(const void * host) {
+    const uint8_t * p = (const uint8_t *) host;
+    for (int si = 0; si < (int) slots_.size(); ++si) {
+        const NmSlot & T = slots_[si];
+        const hipStream_t st = live_[si].st_;
+        nm_live(si);
+        for (int il = 0; il < c_.n_layer; ++il) {
+            if (!c_.is_recr[il] || side_of_layer(il) != T.side) continue;
+            if (T.ssm[il].p) { G9_CK(hipMemcpyAsync(T.ssm[il].p, p, T.ssm[il].n, hipMemcpyHostToDevice, st)); p += T.ssm[il].n; }
+            if (T.convs[il].p) { G9_CK(hipMemcpyAsync(T.convs[il].p, p, T.convs[il].n, hipMemcpyHostToDevice, st)); p += T.convs[il].n; }
+        }
+    }
+    for (int si = 0; si < (int) slots_.size(); ++si) G9_CK(hipStreamSynchronize(live_[si].st_));
+    nm_live(slot_of(home_side(), 0));
 }
 
 // ------------------------------------------------------------------ prefill: n tokens at n_past_ .. in chunks of
@@ -4067,7 +4402,7 @@ void Nemochonk::mv_pf(int il, const char * name, const float * x, const void * x
     const DevMat & W = M(il, name);
     const int cut = paired_ ? nm_cut_kind(c_, il, name) : NM_MIRROR;
     if (xs < 0) xs = W.L.K;
-    if (!nm_no_mv() && pf_gemm(W, x, xs, out, os, P, std::max(P, PF().P))) {
+    if (!nm_no_mv() && pf_gemm(W, x, xs, out, os, P, pf_ng(P))) {
         if (paired_ && do_reduce && cut == NM_COLS && !nm_nosum()) {
         nm_prof_mark(NM_PF_XS, LV().st_);
         S().comm->sum(LV().rank_, out, (size_t) W.L.N * P, LV().st_);
@@ -4100,7 +4435,7 @@ void Nemochonk::mv_pf_multi(int il, const char * const * names, int nw, const fl
                             const int64_t * os, int P) {
     const DevMat * W[4];
     for (int j = 0; j < nw; ++j) W[j] = &M(il, names[j]);
-    if (!nm_no_mv() && pf_gemm_multi(W, nw, x, -1, out, os, std::max(P, PF().P))) return;
+    if (!nm_no_mv() && pf_gemm_multi(W, nw, x, -1, out, os, pf_ng(P))) return;
     for (int j = 0; j < nw; ++j) mv_pf(il, names[j], x, xq, out[j], os[j], P, false);
 }
 
@@ -4110,7 +4445,7 @@ void Nemochonk::write_hc_pf(int il, const char * mix, const char * wr, const flo
 
 bool Nemochonk::run_attn_pf(int il, int P) {
     NmPf & pf = PF();
-    const int hd = HD_, ng = std::max(P, pf.P);
+    const int hd = HD_, ng = pf_ng(P);
     nm_prof_mark(NM_PF_MIX, LV().st_);
     {   // q, k, v: one Gemm::run_multi (G7) at the chunk width (G1)
         const char * qn[3] = {"attn_q.weight", "attn_k.weight", "attn_v.weight"};
@@ -4128,7 +4463,8 @@ bool Nemochonk::run_attn_pf(int il, int P) {
     static const bool pf_dense = getenv("G9_NM_PF_DENSE") && atoi(getenv("G9_NM_PF_DENSE")) != 0;
     const int nd = (idx_on_ && !pf_dense) ? std::max(0, std::min(P, ITK_ - pf_pos0_)) : P;
     nm_prof_mark(NM_PF_KVS, LV().st_);
-    if (nm_attnp() && PF().gemm) {
+    if (nm_attnp() && PF().gemm && pf_ng_ == 0) {   // a small chunk (the MTP verify) takes the kernel below: its GEMM
+        // shapes (few rows, the key length rounded to its width) would each be a new rocBLAS shape to look up
         // Qwen4's prefill attention (Gemm::attn): the chunk's keys and values into the cache first (every query row reads
         // the earlier rows of the chunk), then the whole chunk as two rocBLAS GEMMs (scores, values) and a softmax. The
         // queries go at the chunk width and the key length rounds up to it (G1): one shape a key-length tile a card.
@@ -4261,7 +4597,7 @@ void Nemochonk::run_moe_pf(int il, int P) {
     nm_prof_mark(NM_PF_RT, LV().st_);
     if (!nm_no_mv()) {
         const float * gx = pf.xb_.as<float>() + (gcut ? (int64_t) LV().rank_ * Wg.L.K : 0);
-        if (!pf_gemm(Wg, gx, E_, mdl, NE, P, std::max(P, pf.P))) mv_f32(Wg, 0, gx, E_, mdl, NE, P, LV().st_);
+        if (!pf_gemm(Wg, gx, E_, mdl, NE, P, pf_ng(P))) mv_f32(Wg, 0, gx, E_, mdl, NE, P, LV().st_);
     }
     mv_pf(il, "ffn_latent_down.weight", pf.xb_.as<float>() + (paired_ ? (int64_t) LV().rank_ * Ld.L.K : 0),
           (const char *) pf.bq8_.p + (paired_ ? (size_t) LV().rank_ * q8_bytes(Ld.L.K) : 0), ldn, L, P, false,
@@ -4428,6 +4764,8 @@ void Nemochonk::head_pf(int P, int r, float * all_out) {
     {   // the chunk's last token into the slot's logits_: what the sampler reads
         k_nm_read<<<dim3(1, 1), 512, 0, LV().st_>>>(pf.streams_.as<float>() + (size_t) (P - 1) * 3 * E_, Gl(hr), Gl(on), pf.xa_.as<float>(),
                                                     (nm_q8_1 *) pf.aq8_.p, E_, c_.eps);
+        if (mtp_on_)   // the trunk's h at the chunk's last token: the MTP cycle's first draft input
+            G9_CK(hipMemcpyAsync(mtp_b_[cur_slot()].ht_.p, pf.xa_.p, (size_t) E_ * 4, hipMemcpyDeviceToDevice, LV().st_));
         if (!nm_no_mv()) {
             if (W.quant()) mv_q8(W, 0, pf.aq8_.p, E_ / QK8, live_[cur_slot()].logits_.as<float>(), W.L.N, 1, LV().st_);
             else mv_f32(W, 0, pf.xa_.as<float>(), E_, live_[cur_slot()].logits_.as<float>(), W.L.N, 1, LV().st_);
@@ -4553,7 +4891,7 @@ void Nemochonk::prefill_rank(const int32_t * toks, int P, int pos0, int r, float
     }
 }
 
-const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits) {
+const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits, bool mtp_prime_on) {
     if (n < 1) throw std::runtime_error("nemochonk: prefill of no tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("nemochonk: context full");
     if (!idx_on_ && n_past_ + n > c_.idx_topk)
@@ -4565,6 +4903,10 @@ const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits
     const auto tp0 = std::chrono::steady_clock::now();
     for (auto & p : pf_) { p.pfg_ms = p.pfa_ms = 0; p.pfg_n = p.pfa_n = 0; p.ph_g = p.ph_s = p.ph_c = 0; }   // the stat is this call's
     for (int si = 0; si < (int) slots_.size(); ++si) nm_pf_alloc(si, pm);   // the chunk width (G1)
+    // a small chunk (the MTP verify, the accepted prefix re-fed) takes the matvecs: pf_gemm's width is the chunk's own
+    // (<= 8 columns), so every dense matrix reads its weights once for those columns instead of running a 512-column
+    // GEMM (which is what the prompt's chunks were sized for)
+    pf_ng_ = n <= 8 ? 8 : 0;
     const auto tp1 = std::chrono::steady_clock::now();
     const int nch = (n + pm - 1) / pm;
     for (int s = 0, ci = 0; s < n; ++ci) {
@@ -4590,6 +4932,8 @@ const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits
         } else {
             prefill_rank(toks + s, P, n_past_, 0, out);
         }
+        pf_last_P_ = P;
+        if (mtp_on_ && mtp_prime_on) mtp_prime(toks + s, P, n_past_);   // the draft's rows for this chunk's positions
         n_past_ += P;
         s += P;
     }
@@ -4620,7 +4964,7 @@ void Nemochonk::nm_pf_warm() {
     const int pm = std::max(1, nm_pchunk()), E = E_;
     {   // the chunk: the width is nm_pchunk() (the buffers' P), the tokens are a single row of the vocabulary
         std::vector<int32_t> z((size_t) std::min(pm, o_.n_ctx), 0);
-        prefill(z.data(), (int) z.size(), nullptr);
+        prefill(z.data(), (int) z.size(), nullptr, false);   // no draft rows: the prompt's own read primes those
         reset();
     }
     for (int si = 0; si < (int) slots_.size(); ++si) {
@@ -4638,7 +4982,7 @@ void Nemochonk::nm_pf_warm() {
                 pf.gemm->attn(pf.qk_.as<float>(), T.kvk[ils].p, T.kvv[ils].p, nullptr, pf.ao_.as<float>(), pm, (int) (nk - pm), HQR_, 1,
                               HD_, c_.attn_scale, pm);
         }
-        if (T.side == home_side()) {   // the head's all_logits block (g9-kld)
+        if (T.side == home_side() && !mtp_on_) {   // the head's all_logits block (g9-kld): its GEMM copy needs the room
             const int hn = c_.n_vocab / NG_;
             const DevMat & W = T.w.mat("output.weight");
             DevBuf x((size_t) NM_HEAD_BLK * E * 4), o((size_t) NM_HEAD_BLK * hn * 4);
