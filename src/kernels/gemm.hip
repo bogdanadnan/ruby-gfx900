@@ -1590,8 +1590,13 @@ static bool gemm_kcg() {
     static const bool v = !getenv("G9_GEMM_KCG") || atoi(getenv("G9_GEMM_KCG")) != 0;
     return v;
 }
-static int & gemm_nn_sol_state();
-// fp16 C[nt][N] = x[nt][K] . W[K][N], ldx between x's rows, on the Tensile solution of G9_GEMM_NN_SOL, else on rocBLAS's own
+// run_multi's Tensile solution: G9_GEMM_NN_SOL only when it is set (no gain measured on Qwen4 or Qwen3.8-27B). run_multi_h (Muse Glimmer)
+// has its own default, gemm_nn_sol_state
+static int gemm_nn_sol_multi() {
+    static const int v = getenv("G9_GEMM_NN_SOL") ? atoi(getenv("G9_GEMM_NN_SOL")) : 0;
+    return v;
+}
+// fp16 C[nt][N] = x[nt][K] . W[K][N], ldx between x's rows, on the Tensile solution of G9_GEMM_NN_SOL if set, else on rocBLAS's own
 // choice. rocBLAS checks a forced solution against the shape (canSolve) and launches nothing when it does not fit, so what is
 // remembered is the shape, not a global "off": both cards of a split then take the same kernel for the same matmul.
 static void gemm16_nn(rocblas_handle h, int64_t N, int nt, int64_t K, const __half * w, const __half * x, int64_t ldx, void * o) {
@@ -1601,7 +1606,7 @@ static void gemm16_nn(rocblas_handle h, int64_t N, int nt, int64_t K, const __ha
             rocblas_datatype_f16_r, (rocblas_int) N, x, rocblas_datatype_f16_r, (rocblas_int) ldx, &bh, o, rocblas_datatype_f16_r, (rocblas_int) N,
             o, rocblas_datatype_f16_r, (rocblas_int) N, rocblas_datatype_f16_r, algo, sol, 0);
     };
-    const int sol = gemm_nn_sol_state();
+    const int sol = gemm_nn_sol_multi();
     if (sol > 0 && nt >= 64 && (nt & 3) == 0 && N >= 2048) {   // N = 1024: the solution is slower than rocBLAS's choice (0.85)
         static std::mutex mu;
         static std::set<std::tuple<int64_t, int, int64_t>> bad;
