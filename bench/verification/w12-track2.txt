@@ -1,0 +1,26 @@
+Wave 12, track 2: Muse Glimmer 1.5 (GPU vision, sliding-window ring, decode graphs, server checkpoints)
+Host: toaster, 2 cards (gfx900), ROCm 6.3.4 container ruby-gfx900-build:latest. 2026-12-23 (UTC).
+
+How the runs were made
+  Every gate and every timed run is an invocation of its own under /tmp/bench.lock, started with both cards < 48 C edge and HBM
+  (at most 90 s of cooling inside the lock, else the lock goes back), and killed at edge 75 / junction 85 / HBM 80 C.
+  Temperatures: edge / junction / HBM, the hotter card. "Kernel log clean": no amdgpu / AER / IOMMU / page fault / reset line in
+  journalctl -k over the run.
+  test_glimmer_state and test_glimmer_vision --gpu need g9core and are linked by hand against a finished build:
+    clang++ -O2 -DG9_GFX900 -D__HIP_PLATFORM_AMD__=1 <the include paths of CMakeLists.txt> -std=gnu++17 -c tests/test_glimmer_state.cpp -o tgs.o
+    clang++ -fopenmp tgs.o <LINK_LIBRARIES of bin/test_dflash2 in build.ninja> -Wl,--unresolved-symbols=ignore-all -o bin/test_glimmer_state
+    (test_glimmer_vision_gpu: tgv.o + g9text's glimmer_vision.cpp.o + g9core's glimmer.hip.o + the same libraries)
+
+1. GPU vision (G9_VISION_GPU=1), against the CPU encoder (8 threads), one card, fp32 sums
+   test_glimmer_vision_gpu MMPROJ --gpu 0 --cache DIR --only NAME
+
+   image            rows   CPU ms   card ms (1st / 2nd / 3rd)   cosine avg   min        rows < 0.99   rel L2   peak C
+   256x256           100    41020     533 /  346 /  346         0.999727     0.992973     0           0.0224   48/61/52
+   896x896          1024   521407    3414 / 3294 / 3232         0.999599     0.924446     3           0.0355   52/66/56
+   1280x720         1008   443376    3309 / 2931 / 2942         0.999435     0.897929     7           0.0626   57/73/60
+   640x480 video     108    66370    1529 / 1276 / 1281         0.999538     0.977001     1           0.0660   54/68/57
+
+   All pass the gate (average >= 0.999), and all three encodes of an image give the same bits. The average hides a few rows that
+   differ more (11 of 2240 below 0.99, the lowest 0.898). The 256x256 run logged a start reading of 48 C edge (47 at the check a
+   moment before); the runner then took the logged reading as the deciding one.
+   Kernel log clean in all four.
