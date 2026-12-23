@@ -639,6 +639,43 @@ What is left in `pf.idx` (not done): the score kernel is a plain 32 × 64 tiled 
 below what a GEMM-shaped version (4 heads × 128 dims as `k_gemm_hg` tiles) would give — at 64K the score is ~8 s of a
 ~2 min prefill, so it is worth a pass only if long prompts are a target; the decode side is worse (below).
 
+### G22. The decode selected attention: 2 blocks of 256 threads on 56 CU (done)
+
+Dense decode ran at 68 tok/s at 28 tokens and 31 tok/s at 2773, with the drop landing exactly at `idx_topk`: past it a
+token's attention is the indexer's selection, and the only kernel for it was the prefill's (`k_nm_attn_sel`, grid
+`(HQR_/8, 1)` = 2 blocks at 16 heads, a warp a head walking the 2048 picks one key at a time). A standalone probe of
+the three decode kernels (ms a call, one card):
+
+| n | score1 | topk | attn_sel | dense `k_nm_attn` |
+|---|---|---|---|---|
+| 2048 | 0.021 | 0.008 | 2.05 | 0.34 |
+| 2773 | 0.021 | 0.023 | 2.05 | 0.46 |
+| 8192 | 0.022 | 0.038 | 2.04 | 1.33 |
+| 16384 | 0.039 | 0.065 | 2.04 | 2.65 |
+| 32768 | 0.059 | 0.109 | 2.05 | 5.28 |
+| 65536 | 0.161 | 0.110 | 2.05 | — |
+
+The scores and the picks are negligible and grow with n as they should; the selected attention is constant (2048 picks)
+and latency-bound. With 8 attention layers a token pays 8 × 2.05 = 16 ms — the whole of the 68 → 31 tok/s.
+
+Fix: `k_nm_attn_sel_ds`, grid `(HQR_, NM_SEL_NS = 4)` = 64 blocks × 8 warps (512 warps): block (head, s) takes slice s
+of the picks, warp w every 8th key of its slice, a lane 8 of the 256 dims (as the dense kernel does), the 8 warps'
+online softmax states merged in LDS into the block's partial `(m, l, acc)` in the new `NmSlot::idxpart_`; then
+`k_nm_attn_sel_dm` merges a head's 4 partials and writes its `q8_1`. The prefill kernel is untouched.
+
+| decode, 60 tokens | before | after |
+|---|---|---|
+| 2502-token prompt | 30.9 tok/s | 64.4 tok/s |
+| 11144-token prompt | — | 62.8 tok/s |
+| 30K-token prompt | — | 59.8 tok/s |
+
+Prefill across the same contexts: 597 tok/s at 2502, 571 at 11144, 572 at 29974 (the score kernel's quadratic term is
+still small there). Gates: `--check-pf` 2502 positions mean 7.0e-5, max 0.024, top 100 % (PASS); KLD 512 0.098808
+unchanged (the dense path is not touched).
+
+Left: the dense decode attention is 0.16 µs a key a layer (5.3 ms at 32K) — harmless below 2048 keys, but it is the
+ceiling if a dense long-context mode is ever wanted; the selected attention is now flat in n.
+
 ## 5. Order of work (as executed)
 
 Done this round, in this order: **G0** → **G1** (with G7 and the warm-up) → **G9** → **G4+G5** → **G3** → the fp16
@@ -728,18 +765,16 @@ indexer's score) attend. The dense path is therefore exact up to a 2048-token co
   engine matches the current base as closely as llama.cpp's own two attention paths do).
 - VRAM: KV a card a token = attention layers on the side × (kvk 512 + kvv 512 + idxk 256) B = up to 2560 B/token →
   64K = 168 MB, 256K = 671 MB a card. The construction checks it and names the context that fits if it does not.
-- Prefill: 8K 598 tok/s (G21); 2773 tokens 5.05 s (549 tok/s) through the server. Decode: 68 tok/s below 2048,
-  ~31 tok/s at 2773 (below).
+- Prefill: 8K 598 tok/s (G21); 2773 tokens 5.05 s (549 tok/s) through the server. Decode: 64 tok/s at 2502 tokens and
+  60 at 30K once the selected attention is split (G22); it was 31 at 2773 before.
 - The tick's remaining indexer cost at 8K is `pf.idx` 95 ms of 856 (G21); at 64K the score is quadratic (~8 s for a
   full 64K prefill), the picks ~linear, the attention constant.
 
-### 7.4 Decode with the indexer on: 68 → 31 tok/s (open)
+### 7.4 Decode with the indexer on: 68 → 31 tok/s (closed by G22)
 
-`k_nm_attn_sel` for one query is `HQR_`/8 = 2 blocks of 256 threads, i.e. 2 of 56 CU busy, each walking 2048 scattered
-rows (2 MB a layer) with no cross-block parallelism: the launch is latency, not bandwidth. The fix is a split of the
-picks over blocks (`16–32` blocks a query, partial `(m, l, acc)` merged by a second kernel, the same shape as
-`k_nm_attn`'s groups), and it is worth ~2× decode at every context past 2048. Not done: the indexer is only on past
-2048 and the server test that prompted this was a prefill one.
+`k_nm_attn_sel` for one query was `HQR_`/8 = 2 blocks of 256 threads, i.e. 2 of 56 CU busy, each walking 2048
+scattered rows (2 MB a layer): latency, not bandwidth. **G22** splits the picks over 4 blocks a head and 8 warps a
+block (64 blocks) and merges them: 64 tok/s at 2502 tokens, 60 at 30K.
 
 ### 7.5 Checkpoints and prefix reuse
 

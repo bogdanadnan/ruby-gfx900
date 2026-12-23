@@ -713,7 +713,7 @@ __global__ void __launch_bounds__(256) k_nm_attn(const float * __restrict__ q, c
 // its p + 1 keys by score = sum_h w[h] * relu(q_h . k_i), q = W_q_b LayerNorm(x), w = W_proj x (upstream scales w by
 // 1/sqrt(idx_dim * idx_heads): a positive constant, the ranking is the same). While p + 1 <= idx_topk the selection
 // is every key and the dense kernels run, unchanged.
-static constexpr int NM_ID = 128, NM_IH = 4;
+static constexpr int NM_ID = 128, NM_IH = 4, NM_SEL_NS = 4;   // NM_SEL_NS: the decode selected attention's key splits
 
 // the indexer key's LayerNorm (a row of NM_ID) and its f16 store into the cache: 32 lanes, 4 dims a lane
 static __device__ __forceinline__ void nm_idx_kln_body(const float * __restrict__ x, const float * __restrict__ w,
@@ -1049,6 +1049,96 @@ __global__ void __launch_bounds__(256) k_nm_attn_sel(const float * __restrict__ 
             const int i = c * 32 + lane;
             nm_q8_store(so[g][i], (int64_t) h * HD + i, oq);
         }
+    }
+}
+
+// A decode token's selected attention: one query, so the prefill kernel's grid (2 blocks at 16 heads) left the cards
+// idle and the picks went through one warp a head, one key at a time. Block (head, s) takes the slice s of the picks
+// and its 8 warps take every 8th key of that slice; the 8 warps' online softmax states merge in LDS into the block's
+// partial (m, l, acc) at part[(h * NS + s) * (HD + 2)] (a lane 8 of the HD = 256 dims of q and the v accumulator).
+__global__ void __launch_bounds__(256) k_nm_attn_sel_ds(const float * __restrict__ q, const __half * __restrict__ kc,
+        const __half * __restrict__ vc, const int * __restrict__ sel, int nsel, int NS, float * __restrict__ part, int HD,
+        float scale) {
+    __shared__ float sm[8], sl[8], sa[8][256];
+    const int h = blockIdx.x, s = blockIdx.y, t = threadIdx.x, w = t >> 5, lane = t & 31;
+    float qv[8], acc[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { qv[j] = q[(size_t) h * HD + lane * 8 + j]; acc[j] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    const int per = (nsel + NS - 1) / NS, c0 = s * per, c1 = min(nsel, c0 + per);
+    for (int c = c0 + w; c < c1; c += 8) {
+        const size_t ro = (size_t) sel[c] * HD + lane * 8;
+        union { uint4 u; __half2 h2[4]; } kk, vv;
+        kk.u = *(const uint4 *) (kc + ro);
+        vv.u = *(const uint4 *) (vc + ro);
+        float sp = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(kk.h2[j]); sp += qv[2 * j] * f.x + qv[2 * j + 1] * f.y; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor(sp, o, 32);
+        const float sc = sp * scale;
+        if (sc > m) {
+            const float corr = expf(m - sc);
+            l = l * corr + 1.0f;
+            m = sc;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(vv.h2[j]);
+                acc[2 * j] = acc[2 * j] * corr + f.x;
+                acc[2 * j + 1] = acc[2 * j + 1] * corr + f.y;
+            }
+        } else {
+            const float ex = expf(sc - m);
+            l += ex;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 f = __half22float2(vv.h2[j]);
+                acc[2 * j] += ex * f.x;
+                acc[2 * j + 1] += ex * f.y;
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sa[w][lane * 8 + j] = acc[j];
+    if (lane == 0) { sm[w] = m; sl[w] = l; }
+    __syncthreads();
+    float M = -INFINITY;
+    for (int u = 0; u < 8; ++u) M = fmaxf(M, sm[u]);
+    float A = 0.0f, L = 0.0f;
+    for (int u = 0; u < 8; ++u) {
+        if (sm[u] == -INFINITY) continue;
+        const float e = expf(sm[u] - M);
+        L += sl[u] * e;
+        A += sa[u][t] * e;
+    }
+    float * p = part + (size_t) (h * NS + s) * (HD + 2);
+    p[t + 2] = A;
+    if (t == 0) { p[0] = M; p[1] = L; }
+}
+
+// merges a head's NS partials into its output and its q8_1: out = sum_s acc_s e^{m_s - M} / sum_s l_s e^{m_s - M}
+__global__ void __launch_bounds__(256) k_nm_attn_sel_dm(const float * __restrict__ part, int NS, float * __restrict__ out,
+        nm_q8_1 * __restrict__ outq, int HD) {
+    __shared__ float so[256];
+    const int h = blockIdx.x, t = threadIdx.x;
+    const float * p = part + (size_t) h * NS * (HD + 2);
+    float M = -INFINITY;
+    for (int s = 0; s < NS; ++s) M = fmaxf(M, p[(size_t) s * (HD + 2)]);
+    float A = 0.0f, L = 0.0f;
+    for (int s = 0; s < NS; ++s) {
+        const float ms = p[(size_t) s * (HD + 2)];
+        if (ms == -INFINITY) continue;
+        const float e = expf(ms - M);
+        L += p[(size_t) s * (HD + 2) + 1] * e;
+        A += p[(size_t) s * (HD + 2) + 2 + t] * e;
+    }
+    const float v = A / L;
+    so[t] = v;
+    out[(size_t) h * HD + t] = v;
+    __syncthreads();
+    if (t < 32) {
+#pragma unroll
+        for (int c = 0; c < 8; ++c) { const int i = c * 32 + t; nm_q8_store(so[i], (int64_t) h * HD + i, outq); }
     }
 }
 
@@ -2631,7 +2721,7 @@ static std::vector<DevBuf *> nm_live_regs(NmLive & v) {
     return {&v.streams_, &v.xa_, &v.xb_, &v.aq8_, &v.bq8_, &v.out_, &v.qk_, &v.ao_, &v.ao8_, &v.kd_, &v.vd_, &v.qkv_, &v.galpha_, &v.gbeta_, &v.gg_,
             &v.gdp_, &v.gdp8_, &v.mid_, &v.mid8_, &v.sh_, &v.part_, &v.ou2_, &v.bar_, &v.lat_, &v.lat8_, &v.up10_, &v.up10_8_, &v.dn10_, &v.glat_,
             &v.moe_logits_, &v.moe_ids_, &v.moe_w_, &v.embd_d_, &v.xf_, &v.xf8_, &v.logits_, &v.tkv_, &v.tki_,
-            &v.idxk1_, &v.idxqn_, &v.idxqn8_, &v.idxq_, &v.idxw_, &v.idxs_, &v.idxsel_};
+            &v.idxk1_, &v.idxqn_, &v.idxqn8_, &v.idxq_, &v.idxw_, &v.idxs_, &v.idxsel_, &v.idxpart_};
 }
 
 static thread_local NmLive * nm_tl_live = nullptr;   // this thread's slot
@@ -2795,7 +2885,8 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             // the indexer (NM_ID x NM_IH): the token's key, the normed query input and its q8_1, the query, the head
             // weights, the scores against n_ctx + 1 keys, the picks (NM_ITK + 1 ints a query)
             (int64_t) NM_ID * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) NM_IH * NM_ID * 4, 64,
-            (int64_t) (o_.n_ctx + 1) * 4, (int64_t) (c_.idx_topk + 1) * 4};
+            (int64_t) (o_.n_ctx + 1) * 4, (int64_t) (c_.idx_topk + 1) * 4,
+            (int64_t) HQR_ * NM_SEL_NS * (HD_ + 2) * 4};   // the decode selected attention's partials
         live_.resize(slots_.size());
         for (int si = 0; si < (int) slots_.size(); ++si) {
             NmSlot & T = slots_[si];
@@ -3209,15 +3300,17 @@ bool Nemochonk::run_attn(int il) {
     nm_tr("attn core", il);
     if (idx_on_) nm_idx_dec(il);
     if (idx_on_ && n_past_ >= ITK_) {   // the selection: scores -> top idx_topk -> attention over the picks
-        const int hd = HD_, qbl = (int) (q8_bytes((int64_t) HQR_ * hd) / sizeof(nm_q8_1));
+        const int hd = HD_;
         k_nm_kv_store1<<<1, hd, 0, LV().st_>>>(LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
                                               S().kvv[il].as<__half>(), hd);
         k_nm_idx_score1<true><<<(unsigned) ((o_.n_ctx + 1 + 255) / 256), 256, 0, LV().st_>>>(
             LV().idxq_.as<float>(), LV().idxw_.as<float>(), S().idxk[il].as<__half>(), LV().idxs_.as<float>(), 0);
         k_nm_idx_topk<true><<<1, 1024, 0, LV().st_>>>(LV().idxs_.as<float>(), o_.n_ctx + 1, LV().idxsel_.as<int>(), ITK_ + 1, ITK_, 1, 0, 0);
-        k_nm_attn_sel<<<dim3((unsigned) (HQR_ / 8), 1), 256, 0, LV().st_>>>(
-            LV().qk_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), LV().idxsel_.as<int>(), ITK_ + 1, ITK_,
-            LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, hd, c_.attn_scale, (int64_t) HQR_ * hd, (int64_t) HQR_ * hd, qbl);
+        k_nm_attn_sel_ds<<<dim3((unsigned) HQR_, (unsigned) NM_SEL_NS), 256, 0, LV().st_>>>(
+            LV().qk_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), LV().idxsel_.as<int>(), ITK_, NM_SEL_NS,
+            LV().idxpart_.as<float>(), hd, c_.attn_scale);
+        k_nm_attn_sel_dm<<<(unsigned) HQR_, 256, 0, LV().st_>>>(LV().idxpart_.as<float>(), NM_SEL_NS, LV().ao_.as<float>(),
+                                                                (nm_q8_1 *) LV().ao8_.p, hd);
     } else {
         k_nm_attn<<<HQR_, HD_, 0, LV().st_>>>(LV().qk_.as<float>(), LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
                                               S().kvv[il].as<__half>(), LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, HD_, c_.attn_scale);

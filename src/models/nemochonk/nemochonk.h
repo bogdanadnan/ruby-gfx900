@@ -75,7 +75,7 @@ struct NmLive {
     DevBuf tkv_, tki_;                       // the top-K passes' candidates (values / ids)
     // the lightning indexer: the token's key (before its LayerNorm), the layer-normed query input and its q8_1, the
     // indexer query (idx_heads x idx_dim), the head weights, the scores against every key, the selected key ids
-    DevBuf idxk1_, idxqn_, idxqn8_, idxq_, idxw_, idxs_, idxsel_;
+    DevBuf idxk1_, idxqn_, idxqn8_, idxq_, idxw_, idxs_, idxsel_, idxpart_;   // idxpart_: the selected attention's partials
 };
 
 // a slot's chunked-prefill scratch: P tokens of activations, row-major [P][n] (a token a row)
