@@ -1431,16 +1431,26 @@ static bool nm_dbg_tag(const char * tag) {
 }
 static int nm_dbg_at() { static const int v = getenv("G9_NM_DBG_POS") ? atoi(getenv("G9_NM_DBG_POS")) : 0; return v; }
 static int nm_dbg_cur = -1;   // the position of the pass running
-static std::mutex & nm_dbg_mu() { static std::mutex m; return m; }
+// a mutex a thread (a rank) of its own: a shared one would hold the other rank while this one's hipDeviceSynchronize waits
+// for a pair sum that only the other rank can deliver
+static std::mutex & nm_dbg_mu() { thread_local std::mutex m; return m; }
+static const char * nm_dbg_bin() { static const char * const v = getenv("G9_NM_DBG_BIN"); return (v && *v) ? v : nullptr; }
+static int nm_dbg_rank() { return nm_worker ? 1 : 0; }
 static void nm_dbg(const char * tag, int il, const float * d, int n) {
     if (!nm_dbg_on() || !nm_dbg_tag(tag) || (nm_dbg_at() >= 0 && nm_dbg_cur != nm_dbg_at())) return;
     std::lock_guard<std::mutex> lk(nm_dbg_mu());
     std::vector<float> h((size_t) n);
     G9_CK(hipDeviceSynchronize());   // the kernels run on st_, the copy on the default stream
     G9_CK(hipMemcpy(h.data(), d, (size_t) n * 4, hipMemcpyDeviceToHost));
+    if (const char * bd = nm_dbg_bin()) {   // G9_NM_DBG_BIN=<dir>: the whole row, to compare 1-to-1 with llama.cpp
+        char fn[512];
+        snprintf(fn, sizeof fn, "%s/%s-%d-p%d-r%d.f32", bd, tag, il, nm_dbg_cur, nm_dbg_rank());
+        if (FILE * f = fopen(fn, "wb")) { fwrite(h.data(), 4, (size_t) n, f); fclose(f); }
+    }
     double sum = 0;
     for (float v : h) sum += v;
-    printf("nmd %s-%d n=%d sum=%.7f", tag, il, n, sum);
+    int nm_dev = -1; (void) hipGetDevice(&nm_dev);
+    printf("nmd r%d dev%d %s-%d n=%d p=%p sum=%.7f", nm_dbg_rank(), nm_dev, tag, il, n, (const void *) d, sum);
     if (n == 3 * 3072) {
         const float * s0 = h.data(), * s1 = h.data() + 3072, * s2 = h.data() + 6144;
         for (int i : {0, 1, 2, 3069, 3070, 3071}) printf(" d%d(%.7f %.7f %.7f)", i, s0[i], s1[i], s2[i]);
@@ -1483,7 +1493,12 @@ static void nm_dbg_int(const char * tag, int il, const int * d, int n) {
     std::vector<int> h((size_t) n);
     G9_CK(hipDeviceSynchronize());
     G9_CK(hipMemcpy(h.data(), d, (size_t) n * 4, hipMemcpyDeviceToHost));
-    printf("nmd %s-%d n=%d ids:", tag, il, n);
+    if (const char * bd = nm_dbg_bin()) {
+        char fn[512];
+        snprintf(fn, sizeof fn, "%s/%s-%d-p%d-r%d.i32", bd, tag, il, nm_dbg_cur, nm_dbg_rank());
+        if (FILE * f = fopen(fn, "wb")) { fwrite(h.data(), 4, (size_t) n, f); fclose(f); }
+    }
+    printf("nmd r%d %s-%d n=%d ids:", nm_dbg_rank(), tag, il, n);
     for (int v : h) printf(" %d", v);
     printf("\n");
     fflush(stdout);
@@ -3704,6 +3719,7 @@ void Nemochonk::layer(int il) {
     nm_dbg("mixer_out", il, LV().out_.as<float>(), E_);
     nm_prof_mark(NM_WRITE, LV().st_);
     if (!mx_hc) write_hc(il, "hc_attn_mix.weight", "hc_attn_write.weight", LV().out_.as<float>());
+    nm_dbg("hc_a", il, LV().streams_.as<float>(), 3 * E_);
     if (c_.n_ff[il] || c_.n_ff_exp[il]) {
         nm_prof_mark(NM_FFN, LV().st_);
         if (c_.n_ff_exp[il]) {
@@ -3844,7 +3860,9 @@ void Nemochonk::pass_rank(int32_t token, int r) {
     G9_CK(hipMemcpyAsync(LV().embd_d_.p, LV().pin_, (size_t) E_ * 4, hipMemcpyHostToDevice, LV().st_));
     G9_CK(hipEventRecord(LV().pin_ev_, LV().st_));
     static const float pert = getenv("G9_NM_PERTURB") ? (float) atof(getenv("G9_NM_PERTURB")) : 0.0f;
+    nm_dbg("embd", -1, LV().embd_d_.as<float>(), E_);
     k_nm_init<<<(E_ + 255) / 256, 256, 0, LV().st_>>>(LV().embd_d_.as<float>(), LV().streams_.as<float>(), E_, pert);
+    nm_dbg("streams0", -1, LV().streams_.as<float>(), 3 * E_);
     nm_prof_mark(NM_INIT, LV().st_);
     for (int s = 0; s < nside_; ++s) {
         if (s > 0) {
