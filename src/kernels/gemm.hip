@@ -418,6 +418,38 @@ __global__ void __launch_bounds__(256) k_dq_q4kv4(const uint8_t * __restrict__ m
     }
 }
 
+// k_dqt of a v4 matrix (Q5_K, Q6_K: what pk16_relayout leaves of ROW ones): the same tile, 64 rows x 256 k, staged in LDS in the
+// layout's own runs (a wave loads one quad of all 64 rows, 1 KB), then decoded by the same DQ<T>: the same numbers as k_dq
+template <ggml_type T, int W, int G>
+__global__ void __launch_bounds__(256) k_dqt_v4(const uint8_t * __restrict__ mat, DqP p, __half * __restrict__ out) {
+    constexpr int BS = DQ<T>::bs, Q = W / 4, NW = (BS + 3) / 4;   // G ggml blocks a superblock of W dwords; NW dwords cover one of them
+    __shared__ uint32_t raw[64 * NW];
+    const int lane = threadIdx.x & 63, wv = threadIdx.x >> 6, kt = blockIdx.y, h = kt % G;
+    const int64_t n = (int64_t) blockIdx.x * 64 + lane;
+    const uint8_t * const b = mat + (size_t) blockIdx.x * p.rg_bytes + (size_t) (kt / G) * W * 256;
+    const int w0 = h * BS / 4, w1 = (h * BS + BS - 1) / 4, off = (h * BS) & 3;
+#pragma clang loop unroll(disable)
+    for (int q = w0 / 4 + wv; q < Q && q <= w1 / 4; q += 4) {
+        const g9_u4 v = ((const G9_GAS g9_u4 *) (b + (size_t) q * 1024))[lane];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) { const int w = 4 * q + c - w0; if (w >= 0 && w < NW) raw[lane * NW + w] = v[c]; }
+    }
+#pragma clang loop unroll(disable)
+    for (int w = 4 * Q + wv; w < W && w <= w1; w += 4) raw[lane * NW + w - w0] = ((const G9_GAS uint32_t *) (b + (size_t) Q * 1024 + (size_t) (w - 4 * Q) * 256))[lane];
+    __syncthreads();
+    if (n >= p.N) return;
+    const uint8_t * const rb = (const uint8_t *) (raw + lane * NW) + off;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int sl = 2 * wv + u;
+        float y[32];
+        DQ<T>::run(rb, sl, y);
+        __half * const o = out + ((int64_t) kt * 256 + sl * 32) * p.ldo + n;
+#pragma unroll
+        for (int j = 0; j < 32; ++j) o[(int64_t) j * p.ldo] = __float2half(y[j]);
+    }
+}
+
 bool dq_supported(ggml_type t) {
     switch (t) {
         case GGML_TYPE_F32: case GGML_TYPE_F16: case GGML_TYPE_BF16: case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1:
@@ -452,6 +484,11 @@ void dq_f16(const DevMat & W, int64_t m, void * outv, bool trans, hipStream_t st
         return;
     }
     static const bool tiled = getenv("G9_DQ_UNTILED") == nullptr;
+    if (pf_fast() && tiled && trans && !L.row && L.rem == 0 && L.K % 256 == 0 && L.n_rg <= 65535) {
+        const dim3 gt((unsigned) L.n_rg, (unsigned) (L.K / 256));
+        if (L.type == GGML_TYPE_Q6_K && L.g == 2 && L.W == 105) { k_dqt_v4<GGML_TYPE_Q6_K, 105, 2><<<gt, 256, 0, st>>>(mat, p, out); return; }
+        if (L.type == GGML_TYPE_Q5_K && L.g == 1 && L.W == 44) { k_dqt_v4<GGML_TYPE_Q5_K, 44, 1><<<gt, 256, 0, st>>>(mat, p, out); return; }
+    }
     // Q3_K: the tiled kernel's results differ from ggml (cause not found yet; the untiled kernel is exact) -> untiled
     if (tiled && trans && L.row && L.K % 256 == 0 && L.type != GGML_TYPE_F32 && L.type != GGML_TYPE_F16 && L.type != GGML_TYPE_BF16 &&
         L.type != GGML_TYPE_Q3_K) {
