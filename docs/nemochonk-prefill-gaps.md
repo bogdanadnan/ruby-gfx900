@@ -15,6 +15,14 @@ token's logits from the 1-column head — `G9_KLD_PF_BENCH=1 g9-kld MODEL base -
 of the same prefill with `all_logits` (511 vocab rows a chunk) — that head is 1.2 s of the harness's wall on this rig
 (G12: six cards' 0.85 GB/s host link), not prefill work.
 
+> **KLD numbers below are pre-`abc1e5a`.** Every KLD in this document (and in `nemochonk-hybrid.md`) was measured
+> with the MoE read (`hc_moe_read` + `ffn_pre_exp_norm`, which feeds the router and `ffn_latent_down`) taken from the
+> streams *after* the mixer's write. llama.cpp takes it at the top of the layer, before the write (its `shortcut`), so
+> the engine scored a slightly different vector at every MoE layer and picked different experts. After `abc1e5a`:
+> KLD 0.000874 +/- 0.000191 / top 99.61 % on `nemochonk.kldbase` (was 0.0999) and 0.004066 +/- 0.000450 / top 98.43 %
+> on a 512-token prose chunk whose base PPL is 10.72 (was 0.5612 / 70.2 %; llama's own batched-vs-decode spread there
+> is 0.0078 / 95.3 %). The speeds are unaffected.
+
 | 511 tokens, chunk 512, 6-pair hybrid | start of this round | G0–G12 (commit 617e4e2) | + G15 (fp16 MXFP4 experts) | + G16 (own fp16 GEMM) |
 |---|---|---|---|---|
 | prefill, real path (1-column head) | ~2.6 s = ~195 tok/s | 863 ms = 592 tok/s | 792 ms = 645 tok/s | **727–745 ms = 686–702 tok/s** |
