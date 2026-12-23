@@ -11,7 +11,7 @@
 // possible down to min_rewind(): W - n_swa + 1 tokens (the prefill chunk) below the furthest position once it has wrapped.
 // Further back: state_regions() / set_restored(), a copy of the rings taken at that length (g9-server's checkpoints).
 //
-// Decode graphs (glimmer_graph.inc, G9_GL_GRAPH, default 1; G9_GRAPH=0 turns every engine's off): decode() and forward_n()
+// Decode graphs (glimmer_graph.inc, G9_GL_GRAPH=1, default 0; G9_GRAPH=0 turns every engine's off): decode() and forward_n()
 // past position 64 replay their layers and lm head as one hipGraph a card.
 //
 // Hooks for DFlash2 (phase 2) and vision (phase 3):

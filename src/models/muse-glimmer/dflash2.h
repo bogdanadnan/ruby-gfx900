@@ -364,7 +364,7 @@ private:
     const DevMat & M(const std::string & n) const;
     const float * V(const std::string & n) const;
     void ingest_rows(DevBuf & ring, const float * taps, int n, int pos0);
-    struct Graphs;                          // draft graphs (docs/dev/decode-graphs.md), G9_DFL_GRAPH
+    struct Graphs;                          // draft graphs (docs/dev/decode-graphs.md), G9_DFL_GRAPH=1 (default 0)
     std::unique_ptr<Graphs> gg_;
     bool gr_on_ = true;
     bool graph_ok();                        // this rank's draft has a graph form

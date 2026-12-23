@@ -24,3 +24,23 @@ How the runs were made
    differ more (11 of 2240 below 0.99, the lowest 0.898). The 256x256 run logged a start reading of 48 C edge (47 at the check a
    moment before); the runner then took the logged reading as the deciding one.
    Kernel log clean in all four.
+
+2. Sliding-window ring and target graphs: test_glimmer_state, tensor split, graphs on against off by bits (build of 26e58f4)
+   run (G9_PCHUNK)                    result                                                         peak C (edge/junction/HBM)
+   graphs:900 widths 1,2,5,8 (1024)   0 rows differ of 88, 4 graphs, 32 replays; verify = decode     57/71/72
+   graphs:900 widths 16,24 (1024)     0 rows differ of 160, 2 graphs, 4 replays; verify = decode     58/72/72
+   graphs:2308 widths 1 (256)         0 rows differ of 28, 1 graph, 26 replays, ring of 2303 wrapped 60/72/76
+   graphs:2308 widths 2,16 (256)      0 rows differ of 72, 2 graphs, 4 replays, ring of 2303 wrapped 59/72/65
+   prefill:3060 (1024)                KLD against decode mean 0.000448 max 0.006331, top-1 48 / 48   60/73/76
+   rewind (256)                       157 tokens back in a wrapped ring: the same logits             60/73/72
+   Kernel log clean in all six. Two "ok" lines of these runs compare nothing: "decode: graphs on = off" when --widths does not
+   start at 1, and "verify columns = decode" at 2308 (skipped past the wrap).
+
+3. Not recorded here: draft graphs, checkpoint / archive, dgraph_check, seeded parity, server checkpoints, the speed ABBA
+   Queued after section 2; toaster stopped answering ssh (ping and TCP still up, no sshd banner) before a result was read. The
+   cause is not known. No thermal or kernel-log reading exists for that time.
+
+4. Defaults
+   G9_GL_GRAPH and G9_DFL_GRAPH: 0 (opt-in). There is no speed measurement for either. The change of the defaults, and the
+   setenv in test_glimmer_state that goes with it, have not been compiled yet.
+   The ring and the server's checkpoints are on as built; of these, the checkpoints and drafts are not verified (section 3).

@@ -1181,7 +1181,7 @@ struct DFlash2Drafter::Prof {
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
-// draft graphs (dgraph.h, G9_DFL_GRAPH, default 1): a draft's kernels from the first norm to this card's top-k. The anchor's row,
+// draft graphs (dgraph.h, G9_DFL_GRAPH=1, default 0): a draft's kernels from the first norm to this card's top-k. The anchor's row,
 // k_fill_mask (which writes the draft's values) and, after it, the merge of the two cards' candidates and the lattice are plain.
 
 struct DFlash2Drafter::Graphs {
@@ -1202,7 +1202,7 @@ DFlash2Drafter::Graphs * DFlash2Drafter::Graphs::own[16] = {};
 static std::mutex dfl_own_mu;   // the two ranks ask at the same time
 
 bool DFlash2Drafter::graph_ok() {
-    static const bool env = (!getenv("G9_DFL_GRAPH") || atoi(getenv("G9_DFL_GRAPH")) != 0) && DGraphs::enabled();
+    static const bool env = getenv("G9_DFL_GRAPH") && atoi(getenv("G9_DFL_GRAPH")) != 0 && DGraphs::enabled();
     // forms without a copy, an event or another stream inside: k_gl_w4, and the split's fused sums (or one card's lm head)
     if (!env || !gr_on_ || prof_ || !w4_ || dev_ < 0 || dev_ >= 16) return false;
     if (ts_ ? !(tgt_.peer.ts_next_slot && tgt_.peer.lm_head_local_y) || tgt_.peer.dev0 == tgt_.peer.dev1 : tgt_.peer.dev1 >= 0) return false;
