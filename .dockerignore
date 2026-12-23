@@ -5,6 +5,7 @@
 !third_party
 !src
 !tools
+!tests
 !tune
 !docker/entrypoint.sh
 !harness
