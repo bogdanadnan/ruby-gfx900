@@ -1,6 +1,6 @@
 // mv_row.inc - the gfx906 decode matvec of the llama.cpp gfx906 patch (G0ldd1/mi50-playground,
 // llama.cpp/gfx906-kernels.patch, ggml/src/ggml-cuda/g906-mmvq.cuh), ported as is for the ROW layout
-// (ggml's own row-major bytes). Included by mv.hip.
+// (ggml's own row-major bytes). Included by the mv_row_*.hip units.
 //
 // Copyright (c) 2023-2026 The ggml authors. MIT License: permission is hereby granted, free of charge, to any person
 // obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software
@@ -15,9 +15,9 @@
 // rules (launch1) minus the off-by-default variants (WIDE, PIPE).
 #define G906_DEVICE 1
 
-// ruby R4 rows (repack.h row4_layout): pseudo types inside ggml_type's range (it has 6 bits: 0..63; COUNT = 44)
-static constexpr ggml_type G9_R4X = (ggml_type) 60, G9_R4S = (ggml_type) 61, G9_R42 = (ggml_type) 62, G9_R42H = (ggml_type) 63;
+#include "mv_common.cuh"
 
+namespace g9 {
 namespace fk {
 
 typedef unsigned int u4v __attribute__((ext_vector_type(4)));
@@ -1307,7 +1307,7 @@ __global__ void __launch_bounds__(MAXT) G906_WPE_ATTR mmvq1_persist(const void *
 
 // rows a block for 1 column, by type and shape (isolated kernel benchmark, MI50): more rows share the activations in registers,
 // but long rows (the down projections, 3 chunks a thread) run out of registers above 3
-static int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x) {
+static constexpr int pick_r(ggml_type type, bool gate, bool bias, int ncols_x, int nrows_x) {
     if (nrows_x < 4096 || ncols_x > 8192 && !bias) return 2;
     switch (type) {
         case GGML_TYPE_IQ4_XS: return bias ? 3 : gate ? 4 : nrows_x >= 8192 ? 8 : 4;
@@ -1448,12 +1448,6 @@ __global__ void __launch_bounds__(MAXT) mmvq1p_kernel(const void * vx, const voi
 
 } // namespace fk
 
-template <ggml_type T> struct RowOk { static constexpr bool ok =
-    T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_IQ4_XS || T == GGML_TYPE_Q6_K || T == GGML_TYPE_IQ4_NL ||
-    T == GGML_TYPE_Q3_K || T == GGML_TYPE_IQ3_S || T == GGML_TYPE_Q1_0 || T == GGML_TYPE_Q2_0 || T == GGML_TYPE_IQ2_S ||
-    T == GGML_TYPE_IQ3_XXS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_IQ2_XS || T == GGML_TYPE_Q2_K || T == G9_R4X || T == G9_R4S || T == G9_R42 || T == G9_R42H ||
-    T == GGML_TYPE_IQ1_S; };
-
 // fork launch1 (NC columns, R rows a block); false when the row is too long for the activations in registers
 template <ggml_type T, int NC, bool GATE, int R>
 static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q8_1 * y, float * dst, int K, int N,
@@ -1461,6 +1455,8 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
     const int nch = K / 256 * 8;
     const int cpt = (nch + 255) / 256;
     if (cpt * NC > 8) return false;
+    constexpr bool c1 = GATE && R > 2;   // GLU: pick_r gives more than 2 rows only up to K 8192, one chunk a thread
+    if (c1 && cpt > 1) return false;
     const int tpb = ((nch + cpt - 1) / cpt + 7) / 8 * 8;
     static const int pb = getenv("G9_ROW_PERSIST") ? atoi(getenv("G9_ROW_PERSIST")) : 0;
     const dim3 grid(pb > 0 ? std::min((N + R - 1) / R, 60 * pb) : (N + R - 1) / R),
@@ -1473,9 +1469,9 @@ static bool row_launch1(const uint8_t * vx, const uint8_t * vgate, const block_q
                                                                                    (int) row_bytes, (int) ys, (int) os)
     switch (cpt) {
         case 1: G9_L1(1); break;
-        case 2: if constexpr (NC <= 4 && !(R == 8 && NC > 1)) { G9_L1(2); } break;
-        case 3: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(3); } break;
-        default: if constexpr (NC <= 2 && !(R == 8 && NC > 1)) { G9_L1(4); } break;
+        case 2: if constexpr (NC <= 4 && !(R == 8 && NC > 1) && !c1) { G9_L1(2); } break;
+        case 3: if constexpr (NC <= 2 && !(R == 8 && NC > 1) && !c1) { G9_L1(3); } break;
+        default: if constexpr (NC <= 2 && !(R == 8 && NC > 1) && !c1) { G9_L1(4); } break;
     }
 #undef G9_L1
     return true;
@@ -1515,25 +1511,24 @@ static int row_rnc_auto(int K) {
 static int row_r_override() { static const int r = getenv("G9_ROW_R") ? atoi(getenv("G9_ROW_R")) : 0; return r; }
 
 template <ggml_type T, int NC>
-static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, int K, int N, size_t rb, int64_t ys, int64_t os,
+bool mvk_row(const uint8_t * vx, const block_q8_1 * y, float * dst, int K, int N, size_t rb, int64_t ys, int64_t os,
                        hipStream_t s) {
-    if constexpr (!RowOk<T>::ok) { return false; }
-    else {
-        if (NC > 1) {   // fork: 2 rows for 2..4 columns; ruby: auto 2 / 4, G9_ROW_RNC=2/4 forces (ruby: 8 measured slower: the LDS grid fill shared by more rows)
-            static const int rnc_env = getenv("G9_ROW_RNC") ? atoi(getenv("G9_ROW_RNC")) : 0;
-            if constexpr (NC == 2) {   // (ruby) 8 rows a block at cpt 1 (one chunk a thread), as the 1-column table: --mtp 1
-                // trace, Qwen UD: R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K 7-22 % faster a call at N 5120-17408, slower at N 1024;
-                // Q3_K / Q4_K / Q5_K slower, Q6_K even (those stay auto). G9_ROW_RNC=8: every type; G9_ROW_R8=0: off
-                static const bool r8_off = getenv("G9_ROW_R8") && !strcmp(getenv("G9_ROW_R8"), "0");
-                constexpr bool r8t = T == G9_R4X || T == G9_R4S || T == GGML_TYPE_IQ4_XS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_Q2_K;
-                if ((K / 256 * 8 + 255) / 256 == 1 &&
-                    (rnc_env == 8 || (!rnc_env && !g_rnc_default && !r8_off && r8t && N >= 4096)))
-                    return row_launch1<T, NC, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-            }
-            const int rnc = rnc_env && rnc_env != 8 ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
-            if (rnc == 4) return row_launch1<T, NC, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
-            return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+    static_assert(RowOk<T>::ok, "no ROW kernel for this type");
+    if constexpr (NC > 1) {   // fork: 2 rows for 2..4 columns; ruby: auto 2 / 4, G9_ROW_RNC=2/4 forces (ruby: 8 measured slower: the LDS grid fill shared by more rows)
+        static const int rnc_env = getenv("G9_ROW_RNC") ? atoi(getenv("G9_ROW_RNC")) : 0;
+        if constexpr (NC == 2) {   // (ruby) 8 rows a block at cpt 1 (one chunk a thread), as the 1-column table: --mtp 1
+            // trace, Qwen UD: R4X / R4S / IQ4_XS / IQ2_XXS / Q2_K 7-22 % faster a call at N 5120-17408, slower at N 1024;
+            // Q3_K / Q4_K / Q5_K slower, Q6_K even (those stay auto). G9_ROW_RNC=8: every type; G9_ROW_R8=0: off
+            static const bool r8_off = getenv("G9_ROW_R8") && !strcmp(getenv("G9_ROW_R8"), "0");
+            constexpr bool r8t = T == G9_R4X || T == G9_R4S || T == GGML_TYPE_IQ4_XS || T == GGML_TYPE_IQ2_XXS || T == GGML_TYPE_Q2_K;
+            if ((K / 256 * 8 + 255) / 256 == 1 &&
+                (rnc_env == 8 || (!rnc_env && !g_rnc_default && !r8_off && r8t && N >= 4096)))
+                return row_launch1<T, NC, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
         }
+        const int rnc = rnc_env && rnc_env != 8 ? rnc_env : g_rnc_default ? g_rnc_default : row_rnc_auto<T, NC>(K);
+        if (rnc == 4) return row_launch1<T, NC, false, 4>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+        return row_launch1<T, NC, false, 2>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
+    } else {
         const int r = row_r_override() ? row_r_override() : fk::pick_r(T, false, false, K, N);
         switch (r) {
             case 8: return row_launch1<T, 1, false, 8>(vx, nullptr, y, dst, K, N, rb, ys, os, s);
@@ -1547,16 +1542,18 @@ static bool row_launch(const uint8_t * vx, const block_q8_1 * y, float * dst, in
 
 // the fork's fused gate + up + SWIGLU (one column): out = up . x * silu(gate . x)
 template <ggml_type T>
-static bool row_launch_glu(const uint8_t * vup, const uint8_t * vgate, const block_q8_1 * y, float * dst, int K, int N, size_t rb,
+bool mvk_row_glu(const uint8_t * vup, const uint8_t * vgate, const block_q8_1 * y, float * dst, int K, int N, size_t rb,
                            hipStream_t s) {
-    if constexpr (!RowOk<T>::ok) { return false; }
-    else {
-        const int r = fk::pick_r(T, true, false, K, N);
-        switch (r) {
-            case 8: return row_launch1<T, 1, true, 8>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
-            case 4: return row_launch1<T, 1, true, 4>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
-            case 3: return row_launch1<T, 1, true, 3>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
-            default: return row_launch1<T, 1, true, 2>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
-        }
-    }
+    static_assert(RowOk<T>::ok, "no ROW kernel for this type");
+    constexpr int wide = fk::pick_r(T, true, false, 8192, 1 << 30);   // the type's rows a block; small or long shapes: 2
+    if constexpr (wide != 2)
+        if (fk::pick_r(T, true, false, K, N) == wide) return row_launch1<T, 1, true, wide>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
+    return row_launch1<T, 1, true, 2>(vup, vgate, y, dst, K, N, rb, K / 32, N, s);
 }
+
+#define G9_INST_ROW(T, NC) \
+    template bool mvk_row<T, NC>(const uint8_t *, const block_q8_1 *, float *, int, int, size_t, int64_t, int64_t, hipStream_t);
+#define G9_INST_ROW_GLU(T) \
+    template bool mvk_row_glu<T>(const uint8_t *, const uint8_t *, const block_q8_1 *, float *, int, int, size_t, hipStream_t);
+
+} // namespace g9

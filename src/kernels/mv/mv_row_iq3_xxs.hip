@@ -1,0 +1,10 @@
+// Row-major matvecs: IQ3_XXS
+#include "mv_row.inc"
+
+namespace g9 {
+G9_INST_ROW(GGML_TYPE_IQ3_XXS, 1)
+G9_INST_ROW_GLU(GGML_TYPE_IQ3_XXS)
+G9_INST_ROW(GGML_TYPE_IQ3_XXS, 2)
+G9_INST_ROW(GGML_TYPE_IQ3_XXS, 3)
+G9_INST_ROW(GGML_TYPE_IQ3_XXS, 4)
+} // namespace g9
