@@ -102,3 +102,39 @@ RUBY_DIR=/path/to/ruby-gfx900 \
 * Set `G9_RSPLIT=0,1` so your cooler GPU is HIP device `0` (home card for asymmetric KV/MTP work).
 * Set `G9_KV_HOST=1` to spill KV cache into pinned system RAM (~5.6 GiB GTT at 192K ctx), leaving both cards at ~14.5 GiB VRAM.
 * Note on `amdgpu` + host KV: `ulimit -l unlimited` (`--ulimit memlock=-1`) is required for pinned host KV buffers.
+
+## 5. Thermal Guardrails and Power Caps
+
+[`mi25-thermal.sh`](mi25-thermal.sh) reads the cards' hwmon files and, for the length of one command, watches the
+temperatures and can set a power cap. It never writes the VBIOS, a `pp_table` or a clock.
+
+```bash
+./mi25-thermal.sh status                 # edge / junction / HBM2, watts and cap of each card (no root)
+./mi25-thermal.sh cool 50                # wait until every card's edge is below 50 C (no root)
+
+# watch a run: it is stopped (exit code 99) at junction 85 C, HBM2 80 C or edge 75 C
+./mi25-thermal.sh run --on-stop "docker kill ruby" -- docker run --rm --init --name ruby ... g9-server ...
+
+# the same at 220 W; the old cap is back when the command ends, on Ctrl-C and on kill
+sudo ./mi25-thermal.sh run --cap 220 --log run.csv -- ./my-benchmark.sh
+
+# long loads: from junction 80 C on, step that card's cap down 10 W at a time, to 180 W at the lowest; back up below 74 C
+sudo ./mi25-thermal.sh run --floor 180 --soft 80 -- ./long-prefill.sh
+```
+
+* Stopping the `docker run` client does not always stop the container, so give `--on-stop "docker kill NAME"`.
+* `kill -9` skips the restore. `sudo ./mi25-thermal.sh cap 250` sets the caps again (`power1_cap_default` is the card's
+  own default).
+* If a fan or power daemon changes a cap during the run, the script leaves the daemon's value alone and says so. Such a
+  run is not a result for the cap you asked for.
+* `rocm-smi --setpoweroverdrive W` writes the same `power1_cap` file; use either.
+* The script's own tests need no GPU: `./test-mi25-thermal.sh`.
+
+### What a lower cap costs
+
+Not measured yet. [`cap-sweep.sh`](cap-sweep.sh) runs decode and an 8192-token prefill at 250, 220 and 200 W and prints
+speed, power and peak temperatures for each:
+
+```bash
+MODEL=/models/model.gguf MTP=/models/mtp.gguf PROMPT=/path/prompt.txt ./cap-sweep.sh /tmp/sweep
+```

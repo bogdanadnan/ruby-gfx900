@@ -1,0 +1,113 @@
+STATUS 2026-12-23: INCOMPLETE. toaster stopped answering while the last GPU runs were queued. Lines marked PENDING have no result.
+
+Wave 12 track 4: split matvec build, two-card fit check, thermal guardrails, release prep
+Base c013e63 (gfx900-mi25). toaster: Xeon W-2125 (4 cores / 8 threads), 2 x MI25 (gfx900, 16 GiB), ROCm 6.3.4 build container
+(ruby-gfx900-build:latest), Release, -DGPU_TARGETS=gfx900. Every GPU run under /tmp/bench.lock, started below 50 C edge, watched by
+mi25-kit/mi25-thermal.sh (stop at junction 85 / HBM 80 / edge 75 C).
+
+=== 1. build: src/kernels/mv.hip split into 51 units ===
+cold g9core, CCACHE_DISABLE=1 (no launcher), ninja -j 8           before (c013e63)   after
+wall                                                              66 m 12 s          7 m 50 s
+matvec units                                                      1                  51
+  their CPU time, summed                                          3596 s             2261 s
+  slowest unit, wall / CPU                                        3968 / 3596 s      90 / 68 s   (mv_row_4bit_n / mv_fast_wide)
+CPU time, whole target                                            4231 s             2845 s
+(The "after" build was timed before mv_units_load, below, was added: one small function and an empty kernel a unit. Not re-timed.)
+The box was shared: load 9-20 for most of the "before" build, 2-11 for the "after" one, so part of the wall time gap is load. The CPU
+seconds are the fairer figures; an mv.hip compile alone (one core, gfx906 target, quiet box) had taken 29 m 44 s earlier.
+The slowest unit of g9core is now src/models/qwen3.8-27b/qwen35.hip (144 s CPU, 197 s wall), not touched here. CPU seconds a unit,
+the ten slowest: fast_wide 68, row_4bit_n 62, row_iq4_nl 62, row_iq4_xs 62, row_r4s 61, generic_q6_k 60, fast_iq3_s 59, row_r4x 59,
+fast_iq2_xs 58, fast_iq2_xxs 57.
+
+How: the kernels stay templates in their .inc files, which now end in launch functions (mvk_*). src/kernels/mv/*.hip instantiate those
+for a type or a few. mv.hip (dispatch) sees declarations only, so a missing instance is a link error. mv.h is unchanged. Every unit has
+-ffp-contract=off (G9_MV_UNITS in CMakeLists.txt).
+
+Machine code, all matvec objects before and after (gfx900 code object, disassembly with addresses resolved to the table, function or
+offset they point to, plus the kernel descriptor):
+  3830 kernels before, 3101 after, none defined in two units (plus k_unit, the empty kernel each unit has for mv_units_load)
+  3101 of 3101 identical (G9_R11_PACK's prefill kernels included)
+  729 gone, all unreachable: k_mv_fastn at one column (45) and its variants 1-4 for types without them, which ran the code of variant
+  0 (36); the fused gate + up launch of the ROW kernels at 3 and 8 rows, at 4 rows for types that use 2, and at 4 rows with 2-4 chunks
+  a thread (648). pick_r never returns those and that launch has no override. They were among the slowest to compile.
+
+A hang the split caused, and its fix: the first split build hung on the row split with G9_KV_HOST=0 ("an all-reduce waited 30 s for the
+  other card", sum 32), 2 of 2 g9-gen --check-n runs; the unsplit build passed its 1 run. HIP loads a code object at its first launch
+  on a card, so with 51 of them loads also fell in the middle of decode. mv_units_load() now loads all of them at the first matvec on a
+  card, as the single unit did: 6 of 6 pass. The cause is inferred from the fix; the direct test (the same binary with
+  HIP_ENABLE_DEFERRED_LOADING=0) did not run. The other .hip units still load at first use.
+
+Qwen4-35B-A3B UD-Q4_K_XL
+  g9-gen --check-n, G9_RSPLIT=0,1, with the fix: 8 of 8 PASS, 0 columns differ, max |diff| 0
+    KV_HOST=0: code.txt (45 columns) x 3, edit_src.py (2732) x 3; KV_HOST=1: each x 1
+  before the fix (same kernels):
+    g9-mvtest --match blk., 1 and 4 columns: PASS, 21 tensors each, 0 failed (bit-identical to the generic kernels)
+    g9-dqtest, G9_DQ_SKIP_BIG=1, plain and --multi: PASS, 491 matrices each, 0 failed
+  PENDING: kernel launch counts and greedy text, before vs after, on Qwen4, Qwen3.8-27B (G9_TSPLIT) and Muse Glimmer 1.5
+  PENDING: speed before vs after
+
+=== 2. g9-info --fit on two cards ===
+g9-loader-test: 66 checks, all passed; 69 with the Qwen4 file and its MTP head. New: the cards of a run under G9_TSPLIT, G9_SPLIT,
+G9_RSPLIT and G9_KV_HOST, the drafter's card, the tighter card deciding, refused combinations.
+
+most context that fits, f16 KV, MTP on, 16.98 GB free a card (`g9-info MODEL --fit`)       before    now
+  Qwen4-35B-A3B UD-Q4_K_XL   G9_RSPLIT=0,1 G9_KV_HOST=1, 12-07 head                             0    299008
+                             G9_RSPLIT=0,1, 12-07 head                                          0     40960
+                             G9_SPLIT=0,1, 12-07 head (K = 23 chosen)                           0    181248
+  Qwen3.8-27B UD-Q6_K        G9_TSPLIT=0,1                                                      0     98304  (card 0, with the head)
+                             G9_SPLIT=0,1 (K = 36 chosen)                                       0     91136
+                             G9_RSPLIT=0,1                                                      0    refused (Qwen4 only)
+  Muse Glimmer 1.5 UD-Q4_K_XL  G9_TSPLIT=0,1, DFlash-2 drafter                                  -    816128  (card 0, with the drafter)
+  "before" sized one card whatever was set; Glimmer printed its ranks but took no drafter.
+--fit gpu (17.15 GB free a card): Qwen4, row split + host KV + MTP: --ctx 498688, the number g9-server printed for the same setup in
+  wave 10 (w10-integration.txt). Qwen3.8-27B, G9_TSPLIT=0,1: --ctx 103424.
+PENDING: g9-server's own fit line on this build, and the VRAM it really holds, next to these
+
+=== 3. thermal guardrails and power caps ===
+mi25-kit/test-mi25-thermal.sh (fake hwmon files): 15 checks, all passed. On the real cards the watchdog stopped a g9-mvtest run by itself
+at HBM 80 C (card 0; edge 57, junction 66). A fan daemon on that host trims a card's cap too, and the script reported it.
+PENDING: decode, pp8192, power and temperatures at 250 / 220 / 200 W. mi25-kit/cap-sweep.sh is written and was queued; it has produced no
+  result seen here, and --cap has not been seen to work on the real cards.
+
+=== 4. release prep ===
+Branches (2026-12-22, after git fetch). Merged into gfx900-mi25 and safe to delete: feat/muse-glimmer-1.5, fix/tsplit-fit-check,
+wave10/*, wave11/* and the wave 10 t3/* branches. These were removed, local and remote, by someone else while this track ran. Two of
+them held commits that never reached gfx900-mi25; they are only unreferenced objects now, until git gc drops them:
+  330a84c (wave10/graphs-and-27b-verified)  G9_Q4_GRAPH_PAR and G9_27B_GRAPH, both default 0, with results in w10-graphs-27b.txt
+  3e48cf2 (wave10/kernel-p2p)               w10-p2p notes (the code itself was merged)
+  To keep one: git branch keep/w10-graphs-27b 330a84c
+Left on origin:
+  pr/glimmer-1-engine .. pr/glimmer-4-vision   heads of the open upstream PRs #60-#63: keep until those close
+  feature/deepseek-v41-tiny                    6 unmerged commits, 262 behind: keep or archive, Bryan's call
+  main                                         upstream v2.2.1 (fca6b04), fully merged
+
+README and docs checklist (not edited here; needs the merged Wave 12 numbers):
+  [ ] README.md:287      "first build takes ~40 minutes because mv.hip ..." -> about 8 minutes for the kernels on 4 cores
+                         (section 1); no single file dominates any more
+  [ ] README.md:35-39    At a Glance: all four figures are Wave 9
+  [ ] README.md:53-55    demo caption: Wave 9, 143172f. Keep if the video stays (it describes that recording)
+  [ ] README.md:61-77    benchmark header, table and prefill bullet: add Wave 10 (w10-integration.txt: +2.9 % decode without
+                         drafts, +3.9 % with, +2.1 % pp8192 over Wave 9) and Wave 12 rows. "Tested on Qwen4-35B-A3B only" is out of
+                         date: Qwen3.8-27B (G9_TSPLIT) and Muse Glimmer 1.5 run on two cards now
+  [ ] README.md:106-130  proof table: Wave 9 commit, SHAs and 58 API checks (98 since Wave 10): re-run bench/verify/run_verification.sh
+                         on the merged commit, then charts/make_verification_chart.py
+  [ ] README.md:234-240  "Waves 1-9": add Wave 10 (symmetric P2P, 64-block GDN decode, PF_ATT), Wave 11 (upstream 2.2.0 and 2.2.1),
+                         Glimmer (k_gl_w4, DFlash-2, vision) and Wave 12
+  [ ] README.md:318,347  "Waves 1 -> 9", "Wave 1-9 additions"
+  [ ] README.md, docs/   Muse Glimmer 1.5 is not mentioned in any of README.md, docs/models.md, docs/multi-gpu.md, CHANGELOG.md:
+                         needs a model entry, a G9_TSPLIT launch line and --dflash-file / --mmproj
+  [ ] docs/multi-gpu.md, docs/troubleshooting.md, docs/faq.md   point to `g9-info MODEL --fit gpu` with the split variables set
+  [ ] docs/troubleshooting.md:34-35   still says the GPU code is built only for gfx906 (upstream text)
+  [ ] docs/verification.md:22,48-95   Wave 9 commit, tables and gates
+  [ ] docs/writeup.md:38-60,92-95     stops at Wave 9
+  [ ] docs/design/flash-next.md:68    cites mv.hip:685 (mv_mmq_cols): find it by name now
+  [ ] src/README.md:7    kernels line: matvecs are in mv/*.hip and mv_*.inc, dispatch in mv.hip
+  [ ] scripts/lab.sh:8   its default unit, src/kernels/mv.hip, is now dispatch only: pass a unit from src/kernels/mv/ to time a kernel
+  [ ] CHANGELOG.md       no gfx900 entries for Waves 10-12
+  [ ] mi25-kit/README.md done here (section 5)
+
+Final verification after tracks 1-3 merge (on the GPU host, from the repo root):
+  1. build with the README's command
+  2. QWEN4=.. MTP=.. QWEN27=.. GLIMMER=.. bench/verify/w12_gates.sh        writes bench/verification/w12-gates.txt; exit 0 = all pass
+  3. start g9-server, then BASE_URL=.. MODEL=.. bench/verify/run_verification.sh
+  4. charts/make_verification_chart.py, then the checklist above
