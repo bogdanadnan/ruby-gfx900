@@ -1535,16 +1535,157 @@ void Gemm::run_multi(const DevMat * const * W, int nw, const float * x, int64_t 
 }
 
 // the fp16 path of a matmul: x (fp32 rows) -> xh_, xh_ . W -> out (fp16 accumulate, fp32 out or fp16), W's fp16 weights at wp
+// G16: our own fp16 GEMM: C_j[t][n] = X[t][.] . W[.][c0_j + n], X fp16 [nt][K], W fp16 [K][N_total] (the slot's
+// layout), out fp32 per group. gfx900: rocBLAS's kernel drops to 2.3-2.6 TMAC/s on the wide concatenated groups (the
+// GDP q/k/v/gate, N 9216, K 3072, nt 512) where this runs at 3.9: v_pk_fma_f16 (2 MACs an instruction, the card has
+// no dot instruction), an 8-token x 8-row micro-tile a thread, a 128 x 128 block tile, 256 threads, BK 16 in LDS with
+// the next tile prefetched into registers. fp16 accumulation like rocBLAS's f16 compute (same error vs an fp64
+// reference: 8.1e-3 rms), the output written as fp32 (no fp16 round trip).
+static constexpr int HG_TM = 128, HG_TN = 128, HG_BK = 16;
+struct HgArgs {
+    const __half * X; const __half * W; float * p[4]; int64_t c0[4]; int64_t N[4];
+    int nw, nt, Ntot, K;
+};
+static __device__ __forceinline__ uint32_t hg_perm(uint32_t hi, uint32_t lo, uint32_t sel) { return __builtin_amdgcn_perm(hi, lo, sel); }
+static __device__ __forceinline__ __half2 hg_h2(uint32_t u) { union { uint32_t u; __half2 h; } c; c.u = u; return c.h; }
+
+__global__ void __launch_bounds__(256, 2) k_gemm_hg(HgArgs a) {
+    __shared__ uint32_t xs[2][HG_BK][HG_TM / 2], ws[2][HG_BK][HG_TN];
+    const int tid = threadIdx.x, tg = tid >> 4, nx = tid & 15;   // 16 token groups x 16 N groups
+    const int t0 = blockIdx.x * HG_TM;
+    const int64_t n0g = (int64_t) blockIdx.y * HG_TN;
+    int grp = 0;
+    while (grp + 1 < a.nw && n0g >= a.c0[grp + 1]) ++grp;
+    const int n0 = (int) (n0g - a.c0[grp]), N = (int) a.N[grp], Ntot = a.Ntot, K = a.K, nt = a.nt;
+    const __half * X = a.X, * W = a.W;
+    float * C = a.p[grp];
+    __half2 acc[4][8];
+#pragma unroll
+    for (int q = 0; q < 4; ++q)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[q][j] = hg_h2(0u);
+    const int NP = HG_TM / 2, NW = HG_BK * (HG_TN / 8);
+    const uint4 * px0 = (tid < NP) ? (const uint4 *) (X + (int64_t) (t0 + 2 * tid) * K) : nullptr;
+    const uint4 * px1 = px0 ? px0 + K / 8 : nullptr;
+    const int wq = tid % NW, wk = wq / (HG_TN / 8), wseg = wq % (HG_TN / 8);
+    const uint4 * pw = (tid < NW) ? (const uint4 *) (W + (int64_t) wk * Ntot + n0g + wseg * 8) : nullptr;   // the group's columns in the concatenated [K][Ntot]
+    const int pws = HG_BK * (Ntot / 8);
+    uint4 xv[4], wv;
+    auto ld = [&]() {
+        if (px0) { xv[0] = px0[0]; xv[1] = px0[1]; xv[2] = px1[0]; xv[3] = px1[1]; }
+        if (pw) wv = pw[0];
+    };
+    auto adv = [&]() { if (px0) { px0 += 2; px1 += 2; } if (pw) pw += pws; };
+    auto st = [&](int stage) {
+        if (px0) {
+            const int q = tid & 3, tgg = tid >> 2, idx = q * 16 + tgg;   // pair tid = tgg*4 + q
+            const uint32_t * lo = (const uint32_t *) &xv[0], * hi = (const uint32_t *) &xv[2];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                xs[stage][2 * j + 0][idx] = hg_perm(hi[j], lo[j], 0x05040100u);
+                xs[stage][2 * j + 1][idx] = hg_perm(hi[j], lo[j], 0x07060302u);
+            }
+        }
+        if (pw) {
+            const uint32_t * v = (const uint32_t *) &wv;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t d = v[j];
+                ws[stage][wk][(2 * j + 0) * 16 + wseg] = hg_perm(d, d, 0x01000100u);
+                ws[stage][wk][(2 * j + 1) * 16 + wseg] = hg_perm(d, d, 0x03020302u);
+            }
+        }
+    };
+    const int nk = K / HG_BK;
+    ld(); st(0);
+    __syncthreads();
+    adv();
+    int cur = 0;
+    for (int kt = 1; kt < nk; ++kt) {
+        ld();
+        const int nxt = cur ^ 1;
+#pragma unroll 4
+        for (int k = 0; k < HG_BK; ++k) {
+            uint32_t xr[4], wr[8];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) xr[q] = xs[cur][k][q * 16 + tg];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wr[j] = ws[cur][k][j * 16 + nx];
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[q][j] = __hfma2(hg_h2(xr[q]), hg_h2(wr[j]), acc[q][j]);
+        }
+        st(nxt);
+        __syncthreads();
+        adv();
+        cur = nxt;
+    }
+#pragma unroll 4
+    for (int k = 0; k < HG_BK; ++k) {
+        uint32_t xr[4], wr[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) xr[q] = xs[cur][k][q * 16 + tg];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) wr[j] = ws[cur][k][j * 16 + nx];
+#pragma unroll
+        for (int q = 0; q < 4; ++q)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[q][j] = __hfma2(hg_h2(xr[q]), hg_h2(wr[j]), acc[q][j]);
+    }
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int ta = t0 + tg * 8 + 2 * q, tb = ta + 1;
+        float v[8][2];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { const float2 f = __half22float2(acc[q][j]); v[j][0] = f.x; v[j][1] = f.y; }
+        if (ta < nt) {
+            float * c = C + (int64_t) ta * N + n0 + nx * 8;
+            *(float4 *) c = make_float4(v[0][0], v[1][0], v[2][0], v[3][0]);
+            *(float4 *) (c + 4) = make_float4(v[4][0], v[5][0], v[6][0], v[7][0]);
+        }
+        if (tb < nt) {
+            float * c = C + (int64_t) tb * N + n0 + nx * 8;
+            *(float4 *) c = make_float4(v[0][1], v[1][1], v[2][1], v[3][1]);
+            *(float4 *) (c + 4) = make_float4(v[4][1], v[5][1], v[6][1], v[7][1]);
+        }
+    }
+}
+
+// G16: G9_HGEMM=0 off, 1 force, 2 (default) when the shape is one where it beats rocBLAS (the wide groups)
+static int hg_mode() { static const int v = getenv("G9_HGEMM") && *getenv("G9_HGEMM") ? atoi(getenv("G9_HGEMM")) : 2; return v; }
+
 void Gemm::mm_f16(const Grp & g, const void * wp, const float * x, int64_t ldx, float * const * out, int nt, int slot) {
     const int64_t N = g.N(), K = g.w[0]->L.K;
     const int nw = g.n;
     static const bool f32out = getenv("G9_GEMM_OUT") && !strcmp(getenv("G9_GEMM_OUT"), "f32");
     static const bool notrans = getenv("G9_GEMM_NT") != nullptr;
-    grow(xh_, (size_t) nt * K * 2, st_);
+    HgArgs ha{};
+    ha.W = (const __half *) wp; ha.nw = nw; ha.nt = nt; ha.Ntot = (int) N; ha.K = (int) K;
+    int hgm = hg_mode();
+    bool hg = hgm && !notrans && !f32out && K % HG_BK == 0 && nt >= (hgm == 1 ? 1 : 96);
+    int64_t c0 = 0;
+    for (int j = 0; j < nw && hg; ++j) {
+        const int64_t Nj = g.w[j]->L.N;
+        hg = Nj % HG_TN == 0;
+        ha.p[j] = out[j]; ha.c0[j] = c0; ha.N[j] = Nj;
+        c0 += Nj;
+    }
+    hg = hg && c0 == N && (hgm == 1 || (N >= 8192 && N <= 32768));
+    const int ntp = hg ? (int) ((nt + HG_TM - 1) / HG_TM * HG_TM) : nt;
+    grow(xh_, (size_t) ntp * K * 2, st_);
     if (!f32out) grow(oh_, (size_t) nt * N * 2, st_);
     const int64_t nx = (int64_t) nt * K;
     if (pf_fast() && K % 4 == 0 && nt <= 65535) k_f2h4<<<dim3((unsigned) ((K + 1023) / 1024), (unsigned) nt), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, (int) K);
     else k_f2h<<<(unsigned) ((nx + 255) / 256), 256, 0, st_>>>(x, ldx, xh_.as<__half>(), K, nx);
+    if (hg) {   // G16: our kernel, the rows past nt zeroed (their outputs are not written)
+        if (ntp > nt) G9_CK(hipMemsetAsync(xh_.as<__half>() + (size_t) nt * K, 0, (size_t) (ntp - nt) * K * 2, st_));
+        ha.X = xh_.as<__half>();
+        const dim3 gr((unsigned) (ntp / HG_TM), (unsigned) (N / HG_TN));
+        k_gemm_hg<<<gr, 256, 0, st_>>>(ha);
+        G9_CK(hipEventRecord(ev_mm_[slot >= 0 ? slot : 0], st_));
+        return;
+    }
     const float a = 1.0f, b = 0.0f;
     const rocblas_operation opA = notrans ? rocblas_operation_transpose : rocblas_operation_none;
     const rocblas_int lda = notrans ? (rocblas_int) K : (rocblas_int) N;

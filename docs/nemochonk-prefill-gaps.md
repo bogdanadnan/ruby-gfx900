@@ -15,39 +15,46 @@ token's logits from the 1-column head — `G9_KLD_PF_BENCH=1 g9-kld MODEL base -
 of the same prefill with `all_logits` (511 vocab rows a chunk) — that head is 1.2 s of the harness's wall on this rig
 (G12: six cards' 0.85 GB/s host link), not prefill work.
 
-| 511 tokens, chunk 512, 6-pair hybrid | start of this round | G0–G12 (commit 617e4e2) | + G15 (fp16 MXFP4 experts) |
-|---|---|---|---|
-| prefill, real path (1-column head) | ~2.6 s = ~195 tok/s | **863 ms = 592 tok/s** | **792 ms = 645 tok/s** |
-| prefill, KLD harness (`all_logits`) | 4323 ms = 118 tok/s | 1953 ms = 262 tok/s | (not re-run: the head dominates) |
-| the harness's own head (GPU part, `pf.head`) | 384.5 (255 tokens) | 757.6 | 757.6 |
+| 511 tokens, chunk 512, 6-pair hybrid | start of this round | G0–G12 (commit 617e4e2) | + G15 (fp16 MXFP4 experts) | + G16 (own fp16 GEMM) |
+|---|---|---|---|---|
+| prefill, real path (1-column head) | ~2.6 s = ~195 tok/s | 863 ms = 592 tok/s | 792 ms = 645 tok/s | **727–745 ms = 686–702 tok/s** |
+| prefill, KLD harness (`all_logits`) | 4323 ms = 118 tok/s | 1953 ms = 262 tok/s | (not re-run: the head dominates) | — |
+| the harness's own head (GPU part, `pf.head`) | 384.5 (255 tokens) | 757.6 | 757.6 | 757.6 |
+| `pf.mix` (dense GEMMs), ms per 511-token chunk | — | 174.0 | 173.7 | **119.2** |
 | `Gemm::run` / `Gemm::attn` host per call | 1.02 / 26.1 ms | **0.06 / 0.06 ms** | same |
 | `pf.up` + `pf.dn` (MXFP4 experts), ms/token | 0.887 | 0.688 (351.4 ms) | **0.509 (260 ms)** |
 | `pf.xsum` (pair sums), ms/token | 0.385 | 0.235 (119.9 ms) | 0.229 (116.9 ms) |
 | GDP non-GEMM sections (gdp, pack, convk, l2n, ab, gate), ms/token | 0.259 | 0.149 | 0.147 |
-| KLD (`nemochonk.kldbase`, hybrid) | 0.1001 (decode) | 0.099365 ± 0.033, top 96.47 % | **0.098244 ± 0.033, top 96.47 %** |
-| KLD, layer split (12 sides, NG_ = 1) | never run | 0.099134 ± 0.033, top 96.078 % | (same code path; prefill bench 1265 ms = 404 tok/s) |
-| `g9-gen --check-pf` (decode vs prefill) | 22 tokens, 0.0016 | hybrid 0.005911 / 100 %; layer split 0.005733 / 93.8 % | **hybrid 0.004457 / 100 %** |
+| KLD (`nemochonk.kldbase`, hybrid) | 0.1001 (decode) | 0.099365 ± 0.033, top 96.47 % | 0.098244 ± 0.033, top 96.47 % | **0.098819 ± 0.033, top 96.47 %** |
+| KLD, layer split (12 sides, NG_ = 1) | never run | 0.099134 ± 0.033, top 96.078 % | (same code path; prefill bench 1265 ms = 404 tok/s) | — |
+| `g9-gen --check-pf` (decode vs prefill) | 22 tokens, 0.0016 | hybrid 0.005911 / 100 %; layer split 0.005733 / 93.8 % | hybrid 0.004457 / 100 % | **hybrid 0.003541 / 100 %** |
 
-Section profile of the real path (511-token chunk, `G9_NM_PROF=1 G9_KLD_PF_BENCH=1`, 764.7 ms = 1.50 ms/token, rank 0;
-with `G9_NM_PROF` the CUDA-graph path is off, so the wall is 969 ms there against 792 ms with graphs):
+Section profile of the real path (511-token chunk, `G9_NM_PROF=1 G9_KLD_PF_BENCH=1`, 697.7 ms = 1.37 ms/token, rank 0,
+G16 on; with `G9_NM_PROF` the CUDA-graph path is off, so the wall there is higher than the 727–745 ms with graphs):
 
 | section | ms | | section | ms |
 |---|---|---|---|---|
-| `pf.mix` (dense GEMMs) | 173.7 | | `pf.convk` (conv) | 11.4 |
-| `pf.up` (MoE up) | 156.2 | | `pf.wr` | 10.8 |
-| `pf.xsum` (pair sums) | 116.6 | | `pf.rd` | 9.8 |
-| `pf.dn` (MoE down) | 103.4 | | `pf.l2n` (l2norm) | 5.5 |
-| `pf.sh` (shared expert) | 56.9 | | `pf.attn` (`Gemm::attn`) | 4.8 |
-| `pf.gdp` (scan) | 26.5 | | `pf.sum` | 3.1 |
-| `pf.out` | 21.3 | | `pf.head` (1 column) | 1.5 |
-| `pf.ab` (alpha/beta) | 18.7 | | `pf.init` | 1.3 |
-| `pf.lu` | 17.1 | | `pf.kvs`/`pf.q8`/`pf.gate` | 0.7 / 0.6 / 0.5 |
-| `pf.rt` | 12.6 | | | |
-| `pf.pack` (qkv pack) | 11.7 | | | |
+| `pf.up` (MoE up) | 156.7 | | `pf.convk` (conv) | 10.2 |
+| `pf.mix` (dense GEMMs) | 119.2 | | `pf.rd` | 9.7 |
+| `pf.xsum` (pair sums) | 114.1 | | `pf.pack` (qkv pack) | 7.4 |
+| `pf.dn` (MoE down) | 103.3 | | `pf.l2n` (l2norm) | 4.9 |
+| `pf.sh` (shared expert) | 56.2 | | `pf.attn` (`Gemm::attn`) | 4.8 |
+| `pf.gdp` (scan) | 25.8 | | `pf.sum` | 3.2 |
+| `pf.out` | 20.7 | | `pf.head` (1 column) | 1.5 |
+| `pf.ab` (alpha/beta) | 17.5 | | `pf.init` | 1.3 |
+| `pf.lu` | 16.2 | | `pf.kvs`/`pf.q8`/`pf.gate` | 0.6 / 0.6 / 0.6 |
+| `pf.rt` | 12.2 | | | |
+| `pf.wr` | 11.1 | | | |
 
-Where the 792 ms stands now: **dense GEMMs 282 ms (36 %)** at 2.5–2.8 T MAC/s per card (`pf.mix` 174, `pf.sh` 57,
-`pf.out` 21, `pf.lu` 17, `pf.rt` 13), **experts 260 ms (33 %)** at ~1.8–2.1 T MAC/s, **pair sums 117 ms (15 %)**
-on the 4.3 GB/s pair P2P link, **GDP non-GEMM 74 ms (9 %)**, hc read/write 21 ms, attention 5 ms.
+Where ~730 ms stands now: **experts 260 ms (36 %)** at ~1.8–2.1 T MAC/s, **dense GEMMs 224 ms (31 %)** (after G16:
+`pf.mix` 174 → 119), **pair sums 114 ms (16 %)** on the 4.3 GB/s pair P2P link, **GDP non-GEMM 66 ms (9 %)**,
+hc read/write 21 ms, attention 5 ms.
+
+Prefill by prompt length (G15+G16 build, `G9_KLD_PF_BENCH_N=64,128,256,511`, second pass, graphs on): 64 tokens
+379 ms (169 tok/s), 128 → 439 ms (291), 256 → 563 ms (455), 511 → 797 ms (641, before G16). The fit is **≈ 330 ms
+fixed + 0.92 ms/token**: the fixed part is the per-chunk dense GEMM work (at P=64 `pf.mix` is 164 ms — the same as at
+P=512, so it is the weights' fp16 dequantisation and reads, not the MACs), the pair sums (86–104 ms, also
+P-independent) and the hops.
 
 Gap status: **G0** done (sub-tags honest: `pf.pack`/`pf.convk`/`pf.l2n`/`pf.ab`/`pf.gate`); **G1** done (fixed-width
 chunks, `attn` `nk` tile, balanced split, `Gemm::reserve`, `nm_pf_warm`, `run_repeat`); **G2** analysed, **not** done
@@ -55,7 +62,8 @@ chunks, `attn` `nk` tile, balanced split, `Gemm::reserve`, `nm_pf_warm`, `run_re
 `k_nm_ab_p` + conv prefetch); **G4/G5** done (device grouping, row-counted items, W=8); **G6** measured, small
 (~55 ms of `dq` per rank per chunk incl. the head); **G7** done; **G8** done through G1; **G9** done (512); **G10**
 partly (fp16 hop, no events); **G11** verified on both gates; **G12** analysed (the bottleneck is the rig's host link,
-not the code); **G13/G14** unchanged; **G15** done (fp16 MXFP4 expert kernel, +9 %).
+not the code); **G13/G14** unchanged; **G15** done (fp16 MXFP4 expert kernel, +9 %); **G16** done (own fp16 GEMM for
+the wide groups, +9 %: `pf.mix` 174 → 119 ms).
 
 ## 0. How to measure
 
@@ -479,6 +487,47 @@ epilogue are what keep the kernel at ~1.1 instructions a MAC instead of the 0.5 
 instruction loop is branch-heavy (`if (t < nr)` per column), and a `nr == NT` specialization made it *slower*
 (register pressure). Decode's fused kernel would need the same treatment in `nm_prefix2.inc`.
 
+### G16. The dense GEMM tier: our own fp16 GEMM for the wide groups (done, +9 %)
+
+`Gemm::run` already asks rocBLAS for fp16 compute on this arch (`GEMM_F16 = 4096`), so K 3072 runs fp16-in/fp16-out
+with fp16 accumulation. Measured per shape (`G9_GEMM_PROF=2`, aggregated over a 511-token prefill, plus the
+standalone `/tmp/hg*.hip` benches):
+
+| shape (N, K, nt 512) | share of the dense time | rocBLAS | this kernel |
+|---|---|---|---|
+| 9216 × 3072 (the GDP q/k/v/gate group) | **65 %** | **2.49 TMAC/s** | **3.90 (1.56×)** |
+| 3072 × 2048 | 7.5 % | 4.21 | 3.21 |
+| 2048 × 3072 | 6.2 % | 4.01 | 2.72 |
+| 2560 × 3072 (attention q/k/v) | 5.6 % | 4.65 | 3.48 |
+| 3072 × 768 | 3.6 % | 3.42 | 3.75 |
+| 6144 × 3072 | 2.5 % | 5.01 | 3.79 |
+| head 131072 × 3072 nt 128 | 0.8 % | 5.87 | (not used) |
+| 9216 × 3072 nt 64 | — | 2.72 | (not used) |
+
+rocBLAS's gfx900 kernel is anomalously slow on N 9216 (2.3–2.6 TMAC/s at nt 512/256/128) and fine (4–5) elsewhere,
+so the kernel is used where it wins: `G9_HGEMM` 0 off, 1 force, 2 (default) when `N` ∈ [8192, 32768] and nt ≥ 96
+and every group's N_j is a multiple of 128 (forcing it on all shapes measured *slower*, 752 vs 727 ms).
+
+The kernel (`gemm.hip`: `k_gemm_hg`): `v_pk_fma_f16` (2 MACs an instruction), 8 tokens × 8 rows a thread (4 × 8 half2
+accumulators), 128 tokens × 128 rows a block, 256 threads (2 blocks a CU, 114 VGPRs), BK 16 double-buffered in LDS
+(`xs` = half2 of token pairs, `ws` = each weight half duplicated so a `v_pk_fma_f16` needs no broadcast), the next
+tile prefetched into registers and byte-permuted into place with `v_perm_b32`, the output written straight as fp32
+(no fp16 round trip, no `k_h2f4`), rows past `nt` zeroed in `xh_` (16-byte loads need the tile full) and their
+outputs dropped. Accumulation is fp16 like rocBLAS's: against an fp64 reference both are 8.1e-3 rms relative
+(`hgacc.hip`), so no accuracy change; the KLD moved 0.098244 → 0.098819 (±0.033, top 96.47 %) and `--check-pf`
+0.004457 → 0.003541.
+
+What limited it, measured by ablation on the 3072×3072 shape: the same kernel with the global loads replaced by
+constants runs at **5.17 TMAC/s**, without the LDS reads 6.47 → the global load path (one tile of latency hiding,
+~160 GB/s of tile traffic) is what costs 30–40 %; a 2-tile-deep prefetch did not help (3.17 vs 3.47), a 256-row
+block tile (TM 256) was slower (3.00, 64 accumulators a thread), and the small-N shapes lose to rocBLAS because the
+block count drops below the 56 CUs (N 2048 → 64 blocks). Split-K or a persistent swizzled schedule would be the
+next step there.
+
+One bug worth recording: the first version read the weights at the *group-local* column offset instead of the
+concatenated one — innocent for a single matrix, catastrophic for the 4-matrix GDP group (KLD 16.3), caught by the
+gates immediately.
+
 ## 5. Order of work (as executed)
 
 Done this round, in this order: **G0** → **G1** (with G7 and the warm-up) → **G9** → **G4+G5** → **G3** → the fp16
@@ -517,12 +566,11 @@ pair sums and the fp16 hop (G2's cheap half, G10's cheap half) → **G11** (both
   (G10) or after G6's fp16 chains halve those bytes.
 - **Open.** `pf.head`'s remaining 758 ms is the harness's `all_logits` over six 0.85 GB/s host links; the only fix would
   be keeping the logits on the card (or the head on cards 0/1), and the real path does not have the problem (1.5 ms).
-- **Open — the next big block.** The dense GEMM tier is now the largest share of the real prefill (282 ms of 792 =
-  36 %) at 2.5–2.8 T MAC/s per card, while the same card's packed-fp16 VALU rate is 8.3 T MAC/s (`v_pk_fma_f16` at
-  4.16 T instructions/s). `Gemm::run` already asks rocBLAS for fp16 compute (`GEMM_F16 = 4096` on this arch, so K
-  3072 and below are fp16-in/fp16-out), so rocBLAS's gfx900 kernel is leaving ~2× on the table. Beating it needs a
-  custom tiled GEMM (fp16 inputs, fp32 accumulate in chunks so the sums stay exact) — the one remaining change that
-  could take the real prefill from 645 to ~800 tok/s.
+- **Partly answered (G16).** The dense GEMM tier is now 224 ms of ~730 (31 %), with the wide groups at 3.9 TMAC/s
+  (was 2.5). The rest is rocBLAS at 4–5 TMAC/s, which is 60 % of the packed-fp16 VALU rate (8.3 TMAC/s). Pushing
+  our kernel past 5 needs the global-load path fixed (see G16: 5.17 without loads, 3.9 with) — a deeper L2 tile
+  order (super-tiles / persistent blocks) and split-K for the small-N shapes; the shapes are listed in G16, and the
+  head (131072 × 3072) stays with rocBLAS at 5.9.
 - **Open.** `pf.xsum` 117 ms = 15 % of the real prefill, bound by the pair link (4.3 GB/s measured with `hipMemcpy`
   between pair mates; the sum path writes into the peer's VRAM with kernels and gets ~4.9 GB/s aggregate). Options:
   measure whether a kernel-driven P2P write can beat 4.3 GB/s (the P2P path uses uncached writes), or hop the pair
