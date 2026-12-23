@@ -371,6 +371,10 @@ struct TsComm {
     void check() const {
         if (*(volatile int *) err) {
             fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
+            // what each rank's host thread has queued (the other thread may still run: a snapshot). Equal counts: a card is stuck or a
+            // buffer is wrong; unequal: one host thread stopped, or took another path
+            fprintf(stderr, "g9: queued by rank 0 / rank 1: sums and joins %u / %u, ffn %u / %u, long sums %u / %u; chunk starts %d / %d\n",
+                    seq[0], seq[1], seq2[0], seq2[1], seq3[0], seq3[1], pf_t[0], pf_t[1]);
             abort();
         }
     }

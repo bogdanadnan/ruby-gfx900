@@ -1,4 +1,10 @@
-"""Issue #57. Disconnect mid-prefill, verify slot release and a new reply."""
+"""Issue #57. Disconnect mid-prefill, verify slot release and a new reply.
+
+  tests/row_abort.py PORT [--warm] [--vision] [--rounds N] [--paras N]
+
+--rounds N: N disconnects in a row on one server, each later in the read than the one before (the slots keep what was read), and
+after each the greedy follow-up must equal the reply of the untouched server. --paras N: the long prompt's length (default 9000,
+162028 tokens; 16 to 18 tokens each and 45000 / 9000 more a paragraph)."""
 import base64
 import http.client
 import struct
@@ -8,7 +14,13 @@ import sys
 import time
 
 
+def option(name, default):
+    return int(sys.argv[sys.argv.index(name) + 1]) if name in sys.argv else default
+
+
 def check(port):
+    rounds, paras = option("--rounds", 1), option("--paras", 9000)
+
     def call(path, payload=None, timeout=10):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
         try:
@@ -49,14 +61,29 @@ def check(port):
             call(route, prompt([{"type": "text", "text": "Describe this image."},
                                 {"type": "image_url", "image_url": {"url": url}}], False), timeout=120)
     para = "long text used to occupy context and test GPU release after client abort"
+    probe = dict(prompt("Name three primes, then say OK.", False), temperature=0, max_tokens=24)
+    reference = call(route, probe, timeout=60)["choices"][0]["message"] if rounds > 1 else None
+    for number in range(rounds):
+        # A different first word on odd rounds: a cold read beside the kept prefix of the even ones.
+        text = ("Reply with only OK.\n\n" if number % 2 == 0 else f"Round {number}.\n\n") + para * paras + " a" * (5 * paras)
+        disconnect(port, call, route, prompt(text, True), 100 + 1500 * number)
+        result = call(route, prompt("Say OK.", False), timeout=50)
+        if not result.get("choices") or result["usage"]["completion_tokens"] <= 0:
+            raise RuntimeError("No follow-up generation")
+        if reference and call(route, probe, timeout=60)["choices"][0]["message"] != reference:
+            raise RuntimeError("The follow-up differs from the reply before the disconnect")
+        print("PASS follow-up generated tokens", flush=True)
+
+
+def disconnect(port, call, route, payload, mark):
+    """Send payload, close the socket once more than mark prompt tokens are read, wait for the slot."""
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
     try:
-        body = prompt("Reply with only OK.\n\n" + para * 9000 + " a" * 45000, True)
-        conn.request("POST", route, json.dumps(body), {"Content-Type": "application/json"})
+        conn.request("POST", route, json.dumps(payload), {"Content-Type": "application/json"})
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             active = [s for s in call("/slots") if s["is_processing"]
-                      and 100 < s["n_prompt_tokens_processed"] < s["n_prompt_tokens"]]
+                      and mark < s["n_prompt_tokens_processed"] < s["n_prompt_tokens"]]
             if active:
                 print("Disconnecting slot", active[0]["id"], "at", active[0]["n_prompt_tokens_processed"], "tokens", flush=True)
                 break
@@ -71,10 +98,6 @@ def check(port):
             raise RuntimeError("Slot still busy after 20 seconds")
         time.sleep(0.1)
     print("Idle after", round(time.monotonic() - start, 2), "seconds", flush=True)
-    result = call(route, prompt("Say OK.", False), timeout=50)
-    if not result.get("choices") or result["usage"]["completion_tokens"] <= 0:
-        raise RuntimeError("No follow-up generation")
-    print("PASS follow-up generated tokens", flush=True)
 
 
 if __name__ == "__main__":
