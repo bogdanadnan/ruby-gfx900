@@ -237,6 +237,8 @@ private:
     QInt<&Q4Step::hcb> q4g_hcb() const;
     int q4g_nch() const;
     int q4g_nblk() const;
+    bool g27_begin(int mode, int n, int row);                    // G9_27B_GRAPH (graph27.inc): q4g_begin for Qwen3.8-27B (mode 0 decode, 1 forward_n)
+    int q4g_ch() const;                                          // graph27.inc: the pass's key chunk size
     // row split: the lm head's rows are cut too; each card has its half of every logits row, at its place in the row
     // the head's rows are dealt out in runs of RS_RUN (so the draft's first mtp_vocab ids are halved too): rank r's j-th logit is
     // id rs_id(r, j); in a logits row it sits at r V / 2 + j

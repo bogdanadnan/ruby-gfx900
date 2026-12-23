@@ -262,9 +262,8 @@ struct TsComm {
     void p2p_init();
     void p2p_free();
 
-    bool rs_split = false;   // the row split (G9_RSPLIT): G9_RS_P2P defaults to 2 there (rs_p2p.inc), 0 on the tensor split
-    TsComm(int a, int b, bool rs = false) {
-        dev[0] = a; dev[1] = b; rs_split = rs;
+    TsComm(int a, int b) {
+        dev[0] = a; dev[1] = b;
         const unsigned fl = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
         for (int r = 0; r < 2; ++r) {
             G9_CK(hipHostMalloc((void **) &rbuf[r], RS_INTS * 4, fl));
@@ -371,6 +370,10 @@ struct TsComm {
     void check() const {
         if (*(volatile int *) err) {
             fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
+            // what each rank's host thread has queued (the other thread may still run: a snapshot). Equal counts: a card is stuck or a
+            // buffer is wrong; unequal: one host thread stopped, or took another path
+            fprintf(stderr, "g9: queued by rank 0 / rank 1: sums and joins %u / %u, ffn %u / %u, long sums %u / %u; chunk starts %d / %d\n",
+                    seq[0], seq[1], seq2[0], seq2[1], seq3[0], seq3[1], pf_t[0], pf_t[1]);
             abort();
         }
     }
@@ -526,7 +529,7 @@ struct TsGroup {
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
     bool met = false;      // G9_SPLIT_CANCEL (tensor split): rank 1 waits at a prefill chunk's start (its thread queues nothing; rank 0 may use its stream)
     uint64_t job = 0;      // its ticket (TsWorker::post)
-    TsGroup(int a, int b, bool rs) : comm(a, b, rs) {}
+    TsGroup(int a, int b) : comm(a, b) {}
 };
 
 // the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole

@@ -1604,7 +1604,8 @@ static int attn_nch() {
 typedef _Float16 g9h2 __attribute__((ext_vector_type(2)));
 template <int G, bool Q8, int KD, int NQ>
 __global__ void __launch_bounds__(256) k_attn_split2(const float * __restrict__ q, const uint8_t * __restrict__ K,
-        const uint8_t * __restrict__ V, float * __restrict__ part, int n_kv0, int n_head_kv, int CH, float scale, int n_head) {
+        const uint8_t * __restrict__ V, float * __restrict__ part, QInt<&Q4Step::past> n_kvq, int n_head_kv, int CH, float scale, int n_head) {
+    const int n_kv0 = n_kvq.get();   // a Qwen3.8-27B decode graph (graph27.inc): the pass's row + 1 from the device; else the value
     constexpr int HD = 256, RB = Q8 ? 16 + HD : 2 * HD, GR = G * NQ;   // bytes a head's row; query rows
     __shared__ float qs[KD ? 1 : GR][HD];
     __shared__ g9h2 qh[(KD && !Q8) ? GR : 1][HD / 2];
@@ -2334,6 +2335,7 @@ struct DevScope {   // run allocations on card d (-1: the current card), then sw
 
 #include "tsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_graph.inc"
+#include "graph27.inc"   // G9_27B_GRAPH: Qwen3.8-27B's decode graphs on qwen4_graph.inc's machinery
 #include "../qwen4-35b-a3b/qwen4_rsplit.inc"
 #include "../qwen4-35b-a3b/qwen4_rsmtph.inc"
 
@@ -2460,7 +2462,7 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
                         // slot it is slower than one card. Fix planned for 2.0.1 (plans/tsplit-2.0.1.md).
             throw std::runtime_error("tensor split (G9_TSPLIT) is not supported on Qwen4 in this version; for two cards, "
                                      "including two 16 GB cards, use the layer split: G9_SPLIT=1,0 (docs/multi-gpu.md)");
-        ts_ = std::make_unique<TsGroup>(a, b, rs_);
+        ts_ = std::make_unique<TsGroup>(a, b);
         comm_ = &ts_->comm; ts_rank_ = 0; ts_dev_ = a;
         if (rs_) fprintf(stderr, "g9: row split: half of the heads and of every %s rows on card %d, half on card %d, the rest on both\n", c0.moe ? "expert's" : "feed-forward matrix's", a, b);
         else fprintf(stderr, "g9: tensor split: half of every layer on card %d and half on card %d\n", a, b);
@@ -3379,7 +3381,7 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
             c.n_head, c.n_head_kv, hd, c.eps, rp, dg ? 0 : pos4[0], dg ? 0 : pos4[1], dg ? 0 : pos4[2], dg ? 0 : pos4[3], kvq8_ ? 1 : 0, img_pos_,
             q4g_v<&Q4Step::row>(), q4g_v<&Q4Step::pos>());
     }
-    if (dg && nt == 1) {   // decode()'s launch below with a fixed grid: chunks past the last key are empty (m = -inf: the combine skips them)
+    if (dg && nt == 1 && c.qwen4) {   // decode()'s launch below with a fixed grid: chunks past the last key are empty (m = -inf: the combine skips them)
         k_attn_split<8><<<dim3(c.n_head_kv, q4g_nch()), 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(),
             q4g_v<&Q4Step::past>(1), c.n_head_kv, 32, c.attn_scale, c.n_head);
         attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q4g_nch(), c.n_head);
@@ -3389,6 +3391,35 @@ void Qwen35::layer_attn(int il, const int pos4[4], int nt, int pbase) {
     auto chf = [](int n) { return 32 * (((n + 31) / 32 + attn_nch() - 1) / attn_nch()); };   // decode()'s chunk size for n keys
     const bool a2 = attn2_on() && c.n_head / c.n_head_kv == 6;   // k_attn_split2 (decode, multi-query, prefill groups)
     const uint8_t * Kp = (const uint8_t *) kv_k_[il].p, * Vp = (const uint8_t *) kv_v_[il].p;
+    if (dg && nt == 1) {   // Qwen3.8-27B (graph27.inc): the per-token launch below with the key's chunk size and attn_nch() chunks, n_kv from the device
+        const dim3 gr(c.n_head_kv, q4g_nch());
+        const int CH = q4g_ch();
+        const QInt<&Q4Step::past> nk = q4g_v<&Q4Step::past>(1);
+#define G9_AG(G) k_attn_split<G><<<gr, 256, 0, st_>>>(q_.as<float>(), kv_k_[il].as<__half>(), kv_v_[il].as<__half>(), attn_part_.as<float>(), nk, c.n_head_kv, CH, c.attn_scale, c.n_head)
+        if (a2) k_attn_split2<6, false, 1, 1><<<gr, 256, 0, st_>>>(q_.as<float>(), Kp, Vp, attn_part_.as<float>(), nk, c.n_head_kv, CH, c.attn_scale, c.n_head);
+        else switch (c.n_head / c.n_head_kv) {
+            case 1: G9_AG(1); break; case 2: G9_AG(2); break; case 3: G9_AG(3); break; case 4: G9_AG(4); break;
+            case 5: G9_AG(5); break; case 6: G9_AG(6); break; case 7: G9_AG(7); break; default: G9_AG(8); break;
+        }
+#undef G9_AG
+        attn_combine(st_, attn_part_.as<float>(), gate_.as<float>(), ao_.as<float>(), q4g_nch(), c.n_head);
+        out_attn(il, nt);
+        return;
+    }
+    if (dg && !c.qwen4) {   // a check of 2 to NMAX columns (graph27.inc): the groups of at most 5 below, the key's chunk size and grid
+        const int nch = q4g_nch(), CH = q4g_ch(), st = nt <= 5 ? nt : nt <= 10 ? (nt + 1) / 2 : 5;
+        const dim3 gr(c.n_head_kv, nch);
+        for (int g0 = 0; g0 < nt; g0 += st) {
+            const int nq = std::min(st, nt - g0);
+            const size_t qo = (size_t) g0 * c.n_head * hd;
+            auto * kern = nq == 1 ? k_attn_split2<6, false, 1, 1> : nq == 2 ? k_attn_split2<6, false, 1, 2> : nq == 3 ? k_attn_split2<6, false, 1, 3>
+                        : nq == 4 ? k_attn_split2<6, false, 1, 4> : k_attn_split2<6, false, 1, 5>;
+            kern<<<gr, 256, 0, st_>>>(q_.as<float>() + qo, Kp, Vp, attn_part_.as<float>(), q4g_v<&Q4Step::past>(g0 + 1), c.n_head_kv, CH, c.attn_scale, c.n_head);
+            attn_combine(st_, attn_part_.as<float>(), gate_.as<float>() + qo, ao_.as<float>() + qo, nch, nq * c.n_head);
+        }
+        out_attn(il, nt);
+        return;
+    }
     static const bool pertok = getenv("G9_ATTN_PERTOK") != nullptr;
     constexpr int AQN = 5;   // query tokens a launch of the kernels below (their local memory: 8 do not fit)
     static const bool aq8 = getenv("G9_ATTNQ_Q8") != nullptr;   // q8_0 multi-query: compute-bound, +3 % at 32K, -4 % at 258K: opt-in
@@ -3623,9 +3654,9 @@ void Qwen35::layer_moe(int il, int nt) {
         static const bool loop = getenv("G9_MOE_LOOP") != nullptr;
         static const bool mmq = !getenv("G9_MOE_MMQ") || atoi(getenv("G9_MOE_MMQ")) != 0;
         int step[3];
-        bool items = !loop, mm[3], pk[3];   // pk: gfx900's packed K-quant kernels (mmqk_pk.inc)
+        bool items = !loop, mm[3], pk[3];   // pk: gfx900's packed K-quant kernels (mmqk_pk.inc); they read v4, not R11's layout
         for (int j = 0; j < 3; ++j) {
-            const int ng = mmq ? mv_mmq_cols(*Wm[j]) : 0, np = ng > 0 ? mmqk_pk_cols(*Wm[j]) : 0, nc = np > 0 ? np : ng;
+            const int ng = mmq ? mv_mmq_cols(*Wm[j]) : 0, np = ng > 0 && !packed ? mmqk_pk_cols(*Wm[j]) : 0, nc = np > 0 ? np : ng;
             pk[j] = np > 0;
             mm[j] = nc > 0;
             step[j] = nc > 0 ? nc : mv_q8_items_nt(*Wm[j]);
@@ -4165,7 +4196,15 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     const int E = c.n_embd;
     if (token >= 0) { embed_row(f_, *emb_, token, hrow_.data()); embd = hrow_.data(); }
     go_far();
-    G9_CK(hipMemcpyAsync(xres_[cur_].p, up_rows(embd, 1), E * 4, hipMemcpyHostToDevice, st_));
+    // G9_27B_GRAPH (graph27.inc): the layers as a decode graph; its input row from pinned memory (a pageable copy is not ordered before a replay)
+    struct End { Qwen35 & m; ~End() { m.q4g_end(); } } end{*this};
+    const bool g27 = !pos4in && g27_begin(0, 1, n_past_);
+    const int cur0 = cur_;
+    if (float * pin = g27 ? q4_stage(0, 1) : nullptr) {
+        memcpy(pin, embd, (size_t) E * 4);
+        G9_CK(hipMemcpyAsync(xres_[cur_].p, pin, E * 4, hipMemcpyHostToDevice, st_));
+        G9_CK(hipEventRecord(pin_ev_, st_));
+    } else G9_CK(hipMemcpyAsync(xres_[cur_].p, up_rows(embd, 1), E * 4, hipMemcpyHostToDevice, st_));
     int pos4[4] = {n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
     auto body = [&]() {
@@ -4184,7 +4223,9 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     const bool tied = f_.find("output.weight") == nullptr;
     mv(tied ? "token_embd.weight" : "output.weight", xn_.as<float>(), E, logits_.as<float>());
     };
-    body();
+    q4g_run(body);   // not a graph's pass (G9_27B_GRAPH unset, or no graph form): body() as it is
+    q4g_end();
+    if (g27 && cur_ != cur0) throw std::runtime_error("qwen35: a decode graph's pass must leave xres_ as it found it");
     ++n_past_;
     return logits_.as<float>();
 }
@@ -4291,9 +4332,17 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("qwen35: context full");
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], hrow_.data() + (size_t) i * E);
     go_far();
-    G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+    struct End { Qwen35 & m; ~End() { m.q4g_end(); } } end{*this};   // G9_27B_GRAPH: as decode()'s
+    const bool g27 = g27_begin(1, n, n_past_);
+    const int cur0 = cur_;
+    if (float * pin = g27 ? q4_stage(0, n) : nullptr) {
+        memcpy(pin, hrow_.data(), (size_t) n * E * 4);
+        G9_CK(hipMemcpyAsync(xres_[cur_].p, pin, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
+        G9_CK(hipEventRecord(pin_ev_, st_));
+    } else G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
     const int pp0 = n_past_ + pos_off_;
     int pos4[4] = {pp0, pp0, pp0, pp0};
+    auto body = [&]() {
     const float * pend = nullptr;
     for (int il = 0; il < c.n_layer; ++il) {
         if (split_ && il == split_) { hop_x(pend, n); pend = nullptr; }
@@ -4306,10 +4355,15 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
         pend = t_.as<float>();
     }
     norm_q8(pend, Vv("output_norm.weight"), n);
-    G9_CK(hipMemcpyAsync(hbuf_.p, xn_.p, (size_t) n * E * 4, hipMemcpyDeviceToDevice, st_));
+    if (q4g_on()) k_q4g_copy<<<(unsigned) std::min(240, (n * E + 1023) / 1024), 256, 0, st_>>>(xn_.as<float4>(), hbuf_.as<float4>(), n * E / 4);   // no copy command inside a graph
+    else G9_CK(hipMemcpyAsync(hbuf_.p, xn_.p, (size_t) n * E * 4, hipMemcpyDeviceToDevice, st_));
     if (prof_lm) G9_CK(hipEventRecord(prof_lm, st_));
     const bool tied = f_.find("output.weight") == nullptr;
     mv(tied ? "token_embd.weight" : "output.weight", xn_.as<float>(), E, logits_.as<float>(), n);
+    };
+    q4g_run(body);
+    q4g_end();
+    if (g27 && cur_ != cur0) throw std::runtime_error("qwen35: a decode graph's pass must leave xres_ as it found it");
     last_n_ = n;
 }
 
