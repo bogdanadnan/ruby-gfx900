@@ -598,6 +598,19 @@ int main(int argc, char ** argv) {
         joint = mc.qwen.qwen4 && !hd.path.empty() && hd.gap > 0 && mtp_gap < 0 && !getenv("G9_MTP_GAP");
         mtp_d = ms.depth; mtp_file = mtp_d > 0 ? hd.path : "";
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    if (pp > 0) {
+        if (depth < 0 || (int64_t) depth + pp > n_ctx) {
+            fprintf(stderr, "g9-gen: depth + pp (%d + %d) exceeds --ctx %d (pass --ctx %lld or larger)\n",
+                    depth, pp, n_ctx, (long long) depth + pp);
+            return 1;
+        }
+    } else if (batch == 0 && image.empty()) {
+        const int64_t need = (check_n || check_pf_) ? (int64_t) toks.size() : (int64_t) toks.size() + n_gen;
+        if (depth < 0 || (int64_t) depth + need > n_ctx) {
+            fprintf(stderr, "g9-gen: depth + prompt%s exceeds --ctx %d\n", (check_n || check_pf_) ? "" : " + n", n_ctx);
+            return 1;
+        }
+    }
     try {
         vram_limit_from_env();
         const char * sl = getenv("G9_LAYERS");
@@ -612,6 +625,7 @@ int main(int argc, char ** argv) {
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
     if (batch > 0) o.n_slots = batch;
     o.dflash_path = dflash;
+    try {
     Qwen35 m(f, mc.qwen, o);
     print_vram_use("g9-gen");
     if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode
@@ -1000,4 +1014,5 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
             toks.size() / tp, n, tg, n / tg);
     return 0;
+    } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
 }

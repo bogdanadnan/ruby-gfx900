@@ -423,7 +423,8 @@ int main(int argc, char ** argv) {
             setenv("G9_RSPLIT", "0,1", 1);
             const FitCards r = cards();
             check(r.c.size() == 2 && r.c[0].dev == 0 && r.c[1].dev == 1 && same(r.c[0].p, r.c[1].p), "fit cards: G9_RSPLIT=0,1: two equal cards");
-            check(r.c[0].p.weights == whole + (w.weights - whole) / 2 && r.c[0].p.per_token == w.per_token, "fit cards: row split: half the experts, head and output projections, the KV whole");
+            check(r.c[0].p.weights == whole + (w.weights - whole) / 2 && r.c[0].p.per_token < w.per_token && r.c[0].p.per_slot < w.per_slot,
+                  "fit cards: row split: half the experts, head, output projections, KV heads, and GDN state per card");
             check(r.c[0].p.ckpt_vram == 0, "fit cards: row split: no checkpoints in VRAM");
             fit_extra = D;
             const FitCards rd = cards();
@@ -434,8 +435,9 @@ int main(int argc, char ** argv) {
             room_mb[1] = 2200;
             setenv("G9_KV_HOST", "1", 1);
             const FitCards h = cards();
-            check(h.c[0].p.per_token < r.c[0].p.per_token && h.c[0].p.per_slot > r.c[0].p.per_slot && h.max_ctx(1) > r.max_ctx(1),
-                  "fit cards: G9_KV_HOST=1: K / V rows out of VRAM, a ring a slot in it, more context");
+            const FitPlan wh = fit_qwen_est(f, c, false, false, 0, "", 0, 2, true);
+            check(h.c[0].p.per_token < r.c[0].p.per_token && h.c[0].p.per_slot > r.c[0].p.per_slot && h.c[0].p.per_slot < wh.per_slot && h.max_ctx(1) > r.max_ctx(1),
+                  "fit cards: G9_KV_HOST=1: K / V rows out of VRAM, half-head ring/slot under G9_RSPLIT, more context");
             setenv("G9_RSPLIT", "1,1", 1);
             check(throws([&] { cards(); }), "fit cards: G9_RSPLIT=1,1 refused");
             clear(); setenv("G9_TSPLIT", "0,1", 1);

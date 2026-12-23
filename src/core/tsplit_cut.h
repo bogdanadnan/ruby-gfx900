@@ -33,6 +33,16 @@ inline QwenConfig ts_config(const QwenConfig & c0) {
     return c;
 }
 
+// the row split's config of a rank (G9_RSPLIT=a,b): half the attention and GDN heads (each with its own KV rows and state), the rest whole
+inline QwenConfig rs_config(const QwenConfig & c0) {
+    QwenConfig c = c0;
+    for (int * v : {&c.n_head, &c.n_head_kv, &c.ssm_k_heads, &c.ssm_v_heads, &c.ssm_inner}) {
+        if (*v % 2) throw std::runtime_error("row split: an odd head count");
+        *v /= 2;
+    }
+    return c;
+}
+
 // the cut of tensor t (full config c): dim 1 rows, dim 0 row elements; every `chunk` of them is halved. dim -1: mirrored
 inline TensorSlice ts_slice(const QwenConfig & c, const TensorInfo & t) {
     if (t.name.rfind("blk.", 0) != 0) return {};

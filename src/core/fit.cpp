@@ -52,13 +52,32 @@ FitPlan fit_qwen_part(const GGUFFile & f, const QwenConfig & c, bool load_mtp, b
     return p;
 }
 
-// ts_rank >= 0: rank ts_rank of the tensor split (G9_TSPLIT), c0 the whole model's config. A rank loads the half of each
-// tensor ts_slice cuts and the rest whole (rank 1: not the head, output.weight and an untied token_embd, which rank 0 holds),
-// and sizes its KV cache, state and buffers with the half-width ts_config, as Qwen35's constructor.
+// split_mode: -2 = row split (G9_RSPLIT, rs_config), -1 = one card or layer split, >= 0 = rank of tensor split (G9_TSPLIT, ts_config).
+// A tensor-split rank loads half of each tensor ts_slice cuts (rank 1: not the head). A row-split rank uses rs_config (half the
+// attention/GDN heads, KV rows, host-KV ring/cache, and GDN state) and halves output.weight, routed experts, attention/GDN heads, and
+// (under G9_RS_KO / G9_RS_MTP) output projections and Q8_0 MTP routed experts.
 static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
-                       int lo, int hi, bool head, int ts_rank) {
+                       int lo, int hi, bool head, int split_mode) {
     FitPlan p;
-    const QwenConfig c = ts_rank >= 0 ? ts_config(c0) : c0;
+    const bool rs = split_mode == -2;
+    const int ts_rank = split_mode >= 0 ? split_mode : -1;
+    const QwenConfig c = ts_rank >= 0 ? ts_config(c0) : (rs ? rs_config(c0) : c0);
+    const char * ke = getenv("G9_RS_KO"), * fe = getenv("G9_RS_FFN_COL"), * me = getenv("G9_RS_MTP");
+    const bool ko = ke ? atoi(ke) != 0 : c0.moe;
+    const bool fcol = fe ? atoi(fe) != 0 : (c0.moe && c0.qwen4);
+    const bool rmtp = c0.moe && c0.qwen4 && fcol && ko && (!me || atoi(me) != 0);
+    auto rs_cut = [&](const TensorInfo & t) -> bool {
+        auto has = [&](const char * n) { return t.name.find(n) != std::string::npos; };
+        if (t.name == "output.weight" || t.name == "token_embd.weight") return true;
+        if (t.name.rfind("blk.", 0) != 0) return false;
+        if (has(".attn_q.weight") || has(".attn_k.weight") || has(".attn_v.weight")) return true;
+        if (!c0.moe && (has(".ffn_gate.weight") || has(".ffn_up.weight") || has(".ffn_down.weight"))) return true;
+        if (std::stoi(t.name.substr(4)) >= c0.n_layer && !(rmtp && t.type == GGML_TYPE_Q8_0)) return false;
+        if (has(".attn_output.weight") || has(".ssm_out.weight")) return ko;
+        if (has(".ffn_gate_exps.weight") || has(".ffn_up_exps.weight") || has(".ffn_down_exps.weight")) return true;
+        if (has(".attn_") || has(".ssm_")) return ts_slice(c0, t).dim >= 0;
+        return false;
+    };
     // weights: the same tensors and layouts as Weights::load in the Qwen35 constructor (layer split: blk.<lo..hi-1> here,
     // everything else, the MTP block included, with the head)
     const bool tied = f.find("output.weight") == nullptr;
@@ -73,7 +92,8 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
             const TensorSlice s = ts_slice(c0, t);
             if (s.dim >= 0) { TensorInfo h = t; h.ne[s.dim] /= 2; p.weights += mat_bytes(h); continue; }
         }
-        p.weights += mat_bytes(t);
+        const size_t mb = mat_bytes(t);
+        p.weights += (rs && rs_cut(t)) ? mb / 2 : mb;
     }
     // KV: the attention layers of the trunk here, plus the MTP block when loaded (from this file or --mtp-file)
     int n_attn = 0, n_recr = 0;
@@ -83,7 +103,10 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
         GGUFFile m;
         m.open(mtp_path);
         const std::string pre = "blk." + std::to_string(c.n_layer) + ".";
-        for (auto & t : m.tensors()) if (t.name.rfind(pre, 0) == 0) p.weights += mat_bytes(t);
+        for (auto & t : m.tensors()) if (t.name.rfind(pre, 0) == 0) {
+            const size_t mb = mat_bytes(t);
+            p.weights += (rs && rs_cut(t)) ? mb / 2 : mb;
+        }
         n_attn += 1;
     }
     const size_t rb = kv_q8 ? 16 + c.head_dim : 2 * c.head_dim;
@@ -95,7 +118,7 @@ static FitPlan fit_est(const GGUFFile & f, const QwenConfig & c0, bool load_mtp,
         const bool host = kh && atoi(kh) != 0;
         const size_t DI = c.idx_dim, P = c.idx_pool, H = 2048;
         const size_t QG = getenv("G9_QSA_QG") ? std::max(5, atoi(getenv("G9_QSA_QG"))) : 64;
-        const size_t S = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 8192;
+        const size_t S = getenv("G9_KV_SLOTS") ? std::max(4096, atoi(getenv("G9_KV_SLOTS"))) : 12288;   // matches qsa_slots() with NMAX=24
         p.per_token += (size_t) n_attn * DI * 2 / P + QG * 4 / P + (host ? 8 / P : (size_t) n_attn * DI * 2);
         p.fixed += std::max((size_t) 65 * QG * c.n_head * (c.head_dim + 2) * 4, (size_t) (kv_q8 || host ? 0 : 512) * c.n_head * 2310 * 4);   // attention partials / the prompt kernels (qwen4_qsread.inc)
         if (host) {
@@ -249,25 +272,18 @@ FitCards fit_qwen_cards(const GGUFFile & f, const QwenConfig & c, bool load_mtp,
         r.k_chosen = true;
         return r;
     } else {
-        FitPlan p = fit_qwen_est(f, c, load_mtp, kv_q8, rs ? 0 : ckpt_per_slot, mtp_path, 0, c.n_layer, true);
         if (!rs) {
+            FitPlan p = fit_qwen_est(f, c, load_mtp, kv_q8, ckpt_per_slot, mtp_path, 0, c.n_layer, true);
             p.weights += fit_extra;
             r.c = {{-1, "one card", p}};
         } else {
-            // row split: each card holds half the rows of the trunk's routed experts and of the head, the rest whole. Half the
-            // state is on the peer card, so CheckpointStore keeps every checkpoint in host RAM
+            // row split: each card uses rs_config (half the attention/GDN heads, KV rows, host-KV ring/cache and GDN state)
+            // and holds half of the routed experts, head and cut projections. Checkpoints live in host RAM.
             int a, b;
             two_cards("G9_RSPLIT", rs, n_dev, a, b);
             if (a == b) throw std::runtime_error(std::string("G9_RSPLIT=") + rs + ": want two different cards");
             r.kind = "row split";
-            const char * ke = getenv("G9_RS_KO");   // and, G9_RS_KO (MoE default, tsplit.inc rs_ko), half the columns of the trunk's attn_output / ssm_out
-            const bool ko = ke ? atoi(ke) != 0 : c.moe;
-            for (auto & t : f.tensors()) {
-                const bool trunk = t.name.rfind("blk.", 0) == 0 && std::stoi(t.name.substr(4)) < c.n_layer;
-                if (t.name == "output.weight" || (!c.moe && t.n_dims == 2 && t.name.rfind("blk.", 0) == 0 && t.name.find(".ffn_") != std::string::npos) || (trunk && t.name.find("_exps.weight") != std::string::npos) ||
-                    (ko && trunk && (t.name.find(".attn_output.weight") != std::string::npos || t.name.find(".ssm_out.weight") != std::string::npos)))
-                    p.weights -= mat_bytes(t) / 2;
-            }
+            FitPlan p = fit_est(f, c, load_mtp, kv_q8, 0, mtp_path, 0, c.n_layer, true, -2);
             r.c = {{a, "rank 0", p}, {b, "rank 1", p}};
             r.c[0].p.weights += fit_extra;   // the DFlash2 drafter: the home card
         }

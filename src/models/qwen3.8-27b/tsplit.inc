@@ -521,7 +521,7 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     return s;
 }
 
-// what rank 0 owns
+// what rank 0 owns. Destroyed cleanly: stop worker, drain & destroy peer on card 1, drain card 0, then free comm
 struct TsGroup {
     TsComm comm;
     std::unique_ptr<Qwen35> peer;
@@ -530,14 +530,16 @@ struct TsGroup {
     bool met = false;      // G9_SPLIT_CANCEL (tensor split): rank 1 waits at a prefill chunk's start (its thread queues nothing; rank 0 may use its stream)
     uint64_t job = 0;      // its ticket (TsWorker::post)
     TsGroup(int a, int b) : comm(a, b) {}
-};
-
-// the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole
-static QwenConfig rs_config(const QwenConfig & c0) {
-    QwenConfig c = c0;
-    for (int * v : {&c.n_head, &c.n_head_kv, &c.ssm_k_heads, &c.ssm_v_heads, &c.ssm_inner}) {
-        if (*v % 2) throw std::runtime_error("row split: an odd head count");
-        *v /= 2;
+    ~TsGroup() {
+        worker.reset();
+        int prev = -1;
+        (void) hipGetDevice(&prev);
+        (void) hipSetDevice(comm.dev[1]);
+        (void) hipDeviceSynchronize();
+        peer.reset();
+        (void) hipSetDevice(comm.dev[0]);
+        (void) hipDeviceSynchronize();
+        if (prev >= 0 && prev != comm.dev[0]) (void) hipSetDevice(prev);
     }
-    return c;
-}
+};
+// rs_config() lives in src/core/tsplit_cut.h, shared with the fit check
