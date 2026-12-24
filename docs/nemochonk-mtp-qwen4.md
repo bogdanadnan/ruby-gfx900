@@ -155,7 +155,7 @@ at that row.
 |---|---|---|
 | 0 | done | `state_save_vram` (0.06 ms), `set_mtp_vocab` / `mtp_topk`, `pf_head_` |
 | 1 = N3 + the rerun removed | **done**: `prefill(..., state_defer)`, `NmSlot::gsv`, `k_nm_gdp_p2<...,WST=false>`, `k_nm_conv_p(..., wst)`, `k_nm_conv_commit`, `Nemochonk::commit(a)`, the server cycle | `commit` **0.3 ms** a cycle; decode **19.3 – 23.1 tok/s** (was 11.5 – 13.2); the state after a deferred 4-token chunk + `commit(a)` **byte-identical** to a plain chunk of a tokens for a = 1..4 (`g9-mtptest`, `G9_MTP_DEFER_TEST=1`) |
-| 2a = N2 (the verify as the decode pass) | **done**: `forward_n` + the VRAM snapshot + `ksav` + `commit(a)` (decode branch) + `logits_rows` / `h_n(i)` / `logits_n(i)` / `mtp_h_from_xf(i)` + `nm_no_head_`, the server's cycle | **42.8 tok/s** (was 23.1); verify 4 columns **46.1 ms** (= 4 decodes: 45.8), rows **5.3 ms**, commit **0.4 – 1.2 ms** a cycle; the rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4 (`G9_FWDN_TEST=1`) |
+| 2a = N2 (the verify as the decode pass) | **done**, and **verified end to end**: a 200-token greedy reply with `--mtp 3` is byte-identical to `--mtp 0`'s: `forward_n` + the VRAM snapshot + `ksav` + `commit(a)` (decode branch) + `logits_rows` / `h_n(i)` / `logits_n(i)` / `mtp_h_from_xf(i)` + `nm_no_head_`, the server's cycle | **42.8 tok/s** (was 23.1); verify 4 columns **46.1 ms** (= 4 decodes: 45.8), rows **5.3 ms**, commit **0.4 – 1.2 ms** a cycle; the rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4 (`G9_FWDN_TEST=1`) |
 | 2b = N1 (nt columns in the decode kernels) | **not started**: `forward_n` runs the whole pass once a column, so the verify is nt decodes | the amortisation is still open: the verify 46 ms -> the ~15 ms of step 2's estimate |
 | 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft 6.9 -> ~3.4 ms a cycle (pairs); the draft's KV rows from the trunk's h |
 | 4 = N5 tail | | |
@@ -164,10 +164,17 @@ The server's cycle now (K = 3, `G9_MTP_TRACE=1`, 5-board split): draft 6.8 ms (3
 enqueue 41.2: the 4 columns 46 ms), accept 0.0 (the top-K rows, 4.3 #8), commit 0.4 — **1.65 drafts accepted a
 cycle**, ~52.8 ms a cycle, i.e. 2.65 tokens a cycle at **50.1 tok/s**.
 
-**And that is still a loss against plain decode**: `--mtp 0` on the same 5-board split serves **70.4 tok/s**
+**And that is still a loss against plain decode**: `--mtp 0` on the same 5-board split serves **70.0 - 70.4 tok/s**
 (14.2 ms a token), so the MTP has to reach a cycle of <= 37 ms to pay off, i.e. the 4 verify columns from 46 ms to
 <= 27 ms. 2b (N1) is the only lever: at ~15 ms the cycle becomes ~22 ms -> ~120 tok/s. Until then the server is
 better off with `--mtp 0`.
+
+The decode's own split (G9_NM_PROF, 5 boards, graphs off so launch costs are in it: 16.4 ms a token): **mixer 7.05,
+ffn 6.14, read 2.57**, write 0.43, init 0.17, head 0.04. So N1's two targets are `k_nm_gdp_mix` (32 layers) and
+`k_nm_ffn` (28 layers, 8 phases and 6 grid barriers a layer: the exchange slots have to become per-unit); the
+routed experts are 0.2 ms of bandwidth a token all told, the rest is the layer-serial latency N1 amortises.
+(G9_NM_PROF needed a fix to run at all on a multi-card split: its event pool was one list for every card and HIP
+events belong to the device that made them.)
 
 ## 4. The changes
 
