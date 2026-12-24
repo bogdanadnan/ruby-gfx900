@@ -835,13 +835,15 @@ boards. The 6-board split still loads (`:8,14,20,26,32`); a *rebalanced* one die
 | `0946e0d` | **4.3 #8**: `logits_rows_topk` (device top-K a row), the server takes it for a top-K sampler |
 | `9ab8158` | docs only |
 | — | `G9_NM_PROF`'s event pool made per card (it could not run on a multi-card split before) |
-| (this commit) | **2b = N1**: `pass_n(toks, nt)` / `nm_nt_`, the column counts inside `k_nm_gdp_mix<NT>`, `k_nm_ffn<NT>`, the attention / indexer / head kernels, `mv` / `mv_q8_pair` / `mv_q8_quad`, `sum_nt` / `sum_hc_nt`, the `[nt][capacity]` buffers, graphs keyed on nt; `G9_NM_NT=0` = the per-column pass; `g9-mtptest` gains `G9_FWDN_FLAKY`, `G9_FWDN_STRESS`, `G9_FWDN_CHAIN`, `G9_FWDN_WARM` |
+| (this commit) | **2b = N1**: `pass_n(toks, nt)` / `nm_nt_`, the column counts inside `k_nm_gdp_mix<NT>`, `k_nm_ffn<NT>`, the attention / indexer / head kernels, `mv` / `mv_q8_pair` / `mv_q8_quad`, `sum_nt` / `sum_hc_nt`, the `[nt][capacity]` buffers, graphs keyed on nt; `G9_NM_NT=0` = the per-column pass; `mv()` keeps decode's split-K a column (the indexer's small-N key projection); `g9-mtptest` gains `G9_FWDN_FLAKY`, `G9_FWDN_STRESS`, `G9_FWDN_CHAIN`, `G9_FWDN_WARM` |
 
 Tests that pass, and how: `G9_FWDN_TEST=1 g9-mtptest ...` — `forward_n`'s rows and the state after `commit(a)` are
 **byte-identical to decode** for a = 1..4 (0 of 1,048,576 floats, 0 of 31.6 M state bytes) with `nt` = 4 columns
 *inside* the decode kernels (2b); `G9_FWDN_FLAKY=3000` (the same verify 3000 times against itself) is
 **deterministic** (0 of 3000), `G9_FWDN_CHAIN=1` (verify + `commit(1)` chained 4 times) matches decode's rows and
-state; a 150-token greedy reply (3 prompts) with `--mtp 3` is **byte-identical** to `--mtp 0`'s.
+state; **past the selection threshold** (`G9_FWDN_WARM=2100` / `3000`, i.e. base 2103 / 3003) the rows and the state
+are decode's too (the indexer's split-K key projection rounds one way, see N1 "as built" item 3); a 150-token greedy
+reply (3 prompts) with `--mtp 3` is **byte-identical** to `--mtp 0`'s.
 
 ### The numbers to beat (5-board split, ctx 65536, `--mtp 3 --draft-vocab 32768`)
 
@@ -916,7 +918,10 @@ Gotchas that cost time in this round (2b added two more): **(e)** a column loop 
 *exchange's* block partition: `k_nm_ts_sum`'s folded hc write looped the columns inside `e4 = E/4` a block while the
 exchange wrote `mine` flat over `nt * E/4`, so a block read peer data whose flag it had not waited for — a ~1 %
 flake in `G9_FWDN_FLAKY` (4 of 400 passes, corrupting a layer and everything after it) with no error and no barrier
-timeout; **(f)** a shared-memory staging size must be derived from the kernel's own loops — the fused kernel's
+timeout; **(g)** a column must be the decode's *kernels and split*, not just the same math: `mv()`'s `ks = 1` at nt > 1 made
+`indexer.attn_k` (N = 128, split 12 ways by a decode) round differently, which swapped one near-tied key in the
+top-k past 2048 (only the last column's row differed — 262 143 of 262 144 logits, max |d| 0.211, deterministic);
+**(f)** a shared-memory staging size must be derived from the kernel's own loops — the fused kernel's
 `yints` had dropped the original `yneed`'s `E/NG` term, so the `nt = 1` router staged 1536 floats into 864, writing
 past the block's dynamic shared memory (deterministic, and invisible to any timing test), which made the *decode's*
 router logits differ from the verify's. Also **(a)** a recorded graph freezes every host-side value its kernel arguments

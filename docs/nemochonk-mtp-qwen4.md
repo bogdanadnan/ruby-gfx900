@@ -253,6 +253,17 @@ Two bugs the bit-identity test caught (both would have been invisible in a timin
 Both are worth remembering for N4 / N5: a column loop inside a block must not cross the exchange's block partition,
 and any shared staging size has to be derived from the same units as the kernel's own loops.
 
+3. **the verify at the selection (pos >= 2048) picked one other key in the top-k**: `G9_FWDN_WARM=2100` (the whole
+   test run at base 2103, past `idx_topk` = 2048) failed on the 4th column's row only (262 143 of 262 144 logits,
+   max |d| 0.211) and its state, deterministically, while columns 0..2 were exact. The probe (`nm_seldbg`) showed
+   the query, the weights and the hidden state exact, the indexer's *key projection* (`indexer.attn_k`, N = 128)
+   differing by a few 1e-5, and every attention layer's top-k therefore swapping one near-tied key. Cause: `mv()`
+   kept decode's split-K for small-N matrices (`mv_splits = min(16, nsb / S)`: 12 for that one) but forced `ks = 1`
+   at nt > 1, so the columns summed the superblocks in one chain where a decode sums 12 partials and combines them in
+   order. `mv()` now runs the split-K path a column (the same kernel, ks and `k_nm_combine`) whenever `mv_splits > 1`
+   (only that matrix; 8 attention layers, 2 tiny launches a column) — `G9_FWDN_TEST=1 G9_FWDN_WARM=2100` and 3000
+   now PASS bit-exactly, and the dense pass is unchanged (27.5 ms for 4 columns, 0 of 1000 flaky).
+
 ### N2. The verify = `forward_n` + `logits_n` + `commit`
 
 - `void Nemochonk::forward_n(const int32_t * toks, int n)` (n <= 8): `pass_n(toks, n)` without advancing
@@ -456,8 +467,11 @@ allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
 7. **The verify chunk's graph covered the dense range only** (`pos + P <= idx_topk` = 2048) — **moot after step
    2a**: the verify is the decode pass, and decode's graphs already key on `idx_on_ && n_past_ >= ITK_` and run the
    fixed-grid selection kernels (`k_nm_idx_score1<true>`, `k_nm_idx_topk<true>`, `k_nm_attn_sel_ds/dm`), so the
-   verify's columns are covered past 2048 as decode is. Open check: the verify was never exercised past 2048 —
-   run `G9_FWDN_TEST` at a position >= 2048.
+   verify's columns are covered past 2048 as decode is. **Checked in 2b** (`G9_FWDN_WARM=2100`: the whole run at
+   base 2103) and it failed until `mv()` kept decode's split-K for the small-N matrices: `indexer.attn_k` (N = 128)
+   is split 12 ways by a decode, and the nt path's `ks = 1` rounded its sums differently, which swapped one near-tied
+   key in every layer's top-k (only the last column's row, max |d| 0.211). Same class of gotcha as (b): a column
+   must be the decode's *kernels and split*, not merely the same math.
 
 8. **The verify's logit rows** — **done**: `logits_rows_topk(k, K, ids, vals)` runs the device top-K of each row
    (`k_nm_topk<4>` twice a row a rank, as `mtp_topk`), both halves merged on the host, and the server's cycle uses it

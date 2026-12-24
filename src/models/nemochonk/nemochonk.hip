@@ -3723,8 +3723,22 @@ bool Nemochonk::mv(int il, const char * name, const float * x, void * xq, float 
         xq = LV().aq8_.p;
     }
     const int64_t ys = (nt > 1 ? xcap : (int) K) / QK8;   // q8_1 blocks a column (xcap = the q8 row's float capacity)
-    const int ks = nt > 1 ? 1 : mv_splits(W);   // few row groups (a pair's half): split K so the card is filled
+    const int ksd = mv_splits(W);   // few row groups (a pair's half): split K so the card is filled
+    const int ks = nt > 1 ? 1 : ksd;
     const bool pair_sum = cut == NM_COLS && do_reduce && !nm_nosum();
+    if (nt > 1 && ksd > 1) {
+        // the columns keep decode's split-K (its small-N matrices: the indexer's key projection): the same kernel, ks and
+        // combine a column, so a column's sums are the decode's -- the unsplit kernel rounds differently, and the
+        // indexer's scores feed a top-k where one ULP can pick another key
+        if (fuse || pair_sum) throw std::runtime_error("nemochonk: mv: pair sum needs contiguous rows");
+        for (int c = 0; c < nt; ++c) {
+            mv_q8(W, 0, (const char *) xq + (size_t) c * q8_bytes(xcap), K / QK8, LV().part_.as<float>(), W.L.N, 1, LV().st_, ksd,
+                  W.L.N);
+            k_nm_combine<<<((int) W.L.N + 255) / 256, 256, 0, LV().st_>>>(LV().part_.as<float>(), out + (size_t) c * ocap, ksd,
+                                                                         (int) W.L.N);
+        }
+        return false;
+    }
     if (ks > 1) {
         mv_q8(W, 0, xq, K / QK8, LV().part_.as<float>(), W.L.N, 1, LV().st_, ks, W.L.N);
         if (pair_sum && !fuse)   // the sum kernel combines the partials too (G8): one launch, not combine then sum

@@ -76,12 +76,14 @@ int main(int argc, char ** argv) {
         auto ms_of = [&](std::chrono::steady_clock::time_point t0) {
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         };
+        int base = 3;
         m.reset();
         m.prefill(toks.data(), 3, nullptr, false);
         if (const char * w = getenv("G9_FWDN_WARM")) {   // advance the state so the verify runs at a longer context
             const int nw = atoi(w);
             for (int i = 0; i < nw; ++i) m.decode(toks[3 + (i % P)]);
-            m.set_n_past(3 + nw);
+            base = 3 + nw;
+            m.set_n_past(base);
         }
         sync();
         m.state_save(s0.data());
@@ -92,7 +94,7 @@ int main(int argc, char ** argv) {
             m.state_save(sref[i + 1].data());
         }
         {   // the decodes' own time, a token each
-            m.state_restore(s0.data()); m.set_n_past(3);
+            m.state_restore(s0.data()); m.set_n_past(base);
             auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < P; ++i) m.decode(toks[3 + i]);
             sync();
@@ -100,7 +102,7 @@ int main(int argc, char ** argv) {
         }
         for (int a = 1; a <= P; ++a) {
             m.state_restore(s0.data());
-            m.set_n_past(3);
+            m.set_n_past(base);
             auto t0 = std::chrono::steady_clock::now();
             m.forward_n(toks.data() + 3, P);
             sync();
@@ -115,6 +117,20 @@ int main(int argc, char ** argv) {
                 for (size_t i = 0; i < ref.size(); ++i)
                     if (memcmp(&ref[i], &got[i], 4) != 0) { ++nd; mx = std::max(mx, (double) fabs((double) ref[i] - (double) got[i])); }
                 printf("fwdn rows vs decode: %d of %zu differ (max |d| %.3g)\n", nd, ref.size(), mx);
+                for (int i = 0; i < P; ++i) {   // per row: which columns of the verify disagree
+                    int n1 = 0;
+                    size_t f1 = 0;
+                    double m1 = 0;
+                    for (int k = 0; k < V; ++k) {
+                        const size_t o = (size_t) i * V + k;
+                        if (memcmp(&ref[o], &got[o], 4) != 0) {
+                            if (!n1) f1 = (size_t) k;
+                            ++n1;
+                            m1 = std::max(m1, (double) fabs((double) ref[o] - (double) got[o]));
+                        }
+                    }
+                    if (n1) printf("  row %d: %d of %d differ, first at %zu, max |d| %.3g\n", i, n1, V, f1, m1);
+                }
                 if (nd) ++bad;
             }
             auto t2 = std::chrono::steady_clock::now();
@@ -126,11 +142,11 @@ int main(int argc, char ** argv) {
             int nd = 0; size_t fd = 0;
             for (size_t i = 0; i < nb; ++i) if (sa[i] != sref[a][i]) { if (!nd) fd = i; ++nd; }
             printf("fwdn P %d a %d: columns %.1f ms, rows %.1f ms, commit %.1f ms; n_past %d (want %d); state %d of %zu differ",
-                   P, a, tfn, trows, tc, np, 3 + a, nd, nb);
+                   P, a, tfn, trows, tc, np, base + a, nd, nb);
             if (nd) printf(", first at %zu", fd);
             printf("; bar err %d\n", m.nm_bar_err());
             if (nd) { perreg(sa, sref[a], "state"); ++bad; }
-            if (np != 3 + a) ++bad;
+            if (np != base + a) ++bad;
             fflush(stdout);
         }
         if (const char * sf = getenv("G9_FWDN_FLAKY")) {   // two runs of the same verify against each other: a race shows up
@@ -138,13 +154,13 @@ int main(int argc, char ** argv) {
             std::vector<char> sb(nb);
             int nbad = 0;
             m.state_restore(s0.data());
-            m.set_n_past(3);
+            m.set_n_past(base);
             m.forward_n(toks.data() + 3, P);
             sync();
             m.state_save(sb.data());
             for (int it = 0; it < reps && nbad < 4; ++it) {
                 m.state_restore(s0.data());
-                m.set_n_past(3);
+                m.set_n_past(base);
                 m.forward_n(toks.data() + 3, P);
                 sync();
                 m.state_save(sa.data());
@@ -165,7 +181,7 @@ int main(int argc, char ** argv) {
             for (int it = 0; it < reps && nbad < 4; ++it) {
                 const int a = 1 + (it % P);
                 m.state_restore(s0.data());
-                m.set_n_past(3);
+                m.set_n_past(base);
                 m.forward_n(toks.data() + 3, P);
                 sync();
                 {   // the pass's own state (the nt columns) against P decodes, before commit restores it
@@ -194,7 +210,7 @@ int main(int argc, char ** argv) {
         }
         if (getenv("G9_FWDN_CHAIN")) {   // verify chunks one after the other, each committed by one token
             m.state_restore(s0.data());
-            m.set_n_past(3);
+            m.set_n_past(base);
             for (int c = 0; c < P; ++c) {
                 m.forward_n(toks.data() + 3 + c, 2);
                 sync();
