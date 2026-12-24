@@ -42,10 +42,6 @@ struct NmSlot {
     Weights w;
     std::vector<DevBuf> gv;                     // its GDP vectors: a layer's conv, alpha, beta, dt, a, norm (6 a layer)
     std::vector<DevBuf> kvk, kvv, ssm, convs;   // per layer of its side
-    // G20 (the MTP verify): the deferred state's inputs, one a GDP layer: the chunk's post-conv packed rows [P][D], the
-    // raw rows [P][D] (the conv window), the decays [P][H] and the betas [P][SR*H]. commit(a) advances the state by
-    // the accepted prefix's tokens from them, so the verify chunk writes no state and no rerun is needed
-    std::vector<DevBuf> gsv;
     // N1 (the decode-path verify): what commit(a) re-runs the recurrent layers from, a layer: per column the input xa
     // and the pre-conv packed qkv row (the mixer's inputs, written by the mixer itself); the state the columns start
     // from is the VRAM snapshot's (ssn/csn)
@@ -142,15 +138,9 @@ public:
     // attention's causal rows, the route, the GDP recurrence). all_logits (optional): n rows of n_vocab floats on the
     // host. Returns the device logits of the last token (a pair splits the vocabulary: logits_to_host / topk_to_host
     // have the row).
-    // head false: no logits of the chunk's last token (the MTP verify reads them from mtp_rows; the draft's h rows are
-    // still kept, mtp_chunk_h)
-    // defer_state (the MTP verify): the recurrent state is NOT advanced by the chunk; commit(a) advances it by the first
-    // a of its tokens (the accepted prefix), from the inputs the chunk saved (gsv). No snapshot, no rerun: the state the
-    // chunk read is the state commit writes from
-    const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr, bool mtp_prime = true, bool head = true,
-                          bool defer_state = false);
-    // the accepted prefix of the last chunk (state_defer): the GDP state advances by a tokens, the conv window takes
-    // their rows, n_past_ becomes the chunk's first position + a
+    const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr, bool mtp_prime = true);
+    // the accepted prefix of forward_n's columns: the state is restored to its start and the accepted prefix's
+    // recurrent layers re-run; n_past_ becomes the chunk's first position + a
     void commit(int a);
     void state_save_vram();
     void state_restore_vram();
@@ -161,7 +151,7 @@ public:
     void forward_n(const int32_t * toks, int n);
     const float * h_n(int i) const;         // the n columns' output-normed h rows (the home side's rank 0 card)
     const float * logits_n(int i) const;    // its logit rows (this rank's half of the vocabulary)
-    const float * logits_rows(int k);       // the k rows whole on the host (lrows_, as mtp_rows)
+    const float * logits_rows(int k);       // the k rows whole on the host (lrows_)
     // the k rows as their K largest each, merged over the pair's halves (a row's candidates, as topk_to_host's): what a
     // top-K sampler needs, instead of the whole rows (1 MB a rank)
     void logits_rows_topk(int k, int K, int32_t * ids, float * vals);
@@ -185,8 +175,8 @@ public:
     // one draft step: the token at position pos with either the trunk's h (hsrc 0: the cycle's first draft) or the
     // draft's own (hsrc 1: the rest); the draft's logits land in the home side's logits_ (topk_to_host / logits_to_host
     // read them). head false: the layer alone (the prompt's draft rows). Returns the draft's h.
-    // hsrc: 0 the trunk's h at the last position (mtp_h_now), 1 the draft's own h (mtp_h), 2 + i row i of
-    // mtp_chunk_h()'s h rows
+    // hsrc: 0 the trunk's h at the last position (mtp_h_now), 1 the draft's own h (mtp_h), 2 + i row i of hr_
+    // (the last chunk's h rows, mtp_read_h)
     const float * mtp_step(int32_t token, int pos, int hsrc = 1, bool head = true);
     // N4: the draft layer over n pairs (1 .. NM_MTP_K): pair i = (the h of position pos0 + i - 1, the token at pos0 + i),
     // n columns of the draft layer in one pass (its own KV rows at pos0 .. pos0 + n - 1, its MoE over the columns).
@@ -197,15 +187,6 @@ public:
     const float * mtp(int hsrc, int hrow, const int32_t * toks, int n, int pos0, bool want_logits, int emb_off = -1,
                       bool kv_only = false);
     const float * mtp_h() const;              // the draft's h after the last step (the home side's rank 0 card)
-    // the last prefill chunk's h rows (the trunk's head read over its streams), n rows: the MTP verify keeps them, so the
-    // first draft step after a partial accept starts from the accepted row's h (hsrc 2 + i)
-    void mtp_chunk_h(int n);
-    // row j of the last chunk's h rows as the next cycle's first draft input (ht_): a copy of the read rows, not a
-    // second mtp_read_h over the chunk's streams
-    void mtp_h_row(int j);
-    // the trunk's logits for the last chunk's k rows (the MTP verify): k rows of n_vocab floats on the host (pinned). The
-    // head runs as k-column matvecs (mv_q8): the same numbers as decode's, no dequantised copy of the vocabulary matrix
-    const float * mtp_rows(int k);
     // the recurrent state's bytes (state_regions), and a snapshot to / from pinned host memory: the MTP verify feeds the
     // drafted tokens' whole chunk at once, so a rejected draft needs the state of the accepted prefix back (the KV and the
     // indexer rows are positional and simply rewritten)
@@ -321,7 +302,6 @@ private:
     std::vector<Weights> mtp_w_;
     std::vector<NmMtp> mtp_b_;
     bool mtp_on_ = false;
-    bool pf_defer_ = false;                 // this chunk defers the recurrent state (commit(a) after it)
     // N1 (the decode-path verify): the pass runs nt columns (nm_nt_; 1: decode) through decode's own kernels: a column
     // c is the decode of token c at position base + c, with the buffers' rows c apart. The mixer saves each column's
     // inputs for commit's re-run (nm_defer_), nm_no_head_ skips the head when the columns run one at a time (the
@@ -331,15 +311,11 @@ private:
     int nm_col_ = 0;
     int nm_vbase_ = -1;                     // forward_n's first position (commit(a) restores the state and re-runs from here)
     void gdp_mix_run(int il, const float * xa, float * qkv, int nt = 1, int xas = 0, int qkvs = 0);
-    bool pf_step_ = false;                  // G21: the chunk's kernels read the position off g_nm_step (a recorded graph)
-    bool pf_graph_side(int P) const;        // this chunk's side body is a recorded graph (G21)
-    uint64_t nm_pf_graph_key(int si, int r, int P) const;
     int mtp_dpos_ = -1;
     int mtp_n_ = 0;                         // the draft's KV rows written (the prompt's positions)
     int pf_last_P_ = 0;                     // the last prefill chunk's tokens (its streams are in pf_[..].streams_)
     int pf_ng_ = 0;                         // the chunk GEMMs' column count (G1: the chunk width; 8: the matvec path)
     int mtp_vocab_ = 0;                     // the draft head's scored ids (0: the whole vocabulary)
-    bool pf_head_ = true;                   // this chunk's last row: logits into logits_ (head_pf)
     int pf_ng(int P) const { return pf_ng_ > 0 ? pf_ng_ : std::max(P, pf_[slot_of(LV().side_, LV().rank_)].P); }
     int apos() const { return mtp_dpos_ >= 0 ? mtp_dpos_ : n_past_; }
     void mtp_ranks(const std::function<void(int)> & fn);     // one rank on this thread, rank 1 on a worker (as pass)

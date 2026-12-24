@@ -3608,12 +3608,11 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             const size_t ksf = (size_t) NM_MTP_K * ((size_t) E_ + (size_t) conv_dim_r()) * 4;
             for (int si = 0; si < (int) slots_.size(); ++si) {
                 NmSlot & T = slots_[si];
-                T.gsv.resize(c_.n_layer); T.ksav.resize(c_.n_layer);
+                T.ksav.resize(c_.n_layer);
                 T.ssn.resize(c_.n_layer); T.csn.resize(c_.n_layer);
                 G9_CK(hipSetDevice(T.dev));
                 for (int j = 0; j < c_.n_layer; ++j)
                     if (c_.is_recr[j] && side_of_layer(j) == T.side) {
-                        T.gsv[j].alloc(gsf * 4);
                         T.ksav[j].alloc(ksf);
                         if (T.ssm[j].p) T.ssn[j].alloc(T.ssm[j].n);
                         if (T.convs[j].p) T.csn[j].alloc(T.convs[j].n);
@@ -3680,7 +3679,6 @@ Nemochonk::~Nemochonk() {
             T.kvk[il].release(); T.kvv[il].release(); T.ssm[il].release(); T.convs[il].release(); T.idxk[il].release();
         }
         for (auto & b : T.rt) b.release();
-        for (auto & b : T.gsv) b.release();
         for (auto & b : T.ksav) b.release();
         for (auto & b : T.ssn) b.release();
         for (auto & b : T.csn) b.release();
@@ -3883,12 +3881,8 @@ void Nemochonk::nm_idx_pf(int il, int P) {
     NmPf & pf = PF();
     const int64_t E = E_;
     mv_pf(il, "indexer.attn_k.weight", pf.xa_.as<float>(), pf.aq8_.p, pf.idxkraw_.as<float>(), NM_ID, P, false);
-    if (pf_step_)
-        k_nm_idx_kln<true><<<P, 32, 0, LV().st_>>>(pf.idxkraw_.as<float>(), V(il, "indexer.k_norm.weight"), V(il, "indexer.k_norm.bias"),
-                                                   S().idxk[il].as<__half>(), pf_pos0_, c_.ln_eps);
-    else
-        k_nm_idx_kln<false><<<P, 32, 0, LV().st_>>>(pf.idxkraw_.as<float>(), V(il, "indexer.k_norm.weight"), V(il, "indexer.k_norm.bias"),
-                                                    S().idxk[il].as<__half>(), pf_pos0_, c_.ln_eps);
+    k_nm_idx_kln<false><<<P, 32, 0, LV().st_>>>(pf.idxkraw_.as<float>(), V(il, "indexer.k_norm.weight"), V(il, "indexer.k_norm.bias"),
+                                                S().idxk[il].as<__half>(), pf_pos0_, c_.ln_eps);
     k_nm_idx_qln<<<P, 256, 0, LV().st_>>>(pf.xa_.as<float>(), E, V(il, "indexer.q_norm.weight"), V(il, "indexer.q_norm.bias"),
                                          pf.idxqn_.as<float>(), E, (int) E, c_.ln_eps);
     quantize_q8_1(pf.idxqn_.as<float>(), pf.idxqn8_.p, E, P, LV().st_);
@@ -5031,24 +5025,6 @@ void Nemochonk::mtp_read_h(int P) {
     nm_live(slot_of(home_side(), 0));
 }
 
-void Nemochonk::mtp_chunk_h(int n) {
-    if (!mtp_on_ || n < 1) return;
-    mtp_read_h(n);
-}
-
-// the same rows, already read (mtp_rows' mtp_chunk_h): row j straight into ht_, no second pass over the streams
-void Nemochonk::mtp_h_row(int j) {
-    if (!mtp_on_ || j < 0) return;
-    for (int r = 0; r < NG_; ++r) {
-        const int si = slot_of(home_side(), r);
-        NmMtp & B = mtp_b_[si];
-        if (B.hr_.n < (size_t) (j + 1) * E_ * 4) throw std::runtime_error("nemochonk: mtp_h_row " + std::to_string(j) + " past the read rows");
-        nm_live(si);
-        G9_CK(hipMemcpyAsync(B.ht_.p, B.hr_.as<float>() + (size_t) j * E_, (size_t) E_ * 4, hipMemcpyDeviceToDevice, live_[si].st_));
-    }
-    nm_live(slot_of(home_side(), 0));
-}
-
 void Nemochonk::mtp_prime(const int32_t * toks, int P, int pos0) {
     if (!mtp_on_ || !nm_mtp_prime_on()) return;
     // a draft step a position (head false: the logits are not needed). The row at pos0 pairs the token with the h of the
@@ -5102,36 +5078,6 @@ void Nemochonk::mtp_prime(const int32_t * toks, int P, int pos0) {
     mtp_n_ = pos0 + P;
 }
 
-// the MTP verify's rows: the trunk's logits for the last chunk's positions 0 .. k - 1 (the draft layer's h rows are the
-// chunk's own). The head runs as a k-column matvec (mv_q8), the trunk's own output matrix split as decode's is
-const float * Nemochonk::mtp_rows(int k) {
-    if (!mtp_on_) throw std::runtime_error("nemochonk: no MTP head loaded");
-    if (k < 1 || k > NM_MTP_K) throw std::runtime_error("nemochonk: MTP verify rows 1 .. " + std::to_string(NM_MTP_K));
-    if (pf_last_P_ < k) throw std::runtime_error("nemochonk: MTP verify rows past the last chunk (" + std::to_string(pf_last_P_) + ")");
-    mtp_chunk_h(k);
-    const int hn = c_.n_vocab / NG_;
-    for (int r = 0; r < NG_; ++r) {   // both ranks' head matvecs and copies enqueued, then one wait
-        const int si = slot_of(home_side(), r);
-        nm_live(si);
-        NmMtp & B = mtp_b_[si];
-        const DevMat & W = lm();
-        quantize_q8_1(B.hr_.as<float>(), B.hq_.p, E_, k, LV().st_);
-        if (!nm_no_mv()) {
-            if (W.quant()) mv_q8(W, 0, B.hq_.p, E_ / QK8, B.vd_.as<float>(), hn, k, LV().st_);
-            else mv_f32(W, 0, B.hr_.as<float>(), E_, B.vd_.as<float>(), hn, k, LV().st_);
-        }
-        G9_CK(hipMemcpyAsync(B.vh_, B.vd_.p, (size_t) k * hn * 4, hipMemcpyDeviceToHost, LV().st_));
-    }
-    for (int r = 0; r < NG_; ++r) {
-        const int si = slot_of(home_side(), r);
-        NmMtp & B = mtp_b_[si];
-        G9_CK(hipStreamSynchronize(live_[si].st_));
-        for (int i = 0; i < k; ++i) memcpy(lrows_ + (size_t) i * c_.n_vocab + (size_t) r * hn, B.vh_ + (size_t) i * hn, (size_t) hn * 4);
-    }
-    nm_live(slot_of(home_side(), 0));
-    return lrows_;
-}
-
 // the recurrent state's snapshot (the MTP verify: the drafted tokens' chunk is committed at once, so a rejected draft
 // needs the accepted prefix's state back; the KV rows and the indexer keys are positional and simply rewritten)
 size_t Nemochonk::state_bytes() {
@@ -5177,10 +5123,8 @@ void Nemochonk::state_restore(const void * host) {
 // wait: the copy is ordered before the chunk's kernels on that stream and after the previous cycle's)
 
 
-// G20: the accepted prefix of the last verify chunk. The chunk left the recurrent state where it was (pf_defer_), its
-// first a tokens' inputs in gsv; the state now advances by those a tokens and the conv window takes their raw rows. The
-// recurrence is k_nm_gdp_p2 / k_nm_gdp_p again over the saved rows, from the untouched state: the same arithmetic as
-// the chunk that fed them, so the state equals what a tokens of decode() would leave, without the chunk's rerun
+// the accepted prefix of forward_n's columns (N1): the state goes back to the pass's start and the recurrent layers
+// re-run over the accepted prefix from the rows the mixer saved (ksav)
 void Nemochonk::commit(int a) {
     if (a < 1 || a > pf_last_P_) throw std::runtime_error("nemochonk: commit " + std::to_string(a) + " of the last chunk's " + std::to_string(pf_last_P_));
     if (nm_vbase_ >= 0) {   // N1: forward_n's verify. The columns advanced the state; come back to its start and re-run the
@@ -5215,38 +5159,7 @@ void Nemochonk::commit(int a) {
         nm_live(slot_of(home_side(), 0));
         return;
     }
-    n_past_ -= pf_last_P_ - a;   // the chunk advanced it by its own width; the state holds the first a of its tokens
-    const int D = conv_dim_r(), H = HR_, SR = SR_, DL = DL_, VG = VG_;
-    const int64_t ok = (int64_t) H * DL, ov = (int64_t) H * DL * (1 + SR);
-    const float scale = 1.0f / sqrtf((float) DL);
-    mtp_ranks([&](int r) {
-        for (int s = 0; s < nside_; ++s) {
-            const int lo = s ? cuts_[s - 1] : 0, hi = s + 1 < nside_ ? cuts_[s] : c_.n_layer;
-            const int si = slot_of(s, r);
-            bool any = false;
-            for (int il = lo; il < hi; ++il) any = any || (c_.is_recr[il] && slots_[si].gsv[il].p != nullptr && slots_[si].ssm[il].p != nullptr);
-            if (!any) continue;
-            nm_live(si);
-            NmSlot & T = slots_[si];
-            NmPf & pf = pf_[si];
-            const hipStream_t st = live_[si].st_;
-            for (int il = lo; il < hi; ++il) {
-                if (!c_.is_recr[il] || !T.gsv[il].p || !T.ssm[il].p) continue;
-                const float * sv = T.gsv[il].as<float>(), * qkv = sv, * raw = sv + (size_t) NM_MTP_K * D;
-                const float * gg = sv + (size_t) 2 * NM_MTP_K * D, * gb = gg + (size_t) NM_MTP_K * H;
-                if (!nm_gdp_old() && DL == 128 && VG == 64 && SR == 3)   // the chunk's own kernel (bit-identical)
-                    k_nm_gdp_p2<128, 64, 256, 8, 3, true><<<dim3(H, 8), 256, 0, st>>>(T.ssm[il].as<float>(), qkv, 0, (int) ok, (int) ov, gg, H, gb,
-                                                                                   SR * H, pf.gdp_.as<float>(), H, a, scale, D, H * VG);
-                else {
-                    const int nb = 16, gy = (VG + nb - 1) / nb;
-                    k_nm_gdp_p<<<dim3(H, gy), nb * 4, 0, st>>>(T.ssm[il].as<float>(), qkv, qkv + ok, qkv + ov, gg, gb, pf.gdp_.as<float>(),
-                                                               H, DL, SR, scale, a, D, D, D, H, SR * H, H * VG, VG, 1);
-                }
-                if (T.convs[il].p) k_nm_conv_commit<<<(D + 255) / 256, 256, 0, st>>>(raw, T.convs[il].as<float>(), D, a, D);
-            }
-        }
-    });
-    nm_live(slot_of(home_side(), 0));
+    throw std::runtime_error("nemochonk: commit needs a forward_n pass");
 }
 
 void Nemochonk::nm_sum_stats(unsigned long long * out) const {
@@ -5276,7 +5189,7 @@ int Nemochonk::nm_bar_err() {
 // output-normed h rows in xf_ (h_n(i)) and one n-column logits matvec after them (logits_n(i)). n_past_ is not advanced:
 // commit(a) sets it to the accepted prefix
 void Nemochonk::forward_n(const int32_t * toks, int n) {
-    if (!mtp_on_) throw std::runtime_error("nemochonk: forward_n needs the MTP head's scratch (the gsv rows)");
+    if (!mtp_on_) throw std::runtime_error("nemochonk: forward_n needs the MTP head's scratch (the ksav rows)");
     if (n < 1 || n > NM_MTP_K) throw std::runtime_error("nemochonk: forward_n 1 .. " + std::to_string(NM_MTP_K) + " tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("nemochonk: context full");
     const int base = n_past_;
@@ -5550,25 +5463,6 @@ void Nemochonk::mtp_topk(int K, int32_t * ids, float * vals) const {
 
 static bool nm_pf_trace() { static const bool v = getenv("G9_NM_PF_TRACE") != nullptr; return v; }
 
-// G21: the verify chunk's side body recorded as a graph. Off (the plain launches): a prompt chunk, the A/B knobs (the
-// decode pass's list: nm_graph_on), the per-layer trace, the host MoE grouping, the per-token attention path, and a row
-// past the dense range (the indexer selection's grids follow the position)
-bool Nemochonk::pf_graph_side(int P) const {
-    if (!pf_step_ || P > NM_MTP_K) return false;
-    if (!nm_graph_on() || !nm_attnp() || nm_moe_host() || nm_pf_trace()) return false;
-    if (idx_on_ && n_past_ + P > ITK_) return false;
-    return true;
-}
-
-uint64_t Nemochonk::nm_pf_graph_key(int si, int r, int P) const {
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&](uint64_t x) { h = (h ^ x) * 1099511628211ull; h ^= h >> 29; };
-    mix(0x9e3779b97f4a7c15ull);   // a key space of its own: the decode pass's keys hash the card and its buffers
-    mix((uint64_t) si); mix((uint64_t) r); mix((uint64_t) P);
-    mix((uint64_t) (n_past_ + P <= ITK_ ? 0 : 1));   // the dense / the selection variant (the latter is off for now)
-    mix((uintptr_t) live_[si].st_);
-    return h;
-}
 static thread_local double pf_hop_ms = 0;   // G10: the hop's host time (a chunk's sides)
 static constexpr int NM_HEAD_BLK = 128;   // the all_logits head's token block (G1: one shape, G12: a dequant a chunk)
 static int nm_pchunk_env() { static const int v = getenv("G9_NM_PCHUNK") ? atoi(getenv("G9_NM_PCHUNK")) : 512; return v; }
@@ -5790,16 +5684,10 @@ bool Nemochonk::run_attn_pf(int il, int P) {
         if (P > nd) nm_idx_sel_pf(il, nd, P);
         nm_prof_mark(NM_PF_Q8, LV().st_);
     } else if (nm_attnp()) {
-        if (pf_step_) k_nm_kv_store_p<true><<<dim3((hd + 255) / 256, P), 256, 0, LV().st_>>>(pf.kd_.as<float>(), pf.vd_.as<float>(),
-                                                                        S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), hd, pf_pos0_, hd);
-        else k_nm_kv_store_p<false><<<dim3((hd + 255) / 256, P), 256, 0, LV().st_>>>(pf.kd_.as<float>(), pf.vd_.as<float>(),
+        k_nm_kv_store_p<false><<<dim3((hd + 255) / 256, P), 256, 0, LV().st_>>>(pf.kd_.as<float>(), pf.vd_.as<float>(),
                                                                         S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), hd, pf_pos0_, hd);
         nm_prof_mark(NM_PF_ATTN, LV().st_);
-        if (nd > 0 && pf_step_)
-            k_nm_attn_p<true><<<dim3(HQR_, nd), hd, 0, LV().st_>>>(pf.qk_.as<float>(), (const __half *) S().kvk[il].as<__half>(),
-                                                           (const __half *) S().kvv[il].as<__half>(), pf.ao_.as<float>(), (nm_q8_1 *) pf.ao8_.p, hd,
-                                                           c_.attn_scale, pf_pos0_, HQR_ * hd, HQR_ * hd, qbl);
-        else if (nd > 0)
+        if (nd > 0)
             k_nm_attn_p<false><<<dim3(HQR_, nd), hd, 0, LV().st_>>>(pf.qk_.as<float>(), (const __half *) S().kvk[il].as<__half>(),
                                                            (const __half *) S().kvv[il].as<__half>(), pf.ao_.as<float>(), (nm_q8_1 *) pf.ao8_.p, hd,
                                                            c_.attn_scale, pf_pos0_, HQR_ * hd, HQR_ * hd, qbl);
@@ -5848,14 +5736,8 @@ bool Nemochonk::run_gdp_pf(int il, int P) {
     nm_prof_mark(NM_PF_PACK, LV().st_);
     k_nm_qkv_pack<<<dim3((D + 255) / 256, P), 256, 0, LV().st_>>>(pf.qvec_.as<float>(), pf.kvec_.as<float>(), pf.vvec_.as<float>(), qkv,
                                                                 (int) Nq, (int) Nk, (int) Nv, (int) oq, (int) ok, (int) ov, D);
-    // G20: the MTP verify's chunk (pf_defer_): the state is left where it is and commit(a) advances it by the accepted
-    // prefix's tokens, so the chunk saves what that takes - the raw rows for the conv window, the normalised rows, the
-    // decays and the betas for the recurrence
-    const bool def = pf_defer_ && P <= NM_MTP_K && S().gsv.size() > (size_t) il && S().gsv[il].p;
-    float * sv = def ? S().gsv[il].as<float>() : nullptr;
-    if (def) G9_CK(hipMemcpyAsync(sv + (size_t) NM_MTP_K * D, qkv, (size_t) P * D * 4, hipMemcpyDeviceToDevice, LV().st_));
     nm_prof_mark(NM_PF_CONVK, LV().st_);
-    k_nm_conv_p<<<(D + 255) / 256, 256, 0, LV().st_>>>(GV(il, 0), qkv, S().convs[il].as<float>(), D, P, D, def ? 0 : 1);
+    k_nm_conv_p<<<(D + 255) / 256, 256, 0, LV().st_>>>(GV(il, 0), qkv, S().convs[il].as<float>(), D, P, D, 1);
     nm_prof_mark(NM_PF_L2N, LV().st_);
     const int n_dr = H + SR * H;
     k_nm_l2norm<<<dim3(n_dr, P), DL, 0, LV().st_>>>(qkv + oq, H, qkv + ok, DL, 1e-6f, D, D);
@@ -5869,27 +5751,16 @@ bool Nemochonk::run_gdp_pf(int il, int P) {
     nm_prof_mark(NM_PF_GATE, LV().st_);
     k_nm_gates<<<dim3(1, P), 128, 0, LV().st_>>>(pf.galpha_.as<float>(), GV(il, 3), GV(il, 4), pf.gbeta_.as<float>(), pf.gg_.as<float>(), H, SR * H,
                                                  c_.decay_min);
-    if (def) {
-        G9_CK(hipMemcpyAsync(sv, qkv, (size_t) P * D * 4, hipMemcpyDeviceToDevice, LV().st_));
-        G9_CK(hipMemcpyAsync(sv + (size_t) 2 * NM_MTP_K * D, pf.gg_.as<float>(), (size_t) P * H * 4, hipMemcpyDeviceToDevice, LV().st_));
-        G9_CK(hipMemcpyAsync(sv + (size_t) 2 * NM_MTP_K * D + (size_t) NM_MTP_K * H, pf.gbeta_.as<float>(), (size_t) P * SR * H * 4,
-                             hipMemcpyDeviceToDevice, LV().st_));
-    }
     nm_prof_mark(NM_PF_GDP, LV().st_);
     if (!nm_gdp_old() && DL == 128 && VG == 64 && SR == 3) {   // G3: Qwen4's scan_c shape (a warp a value column, LDS staged)
-        if (def)   // G20: the state stays; commit(a) replays this recurrence over the accepted prefix (k_nm_gdp_p2)
-            k_nm_gdp_p2<128, 64, 256, 8, 3, false><<<dim3(H, 8), 256, 0, LV().st_>>>(S().ssm[il].as<float>(), qkv, (int) oq, (int) ok, (int) ov,
-                                                                          pf.gg_.as<float>(), H, pf.gbeta_.as<float>(), SR * H, pf.gdp_.as<float>(), H,
-                                                                          P, 1.0f / sqrtf((float) DL), D, H * VG);
-        else
-            k_nm_gdp_p2<128, 64, 256, 8, 3, true><<<dim3(H, 8), 256, 0, LV().st_>>>(S().ssm[il].as<float>(), qkv, (int) oq, (int) ok, (int) ov,
+        k_nm_gdp_p2<128, 64, 256, 8, 3, true><<<dim3(H, 8), 256, 0, LV().st_>>>(S().ssm[il].as<float>(), qkv, (int) oq, (int) ok, (int) ov,
                                                                           pf.gg_.as<float>(), H, pf.gbeta_.as<float>(), SR * H, pf.gdp_.as<float>(), H,
                                                                           P, 1.0f / sqrtf((float) DL), D, H * VG);
     } else {   // 16 v-rows a block
         const int nb = 16, gy = (VG + nb - 1) / nb;
         k_nm_gdp_p<<<dim3(H, gy), nb * 4, 0, LV().st_>>>(S().ssm[il].as<float>(), qkv + oq, qkv + ok, qkv + ov, pf.gg_.as<float>(),
                                                         pf.gbeta_.as<float>(), pf.gdp_.as<float>(), H, DL, SR, 1.0f / sqrtf((float) DL), P,
-                                                        D, D, D, H, SR * H, H * VG, VG, def ? 0 : 1);
+                                                        D, D, D, H, SR * H, H * VG, VG, 1);
     }
     nm_dbg("qkv_raw", il, qkv, D);
     nm_dbg("qkv_conv_norm", il, qkv, D);
@@ -6091,10 +5962,6 @@ void Nemochonk::head_pf(int P, int r, float * all_out) {
     const int hn = c_.n_vocab / NG_;
     const DevMat & W = lm();
     const char * hr = "hc_head_read.weight", * on = "output_norm.weight";
-    if (!pf_head_) {   // the MTP verify: no logits of the last row (mtp_rows computes them); its h row is mtp_chunk_h's
-        nm_prof_mark(NM_PF_HEAD, LV().st_);
-        return;
-    }
     {   // the chunk's last token into the slot's logits_: what the sampler reads
         k_nm_read<<<dim3(1, 1), 512, 0, LV().st_>>>(pf.streams_.as<float>() + (size_t) (P - 1) * 3 * E_, Gl(hr), Gl(on), pf.xa_.as<float>(),
                                                     (nm_q8_1 *) pf.aq8_.p, E_, c_.eps);
@@ -6218,24 +6085,7 @@ void Nemochonk::prefill_rank(const int32_t * toks, int P, int pos0, int r, float
                 }
             }
         };
-        if (pf_graph_side(P)) {   // G21: the side's launches as a graph: the host's enqueue pace was the exchange's stall
-            const int si = slot_of(s, r);
-            NmGraphs & G = *dg_[si];
-            const uint64_t key = nm_pf_graph_key(si, r, P);
-            NmComm * C = S().comm;
-            const uint32_t seq0 = C ? C->seq[r] : 0;
-            const bool was = G.dg.has(key);
-            const auto tg0 = std::chrono::steady_clock::now();
-            G.dg.launch(key, LV().st_, body);
-            if (!was) G.seq_dk[key] = (C ? C->seq[r] : 0) - seq0;   // the replay's sums advance the host's count as much
-            else if (C) C->seq[r] = seq0 + G.seq_dk[key];
-            if (getenv("G9_NM_PF_GRAPH"))   // G21 trace: record / replay, the host's time, the sums the graph issued
-                fprintf(stderr, "nm pf graph: side %d rank %d P %d si %d %s %.1f ms, sums %u %s\n", s, r, P, si, was ? "replay" : "record",
-                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count(), G.seq_dk[key], "");
-            
-        } else {
-            body();
-        }
+        body();
     }
     set_live(slot_of(home_side(), r));
     head_pf(P, r, all_out);
@@ -6249,7 +6099,7 @@ void Nemochonk::prefill_rank(const int32_t * toks, int P, int pos0, int r, float
     }
 }
 
-const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits, bool mtp_prime_on, bool head_on, bool defer_state) {
+const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits, bool mtp_prime_on) {
     if (n < 1) throw std::runtime_error("nemochonk: prefill of no tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("nemochonk: context full");
     if (!idx_on_ && n_past_ + n > c_.idx_topk)
@@ -6265,16 +6115,12 @@ const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits
     // (<= 8 columns), so every dense matrix reads its weights once for those columns instead of running a 512-column
     // GEMM (which is what the prompt's chunks were sized for)
     pf_ng_ = n <= 8 ? 8 : 0;
-    pf_defer_ = defer_state && mtp_on_;   // G20: the verify's chunk leaves the recurrent state to commit(a)
-    // G21: the verify's chunk's kernels read their position off g_nm_step, so the side bodies record as graphs
-    pf_step_ = pf_defer_ && n <= NM_MTP_K && nm_graph_on() && nm_attnp() && !nm_moe_host() && !nm_pf_trace() && (!idx_on_ || n_past_ + n <= ITK_);
     const auto tp1 = std::chrono::steady_clock::now();
     const int nch = (n + pm - 1) / pm;
     for (int s = 0, ci = 0; s < n; ++ci) {
         const int P = (n - s + nch - ci - 1) / (nch - ci);   // Qwen4's balanced chunks: no tiny tail
         nm_seq_alloc();
         float * out = all_logits ? all_logits + (size_t) s * c_.n_vocab : nullptr;
-        pf_head_ = head_on || all_logits != nullptr;   // no last-token logits: the verify reads mtp_rows instead
         if (NG_ > 1) {
             std::thread w;
             werr_ = nullptr;

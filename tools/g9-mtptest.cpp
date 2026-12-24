@@ -232,66 +232,6 @@ int main(int argc, char ** argv) {
         fflush(stdout);
         return bad ? 1 : 0;
     }
-    if (getenv("G9_MTP_DEFER_TEST")) {   // G20: a deferred verify chunk + commit(a) against a plain chunk of the same a tokens
-        const int P = 4;
-        if ((int) toks.size() < P + 4) { fprintf(stderr, "defer test: need %d tokens\n", P + 4); return 1; }
-        const size_t nb = m.state_bytes();
-        std::vector<char> s0(nb), sa(nb), sb(nb);
-        int bad = 0;
-        for (int a = 1; a <= P; ++a) {
-            printf("defer commit %d: ...\n", a);
-            m.reset();
-            m.prefill(toks.data(), 3, nullptr, false);
-            G9_CK(hipStreamSynchronize(m.stream()));
-            m.state_save(s0.data());
-            const int n0 = (int) m.n_past();
-            printf("  deferred chunk\n");
-            m.prefill(toks.data() + 3, P, nullptr, false, false, true);   // state_defer: the state stays where it is
-            printf("  commit %d\n", a);
-            m.commit(a);                                                   // the accepted prefix advances it
-            G9_CK(hipStreamSynchronize(m.stream()));
-            m.state_save(sa.data());
-            const int na = (int) m.n_past();
-            printf("  reference chunk\n");
-            m.state_restore(s0.data());                                    // the reference: a plain chunk of a tokens
-            m.set_n_past(n0);
-            m.prefill(toks.data() + 3, a, nullptr, false);
-            G9_CK(hipStreamSynchronize(m.stream()));
-            m.state_save(sb.data());
-            const int nbr = (int) m.n_past();
-            const bool eq = memcmp(sa.data(), sb.data(), nb) == 0;
-            printf("defer commit %d: n_past %d vs %d (want %d), state %s\n", a, na, nbr, n0 + a, eq ? "IDENTICAL" : "DIFFERS");
-            if (!eq) {
-                for (size_t i = 0; i < nb; ++i)
-                    if (sa[i] != sb[i]) { printf("  first diff at byte %zu of %zu\n", i, nb); break; }
-                double mx = 0; int nf = 0;
-                for (size_t i = 0; i + 4 <= nb; i += 4) {
-                    float x = 0, y = 0; memcpy(&x, &sa[i], 4); memcpy(&y, &sb[i], 4);
-                    if (memcmp(&x, &y, 4) != 0) { ++nf; mx = std::max(mx, (double) fabs((double) x - (double) y)); }
-                }
-                printf("  %d floats differ, max |d| %.6g\n", nf, mx);
-                std::vector<StateRegion> rg = m.state_regions();
-                size_t o = 0; int nbad = 0;
-                for (size_t i = 0; i < rg.size(); ++i) {
-                    int nd = 0; size_t fd = 0;
-                    for (size_t k = 0; k < rg[i].bytes; ++k) if (sa[o + k] != sb[o + k]) { if (!nd) fd = k; ++nd; }
-                    if (nd && nbad++ < 12) {
-                        float x = 0, y = 0;
-                        memcpy(&x, &sa[o + (fd & ~(size_t) 3)], 4); memcpy(&y, &sb[o + (fd & ~(size_t) 3)], 4);
-                        printf("    region %zu of %zu (%zu bytes): %d differ, first at %zu: %.8g vs %.8g\n", i, rg.size(),
-                               rg[i].bytes, nd, fd, x, y);
-                    }
-                    o += rg[i].bytes;
-                }
-                printf("    %d of %zu regions differ\n", nbad, rg.size());
-            }
-            if (!eq || na != n0 + a || nbr != n0 + a) ++bad;
-            fflush(stdout);
-        }
-        printf("defer test: %s\n", bad ? "FAILED" : "PASS");
-        fflush(stdout);
-        return bad ? 1 : 0;
-    }
     if (getenv("G9_MTP_BENCH")) {   // the chunk path's cost against P, then decode and the draft's own step
         auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
@@ -353,14 +293,6 @@ int main(int argc, char ** argv) {
             t = ms(a0, std::chrono::steady_clock::now());
             printf("bench draft step (head): %.2f ms\n", t / 20);
             fflush(stdout);
-            for (int k : {1, 4, 8}) {
-                m.prefill(toks.data(), 8, nullptr, false);
-                G9_CK(hipStreamSynchronize(m.stream()));
-                a0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < 5; ++i) m.mtp_rows(k);
-                printf("bench mtp_rows %d: %.1f ms\n", k, ms(a0, std::chrono::steady_clock::now()) / 5);
-                fflush(stdout);
-            }
             void * snap = nullptr;
             G9_CK(hipHostMalloc(&snap, m.state_bytes(), hipHostMallocDefault));
             a0 = std::chrono::steady_clock::now();
@@ -394,34 +326,6 @@ int main(int argc, char ** argv) {
             }
             printf("bench enqueue P %d: host %.1f ms, whole %.1f ms\n", P, th / 3, tt / 3);
             fflush(stdout);
-            // the MTP verify's chunk as the server runs it: state_defer + commit(P) (G20/G21)
-            m.reset(); m.prefill(w.data(), P, nullptr, false, false, true); m.commit(P);
-            G9_CK(hipStreamSynchronize(m.stream()));
-            double vh = 0, vt = 0, vtail = 0, vcm = 0;
-            for (int i = 0; i < 5; ++i) {
-                m.reset();
-                const auto a0 = std::chrono::steady_clock::now();
-                m.prefill(w.data(), P, nullptr, false, false, true);
-                const auto a1 = std::chrono::steady_clock::now();
-                G9_CK(hipStreamSynchronize(m.stream()));
-                const auto a2 = std::chrono::steady_clock::now();
-                m.commit(P);
-                G9_CK(hipStreamSynchronize(m.stream()));
-                const auto a3 = std::chrono::steady_clock::now();
-                vh += ms(a0, a1); vtail += ms(a1, a2); vcm += ms(a2, a3); vt += ms(a0, a3);
-            }
-            printf("bench verify P %d (defer + commit): host %.1f ms, its GPU tail %.1f, commit %.1f, whole %.1f ms\n", P, vh / 5,
-                   vtail / 5, vcm / 5, vt / 5);
-            {   // G22: the sums' share (cycles at the card's wall clock)
-                unsigned long long st[4];
-                m.nm_sum_stats(st);
-                int khz = 0;
-                G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, 0));
-                const double us = 1e3 / (double) (khz > 0 ? khz : 100000);
-                printf("  sums: %llu kernels, wait %.1f ms, to-after-wait %.1f ms, whole kernel %.1f ms (over 5 chunks)\n", st[0],
-                       st[1] * us / 1e3, st[2] * us / 1e3, st[3] * us / 1e3);
-            }
-            fflush(stdout);
         }
         {   // the snapshot in the engine's own VRAM, and the head skip / draft vocab of the cycle
             m.reset();
@@ -429,17 +333,15 @@ int main(int argc, char ** argv) {
             G9_CK(hipStreamSynchronize(m.stream()));
             auto a0 = std::chrono::steady_clock::now();
             std::vector<int32_t> w4(4, 1000);
-            for (int hd : {1, 0}) {
-                m.reset(); m.prefill(w4.data(), 4, nullptr, false, hd != 0);
+            m.reset(); m.prefill(w4.data(), 4, nullptr, false);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            a0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 3; ++i) {
+                m.reset(); m.prefill(w4.data(), 4, nullptr, false);
                 G9_CK(hipStreamSynchronize(m.stream()));
-                a0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < 3; ++i) {
-                    m.reset(); m.prefill(w4.data(), 4, nullptr, false, hd != 0);
-                    G9_CK(hipStreamSynchronize(m.stream()));
-                }
-                printf("bench prefill P 4 (head %d): %.1f ms\n", hd, ms(a0, std::chrono::steady_clock::now()) / 3);
-                fflush(stdout);
             }
+            printf("bench prefill P 4: %.1f ms\n", ms(a0, std::chrono::steady_clock::now()) / 3);
+            fflush(stdout);
             int32_t id = 0; float val = 0;
             a0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 20; ++i) m.mtp_topk(1, &id, &val);

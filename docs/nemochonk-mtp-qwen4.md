@@ -159,6 +159,7 @@ at that row.
 | 2b = N1 (nt columns in the decode kernels) | **done**: `pass_n(toks, nt)` / `pass_impl` with `nm_nt_`, the column counts inside `k_nm_gdp_mix`, `k_nm_ffn`, the attention / indexer / head kernels and `mv`, `sum_nt` / `sum_hc_nt`, graphs keyed on nt; `G9_NM_NT=0` falls back to the per-column pass | verify 4 columns **27.6 ms** (was 46.1), rows 5.3, commit 0.6 - 0.8; rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4, and the pass **deterministic** over 3000 repeats (`G9_FWDN_TEST=1 G9_FWDN_FLAKY=3000`); server: verify+rows **28.4 ms** (enq 21.8), **78.3 tok/s** decode against 70.0 - 70.4 with `--mtp 0` |
 | 3 = N4 | **done**: `mtp(hsrc, hrow, toks, n, pos0, want_logits, embd)` (the draft layer at nt = n on the verify's own layer path), `mtp_prime` a chunk of pairs, the server's consumed pairs (`pt[]`, `np`, `G9_MTP_PAIRS=0` the chained steps) | prompt priming a chunk: a 1696-token prompt **410 tok/s** prefill (was ~307 at 0.82 ms a token: the priming was 1.4 s of its 5.5 s); the draft **6.9 -> 6.6 - 7.4 ms** a cycle (pairs **2.5 ms** for 1-4 columns, the two chained `mtp_step`s **4.2 ms** — the pairs replace one 2.1 ms step, so the draft phase is a wash at K = 3); replies byte-identical to `--mtp 0`, **1.35 - 1.87** drafts accepted a cycle (unchanged) |
 | 3b = N4b/N4c | **done**: kv-only priming (the draft's KV rows alone: no attention, no MoE), the chunk's embeddings hoisted, the two ranks one host thread; `k_nm_attn_ntc<2>` (two columns a block share their key / value rows) | priming **0.6 -> 0.05 ms a prompt token**: a 1705-token prompt 409 -> **554 tok/s** prefill (1705 tokens 4.15 -> 3.08 s; priming off 2.99 s), a 5901-token prompt **572 tok/s**; verify at 5901 keys **30.6 ms** (enq 23.0) against 29.2 at 28 keys — the KV no longer grows the verify (it was 33.7 at 1900 keys before); replies byte-identical to `--mtp 0`; `G9_FWDN_TEST=1` PASS |
+| 5 = N6 | **done**: the chunk-defer path and its graph capture, `mtp_rows` / `mtp_chunk_h` / `mtp_h_row`, `pf_head_` and prefill's `head` / `defer_state` arguments | 303 lines out (3 files); bit-identity `G9_FWDN_TEST=1` PASS (0 of 1 048 576 rows, 0 of 31.6 M state bytes), the three replies byte-identical, decode 79.4 / 81.9 / 80.0 at `--mtp 1`, prefill 510 tok/s on a 1702-token prompt |
 | 4 = N5 | **the gap rule in** (`G9_MTP_GAP=<logit lead>`, `--mtp 3` stops the chain while the last draft's top-1 leads its top-2); **the depth is the finding**: the verify's column costs ~6 ms and the marginal draft buys ~0.5 tokens, so **K = 1 wins** | short prompts (108 / 150 / 40 tokens): K=1 **79.4 / 82.0 / 79.8**, K=2 79.6 / 76.5 / 78.7, K=3 75.7 / 73.1 / 63.2 (plain decode 67.3 - 70.4); 1705-token prompt + 200 tokens: K=1 **62.9** against 54 - 57 at K=3; replies byte-identical at every depth |
 
 The server's cycle with 2b (K = 3, `G9_MTP_TRACE=1`, 5-board split): draft 6.9 ms (3 steps), verify + rows
@@ -452,6 +453,22 @@ accept-per-draft telemetry says it pays.
 `mtp_chunk_h`, `mtp_read_h` (the pairs read the h rows off `h_n(i)`), the server's `snap_` field (already gone) and
 the rerun branch, `pf_ng_ = 8` for the verify (the chunk path is back to prompt chunks only — `n <= 8` still takes
 the matvec path there, that is fine for a prompt tail).
+
+**N6 as built** (removals, no behaviour change):
+
+- **`Nemochonk::prefill` lost its `head` and `defer_state` arguments** (and `pf_head_`, `pf_defer_`, `pf_step_`): the
+  verify has been `forward_n` since 2a, so nothing ever passed `head = false` or `defer_state = true`.
+- **The chunk-defer path** (G20): `NmSlot::gsv` (its `NM_MTP_K x (2D + H + SR*H)` buffer a GDP layer a card),
+  `commit(a)`'s second branch (the one that replayed a deferred chunk from saved rows, now a throw: `commit` needs a
+  `forward_n` pass), `k_nm_conv_p`'s `wst` argument use, `k_nm_gdp_p2<..., false>`, `run_gdp_pf`'s `def` / `sv`
+  saves, `k_nm_idx_kln<true>`'s prefill call, `k_nm_kv_store_p<true>`, `k_nm_attn_p<true>`.
+- **The verify's old row path**: `mtp_rows`, `mtp_chunk_h`, `mtp_h_row` (`logits_rows` and its `lrows_` stay: a
+  grammar / logprobs sampler still takes the whole rows; `mtp_read_h` stays — `mtp_prime` reads the chunk's h rows),
+  and the bench blocks in `g9-mtptest` that timed them (`G9_MTP_DEFER_TEST`, the defer + commit bench, `mtp_rows`).
+- **The G21 prefill graph capture**: `pf_graph_side`, `nm_pf_graph_key`, and the record/replay wrapper in
+  `prefill_rank` (it only ever captured the verify chunk's side bodies, which no longer go through `prefill`).
+- Checked: all targets build; `G9_FWDN_TEST=1` PASS; the three greedy replies byte-identical to `--mtp 0`; decode
+  79.4 / 81.9 / 80.0 at `--mtp 1`; a 1702-token prompt 510 tok/s prefill (kv-only priming intact).
 
 ## 5. Order of work, and what each step is worth
 

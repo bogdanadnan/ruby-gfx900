@@ -897,11 +897,11 @@ embeddings are copied once, and the two ranks run on one host thread).
    1705-token prompt (K = 3: 73 / 64 and 54 - 57). The gap rule is in (`G9_MTP_GAP=<logit lead>`). The `mtp_ranks`
    spawns (4.3 #2) were measured and are *not* the cost: one host thread left the chained steps at 4.3 - 5.4 ms for
    2 — a step is its head (1.1 ms) + the layer.
-4. **N6 removals**: the chunk-defer path (G20's `prefill(..., defer_state)`, `NmSlot::gsv`,
+4. **N6 removals — DONE**: the chunk-defer path (G20's `prefill(..., defer_state)`, `NmSlot::gsv`,
    `k_nm_gdp_p2<..., WST=false>`, `commit`'s chunk branch, the G21 prefill graphs `pf_step_`/`nm_pf_graph_key`/
-   `pf_graph_side`, `G9_MTP_DEFER_TEST`), `mtp_rows`, `pf_head_`, `mtp_chunk_h`, `mtp_read_h`. `G9_MTP_DEFER_TEST`
-   only passes for a = 3, 4 (the test compares a P=4 chunk's commit with a plain a-token chunk; since G22 the pair
-   sums cross in fp16 only above 2048 floats a rank) — dead code, goes with N6.
+   `pf_graph_side`, `G9_MTP_DEFER_TEST`), `mtp_rows`, `mtp_chunk_h`, `mtp_h_row`, `pf_head_` and prefill's `head`
+   argument: 303 lines out, `G9_FWDN_TEST=1` PASS, the replies unchanged. `mtp_read_h` and `logits_rows`/`lrows_`
+   stay (priming reads the chunk's h rows; a grammar / logprobs sampler takes the whole rows).
 5. **4.3 #10**: a rebalanced split, after the MTP pays off.
 
 ### Running it
