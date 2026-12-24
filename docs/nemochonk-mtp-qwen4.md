@@ -331,7 +331,22 @@ matmul's column halves lands in a separate kernel); the decode path's `k_nm_ffn`
 (a few KB a layer) inside its fused kernel — and that is why decode is 11 ms with the same 40 layers. **N1 is not
 just the numerics fix, it is the sums fix.**
 
-### 4.2 Flags found on the way (each is a small item, to follow while the big ones are done)
+### 4.2 The rig's slow board (found while measuring the verify)
+
+The per-layer `G9_NM_PF_TRACE` of a chunk is flat across the sides except **the board of cards 10, 11**: at P = 4 its
+8 layers take 45.8 ms where the other five boards' layers take 9 – 14 ms (3x a layer); at P = 128, 132.5 against
+61 – 82 ms (1.5x). It follows the *cards* and not the side: with `G9_SPLIT` swapping cards 10,11 into the middle
+(side 4), that side is the slow one (35.8 ms at P=4) and the new home side is fast (12.2 ms). Temps are equal
+(28 – 48 C), every link is x16 Gen3, so it looks like the two devices' launch / doorbell latency rather than
+bandwidth (the gap is 3x on small launches, 1.5x on big ones).
+
+What it costs: the trunk's layers on that board are ~31 ms of a P=4 verify chunk (45.8 vs the ~14.2 those layers
+would take on a fast board). The natural fix is a rebalanced `G9_SPLIT` (the board gets the cheap recurrent layers),
+but the first attempt (`10,11;2,3;4,5;6,7;8,9;0,1:3,12,21,30,39`) died with `HSA_STATUS_ERROR_MEMORY_FAULT` at the
+first chunk: some buffer or index assumes the home side's layer count, or the cut shape, so the split needs its
+own look. Worth doing: it moves both the MTP verify and plain decode.
+
+### 4.3 Flags found on the way (each is a small item, to follow while the big ones are done)
 
 1. **`mtp_rows` re-reads the h rows.** `mtp_rows(k)` starts with `mtp_chunk_h(k)` -> `mtp_read_h(k)`: a `k_nm_read`
    over the chunk's streams (the same rows `head_pf` would have read). After the accept, `mtp_chunk_h(j + 1)` reads

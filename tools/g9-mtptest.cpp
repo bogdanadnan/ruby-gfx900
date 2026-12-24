@@ -181,18 +181,21 @@ int main(int argc, char ** argv) {
             // the MTP verify's chunk as the server runs it: state_defer + commit(P) (G20/G21)
             m.reset(); m.prefill(w.data(), P, nullptr, false, false, true); m.commit(P);
             G9_CK(hipStreamSynchronize(m.stream()));
-            double vh = 0, vt = 0;
+            double vh = 0, vt = 0, vtail = 0, vcm = 0;
             for (int i = 0; i < 5; ++i) {
                 m.reset();
                 const auto a0 = std::chrono::steady_clock::now();
                 m.prefill(w.data(), P, nullptr, false, false, true);
                 const auto a1 = std::chrono::steady_clock::now();
-                m.commit(P);
                 G9_CK(hipStreamSynchronize(m.stream()));
                 const auto a2 = std::chrono::steady_clock::now();
-                vh += ms(a0, a1); vt += ms(a0, a2);
+                m.commit(P);
+                G9_CK(hipStreamSynchronize(m.stream()));
+                const auto a3 = std::chrono::steady_clock::now();
+                vh += ms(a0, a1); vtail += ms(a1, a2); vcm += ms(a2, a3); vt += ms(a0, a3);
             }
-            printf("bench verify P %d (defer + commit): host %.1f ms, whole %.1f ms\n", P, vh / 5, vt / 5);
+            printf("bench verify P %d (defer + commit): host %.1f ms, its GPU tail %.1f, commit %.1f, whole %.1f ms\n", P, vh / 5,
+                   vtail / 5, vcm / 5, vt / 5);
             {   // G22: the sums' share (cycles at the card's wall clock)
                 unsigned long long st[3];
                 m.nm_sum_stats(st);
