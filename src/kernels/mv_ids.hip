@@ -31,15 +31,15 @@ __global__ void __launch_bounds__(512) k_mv_q8_ids2(const uint8_t * __restrict__
     mv_q8_body<T, 1>((b ? Wb : Wa) + (size_t) ids[z] * mat_bytes, y + z * yz, 0, (b ? ob : oa) + z * oz, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
-template <ggml_type T>
+template <ggml_type T, int NT>
 __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAST_WPE))) k_mv_fast_pair(const uint8_t * __restrict__ W0,
         const uint8_t * __restrict__ W1, const block_q8_1 * __restrict__ y0, const block_q8_1 * __restrict__ y1, float * __restrict__ o0,
-        float * __restrict__ o1, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes) {
+        float * __restrict__ o1, int N, int nsb_full, int rem, int W_tail, size_t rg_bytes, int64_t ys, int64_t os) {
     const bool b = blockIdx.z != 0;
-    mv_fast_body<T, 1, 0>(b ? W1 : W0, b ? y1 : y0, 0, b ? o1 : o0, 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
+    mv_fast_body<T, NT, 0>(b ? W1 : W0, b ? y1 : y0, NT > 1 ? ys : 0, b ? o1 : o0, NT > 1 ? os : 0, N, nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
-struct QuadArgs { const uint8_t * W[4]; const block_q8_1 * y[4]; float * o[4]; int N[4]; int nrg[4]; F32Jobs f; int64_t ys[4]; };
+struct QuadArgs { const uint8_t * W[4]; const block_q8_1 * y[4]; float * o[4]; int N[4]; int nrg[4]; F32Jobs f; int64_t ys[4], os[4]; };
 // z >= 4: the fp32 jobs, RB = blockDim / 256 rows a block; each row's 256 threads sum as k_mv_f32_multi (thread t:
 // k = t, t + 256, .. in 9-stride batches, one FMA chain; then the wave sums, then the 4 waves in order)
 __device__ __forceinline__ void quad_f32(const F32Jobs & f, int z) {
@@ -80,11 +80,12 @@ __global__ void __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(G9_FAS
     const int z = blockIdx.z;
     if (z >= 4) { quad_f32(a.f, z); return; }
     if ((int) blockIdx.x >= a.nrg[z]) return;   // the whole block: past this matrix's row groups
-    mv_fast_body<T, NT, 0>(a.W[z], a.y[z], NT > 1 ? a.ys[z] : 0, a.o[z], NT > 1 ? a.N[z] : 0, a.N[z], nsb_full, rem, W_tail, rg_bytes, 0);
+    mv_fast_body<T, NT, 0>(a.W[z], a.y[z], NT > 1 ? a.ys[z] : 0, a.o[z], NT > 1 ? a.os[z] : 0, a.N[z], nsb_full, rem, W_tail, rg_bytes, 0);
 }
 
 template <ggml_type T>
-static bool launch_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt) {
+static bool launch_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt,
+                        const int64_t * os) {
     if constexpr (Fast<T>::ok) {
         if (nt < 1 || nt > 8) return false;
         QuadArgs a{};
@@ -95,6 +96,7 @@ static bool launch_quad(const DevMat * const W[4], const void * const y[4], floa
             if (waves_for(W[i]->L) != S) return false;
             a.W[i] = W[i]->mat(0); a.y[i] = (const block_q8_1 *) y[i]; a.o[i] = o[i]; a.N[i] = (int) W[i]->L.N; a.nrg[i] = (int) W[i]->L.n_rg;
             a.ys[i] = W[i]->L.K / 32;
+            a.os[i] = os ? os[i] : a.N[i];
             mx = std::max(mx, a.nrg[i]);
         }
         const V4Layout & L = W[0]->L;
@@ -124,25 +126,38 @@ static bool launch_quad(const DevMat * const W[4], const void * const y[4], floa
 }
 
 template <ggml_type T>
-static bool launch_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s) {
+static bool launch_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s, int nt,
+                        int64_t ys, int64_t os) {
     if constexpr (Fast<T>::ok) {
+        if (nt < 1 || nt > 8) return false;
         const V4Layout & L = A.L;
         const int S = waves_for(L);
-        k_mv_fast_pair<T><<<dim3((unsigned) L.n_rg, 1, 2), 64 * S, S * 64 * sizeof(float), s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya,
-            (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes);
+        const dim3 g((unsigned) L.n_rg, 1, 2);
+        const size_t sm = (size_t) nt * S * 64 * sizeof(float);
+        switch (nt) {
+            case 1: k_mv_fast_pair<T, 1><<<g, 64 * S, sm, s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya, (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ys, os); break;
+            case 2: k_mv_fast_pair<T, 2><<<g, 64 * S, sm, s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya, (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ys, os); break;
+            case 3: k_mv_fast_pair<T, 3><<<g, 64 * S, sm, s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya, (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ys, os); break;
+            case 4: k_mv_fast_pair<T, 4><<<g, 64 * S, sm, s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya, (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ys, os); break;
+            case 5: k_mv_fast_pair<T, 5><<<g, 64 * S, sm, s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya, (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ys, os); break;
+            case 6: k_mv_fast_pair<T, 6><<<g, 64 * S, sm, s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya, (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ys, os); break;
+            case 7: k_mv_fast_pair<T, 7><<<g, 64 * S, sm, s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya, (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ys, os); break;
+            default: k_mv_fast_pair<T, 8><<<g, 64 * S, sm, s>>>(A.mat(0), B.mat(0), (const block_q8_1 *) ya, (const block_q8_1 *) yb, oa, ob, (int) L.N, (int) L.nsb_full, L.rem, L.W_tail, L.rg_bytes, ys, os); break;
+        }
         return true;
     }
     return false;
 }
 
-bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s) {
+bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B, const void * yb, float * ob, hipStream_t s, int nt, int64_t ys,
+                int64_t os) {
     static const bool off = getenv("G9_PAIR") && atoi(getenv("G9_PAIR")) == 0;
     if (off || g_generic || !A.quant() || !B.quant() || A.L.row || B.L.row) return false;
     const V4Layout & a = A.L, & b = B.L;
     if (a.type != b.type || a.K != b.K || a.N != b.N || a.n_rg != b.n_rg || a.nsb_full != b.nsb_full || a.rem != b.rem ||
         a.W_tail != b.W_tail || a.rg_bytes != b.rg_bytes) return false;
     switch (a.type) {
-#define C(T) case T: return launch_pair<T>(A, ya, oa, B, yb, ob, s);
+#define C(T) case T: return launch_pair<T>(A, ya, oa, B, yb, ob, s, nt, ys, os);
         C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
         C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
         C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)
@@ -152,7 +167,8 @@ bool mv_q8_pair(const DevMat & A, const void * ya, float * oa, const DevMat & B,
     }
 }
 
-bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt) {
+bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * const o[4], hipStream_t s, const F32Jobs * f, int nt,
+                const int64_t * os) {
     static const bool off = getenv("G9_PAIR") && atoi(getenv("G9_PAIR")) == 0;
     if (off || g_generic) return false;
     const V4Layout & a = W[0]->L;
@@ -163,7 +179,7 @@ bool mv_q8_quad(const DevMat * const W[4], const void * const y[4], float * cons
             return false;
     }
     switch (a.type) {
-#define C(T) case T: return launch_quad<T>(W, y, o, s, f, nt);
+#define C(T) case T: return launch_quad<T>(W, y, o, s, f, nt, os);
         C(GGML_TYPE_Q4_0) C(GGML_TYPE_Q4_1) C(GGML_TYPE_Q5_0) C(GGML_TYPE_Q5_1) C(GGML_TYPE_Q8_0) C(GGML_TYPE_Q1_0) C(GGML_TYPE_Q2_0)
         C(GGML_TYPE_MXFP4) C(GGML_TYPE_NVFP4) C(GGML_TYPE_Q2_K) C(GGML_TYPE_Q3_K) C(GGML_TYPE_Q4_K) C(GGML_TYPE_Q5_K) C(GGML_TYPE_Q6_K)
         C(GGML_TYPE_IQ2_XXS) C(GGML_TYPE_IQ2_XS) C(GGML_TYPE_IQ2_S) C(GGML_TYPE_IQ3_XXS) C(GGML_TYPE_IQ3_S) C(GGML_TYPE_IQ1_S)

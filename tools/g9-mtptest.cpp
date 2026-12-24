@@ -78,6 +78,11 @@ int main(int argc, char ** argv) {
         };
         m.reset();
         m.prefill(toks.data(), 3, nullptr, false);
+        if (const char * w = getenv("G9_FWDN_WARM")) {   // advance the state so the verify runs at a longer context
+            const int nw = atoi(w);
+            for (int i = 0; i < nw; ++i) m.decode(toks[3 + (i % P)]);
+            m.set_n_past(3 + nw);
+        }
         sync();
         m.state_save(s0.data());
         memcpy(sref[0].data(), s0.data(), nb);
@@ -127,6 +132,85 @@ int main(int argc, char ** argv) {
             if (nd) { perreg(sa, sref[a], "state"); ++bad; }
             if (np != 3 + a) ++bad;
             fflush(stdout);
+        }
+        if (const char * sf = getenv("G9_FWDN_FLAKY")) {   // two runs of the same verify against each other: a race shows up
+            const int reps = atoi(sf);
+            std::vector<char> sb(nb);
+            int nbad = 0;
+            m.state_restore(s0.data());
+            m.set_n_past(3);
+            m.forward_n(toks.data() + 3, P);
+            sync();
+            m.state_save(sb.data());
+            for (int it = 0; it < reps && nbad < 4; ++it) {
+                m.state_restore(s0.data());
+                m.set_n_past(3);
+                m.forward_n(toks.data() + 3, P);
+                sync();
+                m.state_save(sa.data());
+                int nd = 0;
+                size_t fd = 0;
+                for (size_t i = 0; i < nb; ++i) if (sa[i] != sb[i]) { if (!nd) fd = i; ++nd; }
+                if (nd) {
+                    printf("fwdn flaky it %d: %d of %zu differ, first at %zu\n", it, nd, nb, fd);
+                    ++nbad; ++bad;
+                } else memcpy(sb.data(), sa.data(), nb);
+            }
+            printf("fwdn flaky: %d of %d differ\n", nbad, reps);
+            fflush(stdout);
+        }
+        if (const char * sr = getenv("G9_FWDN_STRESS")) {   // repeat verify + commit(a) looking for nondeterminism
+            const int reps = atoi(sr);
+            int nbad = 0;
+            for (int it = 0; it < reps && nbad < 4; ++it) {
+                const int a = 1 + (it % P);
+                m.state_restore(s0.data());
+                m.set_n_past(3);
+                m.forward_n(toks.data() + 3, P);
+                sync();
+                {   // the pass's own state (the nt columns) against P decodes, before commit restores it
+                    m.state_save(sa.data());
+                    int nd = 0;
+                    for (size_t i = 0; i < nb; ++i) if (sa[i] != sref[P][i]) ++nd;
+                    if (nd) {
+                        printf("fwdn stress it %d a %d: PASS state %d of %zu differ\n", it, a, nd, nb);
+                        perreg(sa, sref[P], "pass");
+                        ++nbad; ++bad;
+                    }
+                }
+                m.commit(a);
+                sync();
+                m.state_save(sa.data());
+                int nd = 0;
+                for (size_t i = 0; i < nb; ++i) if (sa[i] != sref[a][i]) ++nd;
+                if (nd) {
+                    printf("fwdn stress it %d a %d: state %d of %zu differ\n", it, a, nd, nb);
+                    perreg(sa, sref[a], "state");
+                    ++nbad; ++bad;
+                }
+            }
+            printf("fwdn stress: %d of %d bad\n", nbad, reps);
+            fflush(stdout);
+        }
+        if (getenv("G9_FWDN_CHAIN")) {   // verify chunks one after the other, each committed by one token
+            m.state_restore(s0.data());
+            m.set_n_past(3);
+            for (int c = 0; c < P; ++c) {
+                m.forward_n(toks.data() + 3 + c, 2);
+                sync();
+                const float * rows = m.logits_rows(2);
+                int nd = 0;
+                for (int i = 0; i < V; ++i) if (memcmp(&ref[(size_t) c * V + i], &rows[i], 4) != 0) ++nd;
+                printf("fwdn chain cycle %d: row0 %d of %d differ\n", c, nd, V);
+                if (nd) ++bad;
+                m.commit(1);
+                sync();
+            }
+            m.state_save(sa.data());
+            int nd = 0;
+            for (size_t i = 0; i < nb; ++i) if (sa[i] != sref[P][i]) ++nd;
+            printf("fwdn chain: state %d of %zu differ\n", nd, nb);
+            if (nd) ++bad;
         }
         printf("fwdn test: %s\n", bad ? "FAILED" : "PASS");
         fflush(stdout);

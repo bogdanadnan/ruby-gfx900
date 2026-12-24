@@ -695,6 +695,82 @@ __global__ void __launch_bounds__(256) k_nm_attn(const float * __restrict__ q, c
     }
 }
 
+// N1: the nt columns' KV rows (a block a column), all stored before any column's attention reads them
+__global__ void k_nm_kv_store_m(const float * __restrict__ kd, const float * __restrict__ vd, __half * __restrict__ kc,
+                                __half * __restrict__ vc, int HD, int ks, int vs) {
+    __shared__ int sh[1];
+    const int c = blockIdx.x, p = nm_step_1(g_nm_step.pos, sh) + c;
+    const float * k = kd + (size_t) c * ks, * v = vd + (size_t) c * vs;
+    for (int d = threadIdx.x; d < HD; d += blockDim.x) {
+        kc[(size_t) p * HD + d] = __float2half(k[d]);
+        vc[(size_t) p * HD + d] = __float2half(v[d]);
+    }
+}
+
+// N1: k_nm_attn for nt columns at once: blockIdx.y the column (position the step's + c; q / out / q8 rows c strides
+// apart), the cache rows already stored (k_nm_kv_store_m for the dense rows, k_nm_kv_store1 / _m for the selection's)
+__global__ void __launch_bounds__(256) k_nm_attn_nt(const float * __restrict__ q, const __half * __restrict__ kc,
+        const __half * __restrict__ vc, float * __restrict__ out, nm_q8_1 * __restrict__ outq, int HD, float scale,
+        int64_t qs, int64_t os, int64_t oqs) {
+    __shared__ float sm[8], sl[8], sa[8][256], so[256];
+    __shared__ int sh_step[1];
+    const int c = blockIdx.y;
+    const int p = nm_step_1(g_nm_step.pos, sh_step) + c;
+    const int h = blockIdx.x, t = threadIdx.x, w = t >> 5, lane = t & 31;
+    const float * qp = q + (size_t) c * qs;
+    float * op = out + (size_t) c * os;
+    nm_q8_1 * oq = outq + (size_t) c * oqs;
+    float qv[8], acc[8];
+    for (int j = 0; j < 8; ++j) { qv[j] = qp[(size_t) h * HD + lane * 8 + j]; acc[j] = 0.0f; }
+    float m = -INFINITY, l = 0.0f;
+    for (int pk = w; pk <= p; pk += 8) {
+        union { uint4 u; __half2 h2[4]; } kk, vv;
+        kk.u = *(const uint4 *) (kc + (size_t) pk * HD + lane * 8);
+        float sp = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(kk.h2[j]); sp += qv[2 * j] * f.x + qv[2 * j + 1] * f.y; }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sp += __shfl_xor(sp, o, 32);
+        const float sc = sp * scale;
+        const float mn = fmaxf(m, sc);
+        const float corr = expf(m - mn), ex = expf(sc - mn);
+        vv.u = *(const uint4 *) (vc + (size_t) pk * HD + lane * 8);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = __half22float2(vv.h2[j]);
+            acc[2 * j] = acc[2 * j] * corr + ex * f.x;
+            acc[2 * j + 1] = acc[2 * j + 1] * corr + ex * f.y;
+        }
+        l = l * corr + ex;
+        m = mn;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) sa[w][lane * 8 + j] = acc[j];
+    if (lane == 0) { sm[w] = m; sl[w] = l; }
+    __syncthreads();
+    if (t < 32) {
+        float M = -INFINITY;
+        for (int u = 0; u < 8; ++u) M = fmaxf(M, sm[u]);
+        float L = 0.0f, a[8];
+        for (int j = 0; j < 8; ++j) a[j] = 0.0f;
+        for (int u = 0; u < 8; ++u) {
+            const float e = sm[u] == -INFINITY ? 0.0f : expf(sm[u] - M);
+            L += sl[u] * e;
+            for (int j = 0; j < 8; ++j) a[j] += sa[u][lane * 8 + j] * e;
+        }
+        for (int j = 0; j < 8; ++j) {
+            const float v = a[j] / L;
+            so[lane * 8 + j] = v;
+            op[(size_t) h * HD + lane * 8 + j] = v;
+        }
+        __syncwarp();
+        for (int cc = 0; cc < 8; ++cc) {   // the head's 8 q8_1 blocks, a lane a value
+            const int i = cc * 32 + t;
+            nm_q8_store(so[i], (int64_t) h * HD + i, oq);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- lightning indexer (context past idx_topk)
 // llama.cpp's NemoChonk indexer (src/models/nemochonk.cpp build_indexer_mask, ggml_lightning_indexer): per attention
 // layer k_i = LayerNorm(W_k x_i) is cached a token a row (f16); a query at position p attends to the top idx_topk of
@@ -797,6 +873,45 @@ __global__ void __launch_bounds__(256) k_nm_idx_score1(const float * __restrict_
     sc[i] = s;
 }
 
+// N1: k_nm_idx_score1 for nt columns: blockIdx.y the column c (its query / weights rows c strides apart, sc row c at
+// ldsc, its keys 0 .. pos + c); grid (ceil((n_ctx + 1) / 256), nt)
+__global__ void __launch_bounds__(256) k_nm_idx_score1_m(const float * __restrict__ qv, const float * __restrict__ wv,
+        const __half * __restrict__ kc, float * __restrict__ sc, int ldsc, int qs, int ws) {
+    __shared__ float lq[NM_IH * NM_ID];
+    __shared__ int sh[1];
+    const int c = blockIdx.y;
+    const float * qc = qv + (size_t) c * qs, * wc = wv + (size_t) c * ws;
+    for (int i = threadIdx.x; i < NM_IH * NM_ID; i += 256) lq[i] = qc[i];
+    const int n = nm_step_1(g_nm_step.pos, sh) + c + 1;
+    __syncthreads();
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n) return;
+    const __half * kr = kc + (size_t) i * NM_ID;
+    float acc[NM_IH];
+#pragma unroll
+    for (int h = 0; h < NM_IH; ++h) acc[h] = 0.0f;
+#pragma unroll
+    for (int d = 0; d < NM_ID; d += 8) {
+        const uint4 kv = *(const uint4 *) (kr + d);
+        const __half2 * h2 = (const __half2 *) &kv;
+        float kf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { const float2 f = __half22float2(h2[j]); kf[2 * j] = f.x; kf[2 * j + 1] = f.y; }
+#pragma unroll
+        for (int h = 0; h < NM_IH; ++h) {
+            const float4 qa = *(const float4 *) (lq + h * NM_ID + d), qb = *(const float4 *) (lq + h * NM_ID + d + 4);
+            acc[h] = fmaf(qa.x, kf[0], acc[h]); acc[h] = fmaf(qa.y, kf[1], acc[h]);
+            acc[h] = fmaf(qa.z, kf[2], acc[h]); acc[h] = fmaf(qa.w, kf[3], acc[h]);
+            acc[h] = fmaf(qb.x, kf[4], acc[h]); acc[h] = fmaf(qb.y, kf[5], acc[h]);
+            acc[h] = fmaf(qb.z, kf[6], acc[h]); acc[h] = fmaf(qb.w, kf[7], acc[h]);
+        }
+    }
+    float s = 0.0f;
+#pragma unroll
+    for (int h = 0; h < NM_IH; ++h) s += wc[h] * fmaxf(acc[h], 0.0f);
+    sc[(size_t) c * ldsc + i] = s;
+}
+
 // scores of nq queries (positions qbase .. qbase + nq - 1) against keys 0 .. nk - 1: sc[q][i] (ldsc a row) is
 // sum_h w[q][h] relu(qv[q][h] . k_i) for i <= qbase + q, -INFINITY past it. Grid (ceil(nk / 64), ceil(nq / 32)),
 // 256 threads: a thread 2 queries x 4 keys, NM_ID dims in 4 stages through LDS (q 16 KB, k 4 KB).
@@ -884,25 +999,11 @@ static __device__ __forceinline__ int nm_idx_scan(bool f, int * wsum, int * tot)
     return off + below;
 }
 
-// the ITK largest scores of a query (blockIdx.x = query, 1024 threads): the ITK-th largest by a 3-pass radix select
-// on nm_idx_key, then the picks in key order: every score above it and the highest-id ties. out[0 .. ITK-1]: the
-// key ids ascending; out[ITK]: the count. nk = 0: the step's position + 1, qbase = the position (a recorded graph)
-template <bool STEP>
-__global__ void __launch_bounds__(1024) k_nm_idx_topk(const float * __restrict__ sc, int64_t ldsc, int * __restrict__ sel,
-                                                      int ldsel, int ITK, int nq, int nk, int qbase) {
-    __shared__ int hist[2048], wsum[16], sh_d, sh_above;
-    const int q = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
-    int nv, pos;
-    if (STEP) {
-        __shared__ int sh[1];
-        pos = nm_step_1(g_nm_step.pos, sh);
-        nv = pos + 1;
-    } else {
-        pos = qbase + q;
-        nv = min(pos + 1, nk);
-    }
-    const float * row = sc + (size_t) q * ldsc;
-    int * out = sel + (size_t) q * ldsel;
+// the top ITK of a score row (1024 threads): a 3-pass radix select on nm_idx_key, then the picks in key order: every
+// score above it and the highest-id ties. out[0 .. ITK-1]: the key ids ascending; out[ITK]: the count
+static __device__ __forceinline__ void nm_idx_topk_body(const float * __restrict__ row, int * __restrict__ out, int ITK, int nv,
+                                                       int * hist, int * wsum, int & sh_d, int & sh_above) {
+    const int t = threadIdx.x, lane = t & 63, w = t >> 6;
     if (nv <= ITK) {
         for (int j = t; j < nv; j += 1024) out[j] = j;
         if (t == 0) out[ITK] = nv;
@@ -957,6 +1058,34 @@ __global__ void __launch_bounds__(1024) k_nm_idx_topk(const float * __restrict__
         base += ttk; ebase += teq;
     }
     if (t == 0) out[ITK] = ITK;
+}
+
+// the ITK largest scores of a query (blockIdx.x = query, 1024 threads). nk = 0: the step's position + 1, qbase = the
+// position (a recorded graph)
+template <bool STEP>
+__global__ void __launch_bounds__(1024) k_nm_idx_topk(const float * __restrict__ sc, int64_t ldsc, int * __restrict__ sel,
+                                                      int ldsel, int ITK, int nq, int nk, int qbase) {
+    __shared__ int hist[2048], wsum[16], sh_d, sh_above;
+    const int q = blockIdx.x;
+    int nv, pos;
+    if (STEP) {
+        __shared__ int sh[1];
+        pos = nm_step_1(g_nm_step.pos, sh);
+        nv = pos + 1;
+    } else {
+        pos = qbase + q;
+        nv = min(pos + 1, nk);
+    }
+    nm_idx_topk_body(sc + (size_t) q * ldsc, sel + (size_t) q * ldsel, ITK, nv, hist, wsum, sh_d, sh_above);
+}
+
+// N1: k_nm_idx_topk<true> for nt columns: blockIdx.x the column c (its keys 0 .. pos + c)
+__global__ void __launch_bounds__(1024) k_nm_idx_topk_m(const float * __restrict__ sc, int64_t ldsc, int * __restrict__ sel, int ldsel,
+                                                       int ITK) {
+    __shared__ int hist[2048], wsum[16], sh_d, sh_above, sh[1];
+    const int q = blockIdx.x;
+    const int nv = nm_step_1(g_nm_step.pos, sh) + q + 1;
+    nm_idx_topk_body(sc + (size_t) q * ldsc, sel + (size_t) q * ldsel, ITK, nv, hist, wsum, sh_d, sh_above);
 }
 
 // a decode token's k / v into the cache (the selected attention reads them from there)
@@ -1050,16 +1179,20 @@ __global__ void __launch_bounds__(256) k_nm_attn_sel(const float * __restrict__ 
 // partial (m, l, acc) at part[(h * NS + s) * (HD + 2)] (a lane 8 of the HD = 256 dims of q and the v accumulator).
 __global__ void __launch_bounds__(256) k_nm_attn_sel_ds(const float * __restrict__ q, const __half * __restrict__ kc,
         const __half * __restrict__ vc, const int * __restrict__ sel, int nsel, int NS, float * __restrict__ part, int HD,
-        float scale) {
+        float scale, int64_t qs, int64_t lds, int64_t ps) {
     __shared__ float sm[8], sl[8], sa[8][256];
+    const int col = blockIdx.z;
     const int h = blockIdx.x, s = blockIdx.y, t = threadIdx.x, w = t >> 5, lane = t & 31;
+    const float * qc = q + (size_t) col * qs;
+    const int * selc = sel + (size_t) col * lds;
+    float * partc = part + (size_t) col * ps;
     float qv[8], acc[8];
 #pragma unroll
-    for (int j = 0; j < 8; ++j) { qv[j] = q[(size_t) h * HD + lane * 8 + j]; acc[j] = 0.0f; }
+    for (int j = 0; j < 8; ++j) { qv[j] = qc[(size_t) h * HD + lane * 8 + j]; acc[j] = 0.0f; }
     float m = -INFINITY, l = 0.0f;
     const int per = (nsel + NS - 1) / NS, c0 = s * per, c1 = min(nsel, c0 + per);
     for (int c = c0 + w; c < c1; c += 8) {
-        const size_t ro = (size_t) sel[c] * HD + lane * 8;
+        const size_t ro = (size_t) selc[c] * HD + lane * 8;
         union { uint4 u; __half2 h2[4]; } kk, vv;
         kk.u = *(const uint4 *) (kc + ro);
         vv.u = *(const uint4 *) (vc + ro);
@@ -1103,17 +1236,21 @@ __global__ void __launch_bounds__(256) k_nm_attn_sel_ds(const float * __restrict
         L += sl[u] * e;
         A += sa[u][t] * e;
     }
-    float * p = part + (size_t) (h * NS + s) * (HD + 2);
+    float * p = partc + (size_t) (h * NS + s) * (HD + 2);
     p[t + 2] = A;
     if (t == 0) { p[0] = M; p[1] = L; }
 }
 
 // merges a head's NS partials into its output and its q8_1: out = sum_s acc_s e^{m_s - M} / sum_s l_s e^{m_s - M}
+// N1: grid (HQR_, nt): blockIdx.y the column (part / out / outq rows c strides apart)
 __global__ void __launch_bounds__(256) k_nm_attn_sel_dm(const float * __restrict__ part, int NS, float * __restrict__ out,
-        nm_q8_1 * __restrict__ outq, int HD) {
+        nm_q8_1 * __restrict__ outq, int HD, int64_t os, int64_t ps, int64_t oqs) {
     __shared__ float so[256];
+    const int col = blockIdx.y;
     const int h = blockIdx.x, t = threadIdx.x;
-    const float * p = part + (size_t) h * NS * (HD + 2);
+    const float * p = part + (size_t) col * ps + (size_t) h * NS * (HD + 2);
+    float * oc = out + (size_t) col * os;
+    nm_q8_1 * oq = outq + (size_t) col * oqs;
     float M = -INFINITY;
     for (int s = 0; s < NS; ++s) M = fmaxf(M, p[(size_t) s * (HD + 2)]);
     float A = 0.0f, L = 0.0f;
@@ -1126,11 +1263,11 @@ __global__ void __launch_bounds__(256) k_nm_attn_sel_dm(const float * __restrict
     }
     const float v = A / L;
     so[t] = v;
-    out[(size_t) h * HD + t] = v;
+    oc[(size_t) h * HD + t] = v;
     __syncthreads();
     if (t < 32) {
 #pragma unroll
-        for (int c = 0; c < 8; ++c) { const int i = c * 32 + t; nm_q8_store(so[i], (int64_t) h * HD + i, outq); }
+        for (int c = 0; c < 8; ++c) { const int i = c * 32 + t; nm_q8_store(so[i], (int64_t) h * HD + i, oq); }
     }
 }
 
@@ -1578,7 +1715,8 @@ template <bool HH>
 __global__ void __launch_bounds__(256) k_nm_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
         int n, int * f_mine, const int * f_other, DInt seqd, int * err, unsigned long long limit,
         float * __restrict__ st = nullptr, const float * __restrict__ mix = nullptr, const float * __restrict__ wr = nullptr, int E = 0,
-        const float * __restrict__ part = nullptr, int ks = 1) {   // part: ks split-K partials of n floats, ks = 1: read x
+        const float * __restrict__ part = nullptr, int ks = 1, int ncol = 1) {   // part: ks split-K partials of n floats, ks = 1: read x;
+                                                                                  // st: ncol columns of E floats (streams [ncol][3][E])
     __shared__ int sh_step[1];
     const int seq = seqd.get(nm_step_1(g_nm_step.seq, sh_step));
     const int sl = seq & 1;
@@ -1632,17 +1770,23 @@ __global__ void __launch_bounds__(256) k_nm_ts_sum(float * __restrict__ x, float
     if (st) {   // the hyper-connection write folded in (the pair's sum of the mixer's output is its update vector)
         const float m0 = mix[0], m1 = mix[1], m2 = mix[2], m3 = mix[3], m4 = mix[4], m5 = mix[5], m6 = mix[6], m7 = mix[7], m8 = mix[8];
         const float w0 = wr[0], w1 = wr[1], w2 = wr[2];
-        float4 * s0 = (float4 *) st, * s1 = (float4 *) (st + E), * s2 = (float4 *) (st + 2 * E);
+        // the same flat partition as the exchange above: a thread reads only what the peer's block of its index wrote (the
+        // flag it waited for); a column-major loop would read peer data written by the other blocks
+        const int c4 = E / 4;   // float4s a column (E: the update's length a column; ncol: the columns)
         for (int i = gt; i < n4; i += gn) {
-            const float4 a = ((const float4 *) x)[i], b = ((const float4 *) other)[i];
+            const int c = i / c4, j = i % c4;
+            float4 * s0 = (float4 *) (st + (size_t) c * 3 * E), * s1 = s0 + c4, * s2 = s1 + c4;
+            float4 * xc = (float4 *) (x + (size_t) c * E);
+            const float4 * oc = (const float4 *) (other + (size_t) c * E);
+            const float4 a = xc[j], b = oc[j];
             const float4 u = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
-            ((float4 *) x)[i] = u;
-            const float4 p0 = s0[i], p1 = s1[i], p2 = s2[i];
-            s0[i] = make_float4(m0 * p0.x + m1 * p1.x + m2 * p2.x + w0 * u.x, m0 * p0.y + m1 * p1.y + m2 * p2.y + w0 * u.y,
+            xc[j] = u;
+            const float4 p0 = s0[j], p1 = s1[j], p2 = s2[j];
+            s0[j] = make_float4(m0 * p0.x + m1 * p1.x + m2 * p2.x + w0 * u.x, m0 * p0.y + m1 * p1.y + m2 * p2.y + w0 * u.y,
                                 m0 * p0.z + m1 * p1.z + m2 * p2.z + w0 * u.z, m0 * p0.w + m1 * p1.w + m2 * p2.w + w0 * u.w);
-            s1[i] = make_float4(m3 * p0.x + m4 * p1.x + m5 * p2.x + w1 * u.x, m3 * p0.y + m4 * p1.y + m5 * p2.y + w1 * u.y,
+            s1[j] = make_float4(m3 * p0.x + m4 * p1.x + m5 * p2.x + w1 * u.x, m3 * p0.y + m4 * p1.y + m5 * p2.y + w1 * u.y,
                                 m3 * p0.z + m4 * p1.z + m5 * p2.z + w1 * u.z, m3 * p0.w + m4 * p1.w + m5 * p2.w + w1 * u.w);
-            s2[i] = make_float4(m6 * p0.x + m7 * p1.x + m8 * p2.x + w2 * u.x, m6 * p0.y + m7 * p1.y + m8 * p2.y + w2 * u.y,
+            s2[j] = make_float4(m6 * p0.x + m7 * p1.x + m8 * p2.x + w2 * u.x, m6 * p0.y + m7 * p1.y + m8 * p2.y + w2 * u.y,
                                 m6 * p0.z + m7 * p1.z + m8 * p2.z + w2 * u.z, m6 * p0.w + m7 * p1.w + m8 * p2.w + w2 * u.w);
         }
         if (kt0) { __syncthreads(); if (threadIdx.x == 0) atomicAdd(&g_nm_wsum[3], wall_clock64() - kt0); }
@@ -1673,7 +1817,7 @@ __global__ void __launch_bounds__(256) k_nm_ts_sum(float * __restrict__ x, float
 // block of the same index. Three exchanges a layer (the router/latent partials, the latent sum, the latent up + shared
 // half), each with its own buffers, flags and 2 sequence slots: a block that skips one (phase 1: the shared expert
 // blocks) still alternates its slots in the others.
-constexpr int NMX_CAP = 128;                        // floats a block exchanges (at most 2 x 64: latent up + shared down)
+constexpr int NMX_CAP = 64 * NM_MTP_K;              // floats a block exchanges: 64 x the nt columns (phase 1's row group)
 constexpr int NMX_FS = 16;                          // ints between the block flags (a cache line)
 constexpr int NMX_NB = 64;                          // most blocks of the fused kernel (a flag each)
 constexpr int NMX_KINDS = 3;                        // the exchanges a layer
@@ -1828,6 +1972,31 @@ struct NmComm {
         k_nm_ts_sum<false><<<nb, 256, 0, s>>>(x, dbuf[r][r], dbuf[r][r ^ 1], (int) n, dfl[r][r], dfl[r][r ^ 1], nm_off(q, seq_base[r]), derr[r],
                                               limit[r], st, mix, wr, E);
     }
+    // N1: the sum over nt columns (x: [nt][n], flat nt * n): the fp16 crossing stays the one-column sum's decision (per
+    // column n, not the flat length), the arithmetic is elementwise so every column's sum is the nt = 1 sum's
+    void sum_nt(int r, float * x, size_t n, int nt, hipStream_t s, const float * part = nullptr, int ks = 1) {
+        const size_t tot = n * (size_t) nt;
+        const bool hh = nm_ts_f16() && !part && n >= 2048 && n % 8 == 0;
+        for (size_t o = 0; o < tot; o += NMTS_FLOATS) {
+            const int m = (int) std::min(NMTS_FLOATS, tot - o);
+            const uint32_t q = ++seq[r];
+            const int nb = std::max(1, std::min(NMTS_NB, (m + 255) / 256));
+            if (hh && m % 8 == 0)
+                k_nm_ts_sum<true><<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, dfl[r][r], dfl[r][r ^ 1], nm_off(q, seq_base[r]),
+                                                     derr[r], limit[r], nullptr, nullptr, nullptr, 0, nullptr, 1);
+            else
+                k_nm_ts_sum<false><<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, dfl[r][r], dfl[r][r ^ 1], nm_off(q, seq_base[r]),
+                                                      derr[r], limit[r], nullptr, nullptr, nullptr, 0, part ? part + o : nullptr, ks);
+        }
+    }
+    // sum_hc over nt columns: x [nt][n], streams [nt][3][n] (one launch)
+    void sum_hc_nt(int r, float * x, size_t n, int nt, hipStream_t s, float * st, const float * mix, const float * wr) {
+        const size_t tot = n * (size_t) nt;
+        const uint32_t q = ++seq[r];
+        const int nb = std::max(1, std::min(NMTS_NB, ((int) tot + 255) / 256));
+        k_nm_ts_sum<false><<<nb, 256, 0, s>>>(x, dbuf[r][r], dbuf[r][r ^ 1], (int) tot, dfl[r][r], dfl[r][r ^ 1], nm_off(q, seq_base[r]), derr[r],
+                                              limit[r], st, mix, wr, (int) n, nullptr, 1, nt);
+    }
     void check() const {
         if (*(volatile int *) err) {
             fprintf(stderr, "nm: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
@@ -1900,6 +2069,7 @@ static __device__ __forceinline__ void nm_grid_barrier(unsigned * c, unsigned ta
     __builtin_amdgcn_buffer_wbinvl1();   // the next phase reads what other blocks wrote
 }
 
+static constexpr int NM_NTMAX = NM_MTP_K;   // the most columns a decode kernel loops over (the verify's)
 // one row group (64 rows) of a v4 matrix: the block's S waves split the row's superblocks, the 64 row sums land in
 // dst[lane] (shared). The same order as mv_q8_body (the generic decode the MXFP4 experts already use).
 template <ggml_type T>
@@ -1939,6 +2109,67 @@ static __device__ __forceinline__ void nm_rg_mv(const uint8_t * __restrict__ bas
         dst[lane] = s;
     }
     __syncthreads();
+}
+
+// N1: nm_rg_mv over NT columns: a superblock's words loaded once, each column's dot in the one-column order (nm_rg_mv's);
+// y rows ys q8_1 blocks apart, the columns staged in ysh (nw ints a column); dst: 64 floats a column
+template <ggml_type T, int NT>
+static __device__ __forceinline__ void nm_rg_mv_nt(const uint8_t * __restrict__ base, const block_q8_1 * __restrict__ y, int ys,
+        int nsb_full, int rem, int W_tail, int S, int wave, int lane, float * red, float * dst, void * ysh) {
+    constexpr int BS = QT<T>::bs, G = g_of(BS), W = G * BS / 4, BPQ = QT<T>::qk / QK8_1;
+    const int nw = (nsb_full * G + rem) * BPQ * 9;
+    {
+        for (int c = 0; c < NT; ++c)
+            for (int i = threadIdx.x; i < nw; i += blockDim.x)
+                ((int *) ysh)[c * nw + i] = ((const int *) (y + (size_t) c * ys))[i];
+        __syncthreads();
+        y = (const block_q8_1 *) ysh;
+    }
+    const int yi = nw / 9;   // q8_1 blocks a column in ysh
+    float acc[NT];
+#pragma unroll
+    for (int c = 0; c < NT; ++c) acc[c] = 0.0f;
+    for (int j = wave; j < nsb_full; j += S) {
+        uint32_t wv[W];
+        load_sb<W>(base + (size_t) j * W * 256, lane, wv);
+#pragma unroll
+        for (int b = 0; b < G; ++b)
+#pragma unroll
+            for (int c = 0; c < NT; ++c)
+                acc[c] += block_dot<T>((const uint8_t *) wv + b * BS, y + (int64_t) c * yi + (int64_t) (j * G + b) * BPQ);
+    }
+    if (rem && wave == nsb_full % S) {
+        const int j = nsb_full;
+        uint32_t wv[W];
+        const uint8_t * sb = base + (size_t) j * W * 256;
+#pragma unroll
+        for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
+#pragma unroll
+        for (int b = 0; b < G - 1; ++b)
+            if (b < rem)
+#pragma unroll
+                for (int c = 0; c < NT; ++c)
+                    acc[c] += block_dot<T>((const uint8_t *) wv + b * BS, y + (int64_t) c * yi + (int64_t) (j * G + b) * BPQ);
+    }
+#pragma unroll
+    for (int c = 0; c < NT; ++c) {
+        red[wave * 64 + lane] = acc[c];
+        __syncthreads();
+        if (wave == 0) {
+            float s = 0.0f;
+            for (int w = 0; w < S; ++w) s += red[w * 64 + lane];
+            dst[c * 64 + lane] = s;
+        }
+        __syncthreads();
+    }
+}
+
+// NT = 1: the one-column helper (the decode path unchanged); NT > 1: the columns'
+template <ggml_type T, int NT>
+static __device__ __forceinline__ void nm_rg_mv_c(const uint8_t * __restrict__ base, const block_q8_1 * __restrict__ y, int ys,
+        int nsb_full, int rem, int W_tail, int S, int wave, int lane, float * red, float * dst, void * ysh) {
+    if constexpr (NT == 1) nm_rg_mv<T>(base, y, nsb_full, rem, W_tail, S, wave, lane, red, dst, ysh);
+    else nm_rg_mv_nt<T, NT>(base, y, ys, nsb_full, rem, W_tail, S, wave, lane, red, dst, ysh);
 }
 
 template <ggml_type T>
@@ -2056,6 +2287,10 @@ struct NmFfnArgs {
     DInt seq, target;                         // the exchange sequence, the first barrier's target: offsets from the step's bases
     unsigned * bar;
     unsigned long long * ts;                  // G16 (G9_NM_FTS): per-phase wall clocks, 16 a block, null: off
+    int dbg;                                  // nm_dbg hands the phase dumps a copy (the buffers are reused)
+    int nt;                                   // N1: columns of the pass (1: decode)
+    int aqs, shqs, lat8s;                     // N1: a column's q8_1 blocks (aq8_ / bq8_, shq = mid8_, lat8_)
+    int gs, ls, dns, idss, wtss, ous, xbs;    // N1: a column's floats (glat, lat, dn, ids, wts, ou2, xb/gate_x)
 };
 
 // one whole row group in a single wave: for the phases whose row groups outnumber the grid's 448 wave slots (the
@@ -2179,6 +2414,58 @@ static __device__ __forceinline__ void nm_rg_mvf(const uint8_t * __restrict__ ba
     __syncthreads();
 }
 
+// N1: nm_rg_mvf over NT columns, x read as it is (the router's activation is small and L2-hot; the columns' rows xs
+// floats apart); dst: 64 floats a column
+template <ggml_type T, int NT>
+static __device__ __forceinline__ void nm_rg_mvf_nt(const uint8_t * __restrict__ base, const float * __restrict__ x, int xs,
+        int nsb_full, int rem, int W_tail, int S, int wave, int lane, float * red, float * dst) {
+    constexpr int W = 32, E = FT<T>::E;
+    float acc[NT];
+#pragma unroll
+    for (int c = 0; c < NT; ++c) acc[c] = 0.0f;
+    for (int j = wave; j < nsb_full; j += S) {
+        uint32_t wv[W];
+        load_sb<W>(base + (size_t) j * W * 256, lane, wv);
+#pragma unroll
+        for (int i = 0; i < E; ++i) {
+            const float w = FT<T>::get(wv, i);
+#pragma unroll
+            for (int c = 0; c < NT; ++c) acc[c] = fmaf(w, x[(size_t) c * xs + (int64_t) j * E + i], acc[c]);
+        }
+    }
+    if (rem && wave == nsb_full % S) {
+        const int j = nsb_full;
+        uint32_t wv[W];
+        const uint8_t * sb = base + (size_t) j * W * 256;
+#pragma unroll
+        for (int w = 0; w < W; ++w) wv[w] = w < W_tail ? ((const GAS uint32_t *) (sb + w * 256))[lane] : 0u;
+#pragma unroll
+        for (int i = 0; i < E; ++i)
+            if (i < rem) {
+                const float w = FT<T>::get(wv, i);
+#pragma unroll
+                for (int c = 0; c < NT; ++c) acc[c] = fmaf(w, x[(size_t) c * xs + (int64_t) j * E + i], acc[c]);
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NT; ++c) {
+        red[wave * 64 + lane] = acc[c];
+        __syncthreads();
+        if (wave == 0) {
+            float s = 0.0f;
+            for (int w = 0; w < S; ++w) s += red[w * 64 + lane];
+            dst[c * 64 + lane] = s;
+        }
+        __syncthreads();
+    }
+}
+template <ggml_type T, int NT>
+static __device__ __forceinline__ void nm_rg_mvf_c(const uint8_t * __restrict__ base, const float * __restrict__ x, int xs,
+        int nsb_full, int rem, int W_tail, int S, int wave, int lane, float * red, float * dst, float * ysh) {
+    if constexpr (NT == 1) nm_rg_mvf<T>(base, x, nsb_full, rem, W_tail, S, wave, lane, red, dst, ysh);
+    else nm_rg_mvf_nt<T, NT>(base, x, xs, nsb_full, rem, W_tail, S, wave, lane, red, dst);
+}
+
 // the exchange plane of block b: kind (which of the layer's three) x sequence slot (seq & 1)
 static __device__ __forceinline__ size_t nm_xoff(int kind, unsigned seq, int b) {
     return (size_t) (kind * 2 + (int) (seq & 1)) * NMX_NB * NMX_CAP + (size_t) b * NMX_CAP;
@@ -2216,14 +2503,15 @@ static __device__ __forceinline__ void nm_xchg(const NmFfnArgs & A, const float 
     __syncthreads();
 }
 
-static __device__ __forceinline__ void nm_hc_write(const NmFfnArgs & A, int j, float u) {
-    float * st = A.streams;
+static __device__ __forceinline__ void nm_hc_write_c(const NmFfnArgs & A, int c, int j, float u) {
+    float * st = A.streams + (size_t) c * 3 * A.E;
     const int E = A.E;
     const float s0 = st[j], s1 = st[E + j], s2 = st[2 * E + j];
     st[j] = A.mix[0] * s0 + A.mix[1] * s1 + A.mix[2] * s2 + A.wr[0] * u;
     st[E + j] = A.mix[3] * s0 + A.mix[4] * s1 + A.mix[5] * s2 + A.wr[1] * u;
     st[2 * E + j] = A.mix[6] * s0 + A.mix[7] * s1 + A.mix[8] * s2 + A.wr[2] * u;
 }
+static __device__ __forceinline__ void nm_hc_write(const NmFfnArgs & A, int j, float u) { nm_hc_write_c(A, 0, j, u); }
 
 // four elements of the same write (A.E and the buffers' offsets are multiples of 4): the pair exchange reads/writes
 // its planes as float4 - the P2P path is transaction-bound
@@ -2248,11 +2536,13 @@ static __device__ __forceinline__ void nm_xchg_f4(float * dst, const float * src
     for (int i = threadIdx.x; i < n4; i += blockDim.x) ((float4 *) dst)[i] = ((const float4 *) src)[i];
 }
 
+template <int NT>
 __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     extern __shared__ float red[];
     const int S = blockDim.x / 64, wave = threadIdx.x / 64, lane = threadIdx.x % 64, G = gridDim.x, b = blockIdx.x;
     const int T = (int) blockDim.x;
-    float * dst = red + S * 64, * ybuf = dst + 64;
+    constexpr int nt = NT;
+    float * dst = red + S * 64, * ybuf = dst + 64 * nt;
     // the MXFP4 v4 layout's superblock (phase 4's tail splits K on it): G_MX blocks of 32 values, W_MX words, BPQ_MX q8_1
     // blocks a superblock
     constexpr int BS_MX = QT<GGML_TYPE_MXFP4>::bs, G_MX = g_of(BS_MX), W_MX = G_MX * BS_MX / 4;
@@ -2268,71 +2558,81 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     if (b == 0) {   // only the ffn_norm read: A.xb/A.bq8 are the MoE's pre-write read (layer() takes it before the mixer)
         __shared__ float sh[8];
         const float * r = A.hc_ffn, * w = A.ffn_norm;
-        float * y = A.xa;
-        nm_q8_1 * yq = A.aq8;
         const int n = A.E, n4 = n >> 2;
-        const float4 * s0 = (const float4 *) A.streams, * s1 = (const float4 *) (A.streams + n), * s2 = (const float4 *) (A.streams + 2 * n);
         const float4 * w4 = (const float4 *) w;
-        float4 * y4 = (float4 *) y;
         const float r0 = r[0], r1 = r[1], r2 = r[2];
-        float ss = 0.0f;
-        float4 v[2];   // the mixed values stay in registers (the second pass re-read 3 x E floats)
+        for (int c = 0; c < nt; ++c) {
+            const float4 * s0 = (const float4 *) (A.streams + (size_t) c * 3 * n);
+            const float4 * s1 = s0 + n4, * s2 = s1 + n4;
+            float * y = A.xa + (size_t) c * n;
+            nm_q8_1 * yq = A.aq8 + (size_t) c * A.aqs;
+            float4 * y4 = (float4 *) y;
+            float ss = 0.0f;
+            float4 v[2];   // the mixed values stay in registers (the second pass re-read 3 x E floats)
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int i = (int) threadIdx.x + k * T;
-            if (i < n4) {
-                const float4 a = s0[i], c1 = s1[i], c2 = s2[i];
-                v[k].x = r0 * a.x + r1 * c1.x + r2 * c2.x; v[k].y = r0 * a.y + r1 * c1.y + r2 * c2.y;
-                v[k].z = r0 * a.z + r1 * c1.z + r2 * c2.z; v[k].w = r0 * a.w + r1 * c1.w + r2 * c2.w;
-                ss += v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
+            for (int k = 0; k < 2; ++k) {
+                const int i = (int) threadIdx.x + k * T;
+                if (i < n4) {
+                    const float4 a = s0[i], c1 = s1[i], c2 = s2[i];
+                    v[k].x = r0 * a.x + r1 * c1.x + r2 * c2.x; v[k].y = r0 * a.y + r1 * c1.y + r2 * c2.y;
+                    v[k].z = r0 * a.z + r1 * c1.z + r2 * c2.z; v[k].w = r0 * a.w + r1 * c1.w + r2 * c2.w;
+                    ss += v[k].x * v[k].x + v[k].y * v[k].y + v[k].z * v[k].z + v[k].w * v[k].w;
+                }
             }
-        }
-        ss = nm_sum(ss, sh);
-        const float sc = rsqrtf(ss / n + A.eps);
+            ss = nm_sum(ss, sh);
+            __syncthreads();
+            const float sc = rsqrtf(ss / n + A.eps);
 #pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const int i = (int) threadIdx.x + k * T;
-            if (i < n4) {
-                const float4 wv = w4[i];
-                const float4 o = make_float4(v[k].x * sc * wv.x, v[k].y * sc * wv.y, v[k].z * sc * wv.z, v[k].w * sc * wv.w);
-                y4[i] = o;
-                nm_q8_store4(o, i, yq);
+            for (int k = 0; k < 2; ++k) {
+                const int i = (int) threadIdx.x + k * T;
+                if (i < n4) {
+                    const float4 wv = w4[i];
+                    const float4 o = make_float4(v[k].x * sc * wv.x, v[k].y * sc * wv.y, v[k].z * sc * wv.z, v[k].w * sc * wv.w);
+                    y4[i] = o;
+                    nm_q8_store4(o, i, yq);
+                }
             }
+            __syncthreads();
         }
     }
     NM_TS(1);
     g9_code_pf_done(cpf);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
     NM_TS(2);
-    // ---- phase 1: shared expert up | router | latent down
+    // ---- phase 1: shared expert up | router | latent down (a unit = a row group; every column of it in one pass)
     {
         const int n1 = A.n_shu + A.n_rt + A.n_ld;
         for (int unit = b; unit < n1; unit += G) {
             if (unit < A.n_shu) {
-                nm_rg_mv<GGML_TYPE_Q8_0>(A.shu.d + (size_t) unit * A.shu.rg, (const block_q8_1 *) A.aq8, A.shu.nsb, A.shu.rem, A.shu.Wt,
-                                         S, wave, lane, red, dst, ybuf);
+                nm_rg_mv_c<GGML_TYPE_Q8_0, NT>(A.shu.d + (size_t) unit * A.shu.rg, (const block_q8_1 *) A.aq8, A.aqs, A.shu.nsb, A.shu.rem,
+                                               A.shu.Wt, S, wave, lane, red, dst, ybuf);
                 if (wave == 0) {
-                    float v = A.clampv * tanhf(dst[lane] / A.clampv);
-                    v = v > 0.0f ? v : 0.0f;
-                    nm_q8_store(v * v, unit * 64 + lane, A.shq);
+                    for (int c = 0; c < nt; ++c) {
+                        float v = A.clampv * tanhf(dst[c * 64 + lane] / A.clampv);
+                        v = v > 0.0f ? v : 0.0f;
+                        nm_q8_store(v * v, unit * 64 + lane, A.shq + (size_t) c * A.shqs);
+                    }
                 }
                 __syncthreads();
             } else if (unit < A.n_shu + A.n_rt) {
                 const int rg = unit - A.n_shu;
                 if (A.gate16)
-                    nm_rg_mvf<GGML_TYPE_BF16>(A.gate16 + (size_t) rg * A.gate16_rg, A.gate_x, A.gate16_nsb, 0, 0, S, wave, lane, red, dst, ybuf);
+                    nm_rg_mvf_c<GGML_TYPE_BF16, NT>(A.gate16 + (size_t) rg * A.gate16_rg, A.gate_x, A.xbs, A.gate16_nsb, 0, 0, S, wave, lane, red,
+                                                    dst, ybuf);
                 else
-                    nm_rg_mvf<GGML_TYPE_F32>(A.gate.d + (size_t) rg * A.gate.rg, A.gate_x, A.gate.nsb, A.gate.rem, A.gate.Wt, S, wave, lane, red,
-                                            dst, ybuf);
-                if (A.two) nm_xchg(A, dst, dst, 64, sq, 0, b);
-                if (wave == 0) A.glat[rg * 64 + lane] = dst[lane];
+                    nm_rg_mvf_c<GGML_TYPE_F32, NT>(A.gate.d + (size_t) rg * A.gate.rg, A.gate_x, A.xbs, A.gate.nsb, A.gate.rem, A.gate.Wt, S, wave,
+                                                   lane, red, dst, ybuf);
+                if (A.two) nm_xchg(A, dst, dst, 64 * nt, sq, 0, b);
+                if (wave == 0)
+                    for (int c = 0; c < nt; ++c) A.glat[(size_t) c * A.gs + rg * 64 + lane] = dst[c * 64 + lane];
                 __syncthreads();
             } else {
                 const int rg = unit - A.n_shu - A.n_rt;
-                nm_rg_mv<GGML_TYPE_Q8_0>(A.ld.d + (size_t) rg * A.ld.rg, (const block_q8_1 *) A.bq8 + (size_t) A.rank * (A.K1 / 32), A.ld.nsb, A.ld.rem,
-                                         A.ld.Wt, S, wave, lane, red, dst, ybuf);
-                if (A.two) nm_xchg(A, dst, dst, 64, sq, 0, b);
-                if (wave == 0) A.glat[A.NE + rg * 64 + lane] = dst[lane];
+                nm_rg_mv_c<GGML_TYPE_Q8_0, NT>(A.ld.d + (size_t) rg * A.ld.rg, (const block_q8_1 *) A.bq8 + (size_t) A.rank * (A.K1 / 32), A.aqs,
+                                               A.ld.nsb, A.ld.rem, A.ld.Wt, S, wave, lane, red, dst, ybuf);
+                if (A.two) nm_xchg(A, dst, dst, 64 * nt, sq, 0, b);
+                if (wave == 0)
+                    for (int c = 0; c < nt; ++c) A.glat[(size_t) c * A.gs + A.NE + rg * 64 + lane] = dst[c * 64 + lane];
                 __syncthreads();
             }
         }
@@ -2342,17 +2642,23 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     NM_TS(4);
     // ---- phase 2: the route (block 0) and the shared expert's down (the other blocks)
     if (b == 0) {
-        nm_route_sel(A.glat, A.bias, A.ids, A.wts, A.NE, A.NZ, A.wscale, A.bias_on_logits, red);   // red: 512 floats
+        for (int c = 0; c < nt; ++c) {
+            const float * gl = A.glat + (size_t) c * A.gs;
+            if (c == 0 && A.dbg)   // the debug dump reads these, glat is reused by phase 4's tail
+                for (int i = threadIdx.x; i < A.NE + A.L; i += T) A.ou[i] = gl[i];
+            nm_route_sel(gl, A.bias, A.ids + (size_t) c * A.idss, A.wts + (size_t) c * A.wtss, A.NE, A.NZ, A.wscale, A.bias_on_logits, red);
+            nm_route_q8(gl + A.NE, A.lat8 + (size_t) c * A.lat8s, A.L);
+        }
         NM_TS(16);
-        nm_route_q8(A.glat + A.NE, A.lat8, A.L);
         NM_TS(24);
     } else {
         for (int rg = b - 1; rg < A.n_shd; rg += G - 1) {
-            nm_rg_mv<GGML_TYPE_Q8_0>(A.shd.d + (size_t) rg * A.shd.rg, (const block_q8_1 *) A.shq, A.shd.nsb, A.shd.rem, A.shd.Wt, S, wave, lane, red,
-                                     dst, ybuf);
+            nm_rg_mv_c<GGML_TYPE_Q8_0, NT>(A.shd.d + (size_t) rg * A.shd.rg, (const block_q8_1 *) A.shq, A.shqs, A.shd.nsb, A.shd.rem,
+                                           A.shd.Wt, S, wave, lane, red, dst, ybuf);
             if (wave == 0) {
                 const int row = rg * 64 + lane;
-                if (row < A.E) A.ou[A.E + row] = dst[lane];
+                if (row < A.E)
+                    for (int c = 0; c < nt; ++c) A.ou[(size_t) c * A.ous + A.E + row] = dst[c * 64 + lane];
             }
             __syncthreads();
         }
@@ -2363,50 +2669,59 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     NM_TS(6);
     // ---- phase 3: the routed experts' up + relu^2 + q8_1 (a wave a row group: 320 of them, 448 wave slots)
     {
-        const int urg = A.FR / 64, n = A.NZ * urg, nw = (A.L / 32) * 9;   // the full latent, not this rank's K half
-        for (int i = threadIdx.x; i < nw; i += T) ((int *) ybuf)[i] = ((const int *) A.lat8)[i];
+        const int urg = A.FR / 64, n1 = A.NZ * urg, n = nt * n1, nw = (A.L / 32) * 9;   // the full latent, not this rank's K half
+        for (int c = 0; c < nt; ++c)
+            for (int i = threadIdx.x; i < nw; i += T)
+                ((int *) ybuf)[c * nw + i] = ((const int *) (A.lat8 + (size_t) c * A.lat8s))[i];
         __syncthreads();
         const block_q8_1 * ysh = (const block_q8_1 *) ybuf;
         for (int unit = wave * G + b; unit < n; unit += G * S) {
-            const int z = unit / urg, rg = unit % urg;
-            const float v0 = nm_rg_mv1<GGML_TYPE_MXFP4>(A.xu.d + (size_t) A.ids[z] * A.xu.mat + (size_t) rg * A.xu.rg, ysh, A.xu.nsb,
-                                                        A.xu.rem, A.xu.Wt, lane);
+            const int c = unit / n1, u1 = unit % n1, z = u1 / urg, rg = u1 % urg;
+            const int id = A.ids[(size_t) c * A.idss + z];
+            const float v0 = nm_rg_mv1<GGML_TYPE_MXFP4>(A.xu.d + (size_t) id * A.xu.mat + (size_t) rg * A.xu.rg,
+                                                        ysh + (size_t) c * (nw / 9), A.xu.nsb, A.xu.rem, A.xu.Wt, lane);
             float v = A.clampv * tanhf(v0 / A.clampv);
             v = v > 0.0f ? v : 0.0f;
-            nm_q8_store(v * v, rg * 64 + lane, A.hq + (size_t) z * (A.FR / 32));
+            nm_q8_store(v * v, rg * 64 + lane, A.hq + (size_t) (c * A.NZ + z) * (A.FR / 32));
         }
     }
     NM_TS(7);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
     NM_TS(8);
-    // ---- phase 4: the routed experts' down. n = NZ * drg row groups do not divide the grid: the units past the last
-    // full round (n % G) are split in half over the K dimension, the first half a block, the second a block of the next
-    // group (their partials meet in block 0's phase 5), so every block does n / G units and half a block does one more
+    // ---- phase 4: the routed experts' down. Each column's n = NZ * drg row groups do not divide the grid: the units
+    // past the last full round (n % G) are split in half over the K dimension, the first half a block, the second a
+    // block of the next group (their partials meet in block 0's phase 5), so every block does n / G units and half a
+    // block does one more. The split is a column's own (the nt = 1 schedule), so a column's sums are the decode's.
     {
-        const int drg = A.L / 64, n = A.NZ * drg, nfull = n - n % G, ntail = n % G;
+        const int drg = A.L / 64, n1 = A.NZ * drg, nfull1 = n1 - n1 % G, ntail1 = n1 % G;
+        const int nfull = nt * nfull1, ntail = nt * 2 * ntail1;
         const int nsb_h = A.xd.nsb >> 1;                      // the K split: nsb_h superblocks then the rest
         const int64_t ysb = (int64_t) G_MX * BPQ_MX;          // q8_1 blocks a superblock
         for (int unit = b; unit < nfull; unit += G) {
-            const int z = unit / drg, rg = unit % drg;
-            nm_rg_mv<GGML_TYPE_MXFP4>(A.xd.d + (size_t) A.ids[z] * A.xd.mat + (size_t) rg * A.xd.rg, (const block_q8_1 *) A.hq + (size_t) z * (A.FR / 32),
-                                      A.xd.nsb, A.xd.rem, A.xd.Wt, S, wave, lane, red, dst, ybuf);
+            const int c = unit / nfull1, u1 = unit % nfull1, z = u1 / drg, rg = u1 % drg;
+            const int id = A.ids[(size_t) c * A.idss + z];
+            nm_rg_mv<GGML_TYPE_MXFP4>(A.xd.d + (size_t) id * A.xd.mat + (size_t) rg * A.xd.rg,
+                                      (const block_q8_1 *) A.hq + (size_t) (c * A.NZ + z) * (A.FR / 32), A.xd.nsb, A.xd.rem, A.xd.Wt, S, wave,
+                                      lane, red, dst, ybuf);
             if (wave == 0) {
                 const int row = rg * 64 + lane;
-                if (row < A.L) A.dn[(size_t) z * A.L + row] = dst[lane];
+                if (row < A.L) A.dn[(size_t) (c * A.NZ + z) * A.L + row] = dst[lane];
             }
             __syncthreads();
         }
-        if (ntail && b < 2 * ntail) {
-            const bool second = b >= ntail;
-            const int unit = nfull + (second ? b - ntail : b), z = unit / drg, rg = unit % drg;
-            const uint8_t * wb = A.xd.d + (size_t) A.ids[z] * A.xd.mat + (size_t) rg * A.xd.rg + (second ? (size_t) nsb_h * W_MX * 256 : 0);
-            const block_q8_1 * yb = (const block_q8_1 *) A.hq + (size_t) z * (A.FR / 32) + (second ? (int64_t) nsb_h * ysb : 0);
+        for (int unit = b; unit < ntail; unit += G) {
+            const int c = unit / (2 * ntail1), r = unit % (2 * ntail1);
+            const bool second = r >= ntail1;
+            const int u1 = nfull1 + (r % ntail1), z = u1 / drg, rg = u1 % drg;
+            const int id = A.ids[(size_t) c * A.idss + z];
+            const uint8_t * wb = A.xd.d + (size_t) id * A.xd.mat + (size_t) rg * A.xd.rg + (second ? (size_t) nsb_h * W_MX * 256 : 0);
+            const block_q8_1 * yb = (const block_q8_1 *) A.hq + (size_t) (c * A.NZ + z) * (A.FR / 32) + (second ? (int64_t) nsb_h * ysb : 0);
             nm_rg_mv<GGML_TYPE_MXFP4>(wb, yb, second ? A.xd.nsb - nsb_h : nsb_h, second ? A.xd.rem : 0, A.xd.Wt, S, wave, lane, red, dst, ybuf);
             if (wave == 0) {
                 const int row = rg * 64 + lane;
                 if (row < A.L) {
-                    if (second) A.glat[(b - ntail) * 64 + lane] = dst[lane];   // glat is free after phase 2: the other half
-                    else A.dn[(size_t) z * A.L + row] = dst[lane];
+                    if (second) A.glat[(size_t) (c * ntail1 + (r % ntail1)) * 64 + lane] = dst[lane];   // glat is free after phase 2
+                    else A.dn[(size_t) (c * A.NZ + z) * A.L + row] = dst[lane];
                 }
             }
             __syncthreads();
@@ -2416,27 +2731,30 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
     NM_TS(10);
     // ---- phase 5+6 (block 0): the experts' weighted sum, the latent's exchange with the peer (one flag a rank: the
-    // whole 768 floats in the block-0 plane) and the routed rmsnorm + q8_1. The per-block flags of the old phases 5
-    // and 7 put 48-55 pollers a rank on the P2P link; the flags then took 28-36 us to be seen, the data 2.7 us
+    // whole latent in the block-0 plane) and the routed rmsnorm + q8_1.
     if (b == 0) {
         float * mine = A.two ? A.mine + nm_xoff(1, sq + 1, 0) : nullptr;
         const float * other = A.two ? A.other + nm_xoff(1, sq + 1, 0) : nullptr;
         const int drg5 = A.L / 64, n5 = A.NZ * drg5, ntail5 = n5 % G;
-        if (ntail5) {   // phase 4's split tail: the second halves met in glat
-            for (int i = threadIdx.x; i < ntail5 * 64; i += T) {
-                const int u = n5 - ntail5 + i / 64, z = u / drg5, rg = u % drg5, row = rg * 64 + (i % 64);
-                if (row < A.L) A.dn[(size_t) z * A.L + row] += A.glat[i];
+        for (int c = 0; c < nt; ++c) {
+            float * latc = A.lat + (size_t) c * A.ls;
+            if (ntail5) {   // phase 4's split tail: the second halves met in glat
+                for (int i = threadIdx.x; i < ntail5 * 64; i += T) {
+                    const int u = n5 - ntail5 + i / 64, z = u / drg5, rg = u % drg5, row = rg * 64 + (i % 64);
+                    if (row < A.L)
+                        A.dn[(size_t) (c * A.NZ + z) * A.L + row] += A.glat[(size_t) (c * ntail5 + i / 64) * 64 + (i % 64)];
+                }
+                __syncthreads();
             }
-            __syncthreads();
-        }
-        for (int j = threadIdx.x; j < A.L; j += T) {
-            float s = 0.0f;
-            for (int z = 0; z < A.NZ; ++z) s += A.wts[z] * A.dn[(size_t) z * A.L + j];
-            A.lat[j] = s;
+            for (int j = threadIdx.x; j < A.L; j += T) {
+                float s = 0.0f;
+                for (int z = 0; z < A.NZ; ++z) s += A.wts[(size_t) c * A.wtss + z] * A.dn[(size_t) (c * A.NZ + z) * A.L + j];
+                latc[j] = s;
+            }
         }
         if (A.two) {
             __syncthreads();
-            nm_xchg_f4(mine, A.lat, A.L / 4);
+            nm_xchg_f4(mine, A.lat, (A.L * nt) / 4);
         }
         NM_TS(21);
         if (A.two) {
@@ -2455,7 +2773,7 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             }
             __syncthreads();
             __threadfence_system();
-            for (int i = threadIdx.x; i < A.L / 4; i += T) {
+            for (int i = threadIdx.x; i < (A.L * nt) / 4; i += T) {
                 const float4 o = ((const float4 *) other)[i];
                 float4 v = ((float4 *) A.lat)[i];
                 ((float4 *) A.lat)[i] = make_float4(v.x + o.x, v.y + o.y, v.z + o.z, v.w + o.w);
@@ -2464,36 +2782,46 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
         }
         NM_TS(22);
         __shared__ float sh[8];
-        float ss = 0.0f;
-        for (int i = threadIdx.x; i < A.L; i += T) { const float v = A.lat[i]; ss += v * v; }
-        ss = nm_sum(ss, sh);
-        const float sc = rsqrtf(ss / A.L + A.eps);
-        for (int i = threadIdx.x; i < A.L; i += T) {
-            const float yi = A.lat[i] * sc * A.rnorm[i];
-            A.lat[i] = yi;
-            nm_q8_store(yi, i, A.lat8);
+        for (int c = 0; c < nt; ++c) {
+            float * latc = A.lat + (size_t) c * A.ls;
+            nm_q8_1 * l8 = A.lat8 + (size_t) c * A.lat8s;
+            float ss = 0.0f;
+            for (int i = threadIdx.x; i < A.L; i += T) { const float v = latc[i]; ss += v * v; }
+            ss = nm_sum(ss, sh);
+            __syncthreads();
+            const float sc = rsqrtf(ss / A.L + A.eps);
+            for (int i = threadIdx.x; i < A.L; i += T) {
+                const float yi = latc[i] * sc * A.rnorm[i];
+                latc[i] = yi;
+                nm_q8_store(yi, i, l8);
+            }
+            __syncthreads();
         }
     }
     NM_TS(11);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
     NM_TS(12);
     // ---- phase 7: the latent up (this rank's K half) plus this rank's shared down, their sum exchanged with the
-    // peer once (one flag a rank, the whole 3072 floats in the block-0 plane), then the hyper-connection write
+    // peer once (one flag a rank, the whole E floats a column in the block-0 plane), then the hyper-connection write
     {
         const int lrg = A.E / 64;
         float * mine = A.two ? A.mine + nm_xoff(2, sq + 2, 0) : nullptr;
         for (int rg = b; rg < lrg; rg += G) {
-            nm_rg_mv<GGML_TYPE_Q8_0>(A.lu.d + (size_t) rg * A.lu.rg, (const block_q8_1 *) A.lat8 + (size_t) A.rank * (A.KL / 32), A.lu.nsb, A.lu.rem,
-                                     A.lu.Wt, S, wave, lane, red, dst, ybuf);
-            const int j = rg * 64 + lane;
+            nm_rg_mv_c<GGML_TYPE_Q8_0, NT>(A.lu.d + (size_t) rg * A.lu.rg, (const block_q8_1 *) A.lat8 + (size_t) A.rank * (A.KL / 32), A.lat8s,
+                                           A.lu.nsb, A.lu.rem, A.lu.Wt, S, wave, lane, red, dst, ybuf);
             if (A.two) {
                 if (wave == 0 && lane < 16) {
                     const int j4 = rg * 16 + lane;
-                    const float4 d = ((const float4 *) dst)[lane], ou = ((const float4 *) (A.ou + A.E))[j4];
-                    ((float4 *) mine)[j4] = make_float4(d.x + ou.x, d.y + ou.y, d.z + ou.z, d.w + ou.w);
+                    for (int c = 0; c < nt; ++c) {
+                        const float4 d = ((const float4 *) (dst + c * 64))[lane];
+                        const float4 ou = ((const float4 *) (A.ou + (size_t) c * A.ous + A.E))[j4];
+                        ((float4 *) (mine + (size_t) c * A.E))[j4] = make_float4(d.x + ou.x, d.y + ou.y, d.z + ou.z, d.w + ou.w);
+                    }
                 }
             } else if (wave == 0) {
-                nm_hc_write(A, j, dst[lane] + A.ou[A.E + j]);
+                const int j = rg * 64 + lane;
+                for (int c = 0; c < nt; ++c)
+                    nm_hc_write_c(A, c, j, dst[c * 64 + lane] + A.ou[(size_t) c * A.ous + A.E + j]);
             }
             __syncthreads();
         }
@@ -2521,13 +2849,28 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             for (int rg = b; rg < lrg; rg += G) {
                 if (wave == 0) {
                     const int j = rg * 64 + lane;
-                    nm_hc_write(A, j, (dst[lane] + A.ou[A.E + j]) + other[j]);
+                    for (int c = 0; c < nt; ++c)
+                        nm_hc_write_c(A, c, j, (dst[c * 64 + lane] + A.ou[(size_t) c * A.ous + A.E + j]) + other[(size_t) c * A.E + j]);
                 }
             }
         }
     }
     NM_TS(15);
 #undef NM_TS
+}
+
+static void nm_launch_ffn(const NmFfnArgs & A, int nt, int G, size_t sm, hipStream_t s) {
+    switch (nt) {
+        case 1: k_nm_ffn<1><<<G, 512, sm, s>>>(A); break;
+        case 2: k_nm_ffn<2><<<G, 512, sm, s>>>(A); break;
+        case 3: k_nm_ffn<3><<<G, 512, sm, s>>>(A); break;
+        case 4: k_nm_ffn<4><<<G, 512, sm, s>>>(A); break;
+        case 5: k_nm_ffn<5><<<G, 512, sm, s>>>(A); break;
+        case 6: k_nm_ffn<6><<<G, 512, sm, s>>>(A); break;
+        case 7: k_nm_ffn<7><<<G, 512, sm, s>>>(A); break;
+        case 8: k_nm_ffn<8><<<G, 512, sm, s>>>(A); break;
+        default: throw std::runtime_error("nemochonk: fused MoE columns " + std::to_string(nt));
+    }
 }
 
 // the mixer's output projection, its sum with the peer and the hyper-connection write in one launch: a row group a
@@ -2595,7 +2938,7 @@ __global__ void __launch_bounds__(512) k_nm_wo_hc(const NmWoArgs A) {
 // barrier | the head norm, its silu gate and q8_1 (a block a head). The same arithmetic as k_nm_conv / k_nm_dot_rows /
 // k_nm_l2norm / k_nm_gates / k_nm_gdp / k_nm_gdn_norm, with the block 256 threads and the grid every block resident
 struct NmGdpArgs {
-    float * ksv; // N1: the verify's saved inputs of this column ([E] xa, [D] pre-conv qkv), col * (E + D) into ksav; nullptr
+    float * ksv; // N1: the verify's saved inputs of the column ([E] xa, [D] pre-conv qkv), col * kss into ksav; nullptr
                  // outside the verify. Written here, not by a copy: the column is the card's step value, a recorded
                  // graph's nodes cannot carry it
     float * qkv, * conv_st; const float * conv_w;
@@ -2603,101 +2946,156 @@ struct NmGdpArgs {
     float * ga, * gb, * gg, * ssm, * gdp;
     nm_q8_1 * gdp8;
     int E, H, H3, DL, VG, SR, D;
+    int xas, qkvs, gas, gbs, ggs, gdps, gq8s, gates, kss;   // N1: per-column strides (floats; gq8s: q8_1 blocks)
     float eps, dmin, scale;
     unsigned * bar; DInt target; int * err; unsigned long long lim;
 };
+// N1: NT columns (1: decode; NT = the verify's columns). Every phase loops over the columns in the same barrier
+// skeleton; the recurrence keeps m[NC] in registers across the columns (a column's state advance is the previous
+// column's), the conv window advances a column a step in the same thread, and every column's arithmetic is the one
+// column's (the mixer's own lane order, the same float order).
+template <int NT>
 __global__ void __launch_bounds__(256) k_nm_gdp_mix(const NmGdpArgs A) {
     __shared__ int sh_step[2];
     nm_step_2(g_nm_step.bar, g_nm_step.col, sh_step);
     const unsigned tgt = (unsigned) A.target.get(sh_step[0]);
-    float * ks = A.ksv ? A.ksv + (size_t) sh_step[1] * (size_t) (A.E + A.D) : nullptr;
+    const int col0 = sh_step[1];   // NT == 1: the column the step carries (the per-column verify); NT > 1: the loop's c
     __shared__ float sh[8];
     const int b = blockIdx.x, G = gridDim.x, t = threadIdx.x, T = (int) blockDim.x;
     const int n_dr = A.H + A.SR * A.H;
-    if (ks) for (int i = b * T + t; i < A.E; i += G * T) ks[i] = A.xa[i];
-    for (int c = b * T + t; c < A.D; c += G * T) {   // conv
-        float * s = A.conv_st + (size_t) c * 3;
-        const float xc = A.qkv[c];
-        if (ks) ks[A.E + c] = xc;
-        const float v = s[0] * A.conv_w[c * 4] + s[1] * A.conv_w[c * 4 + 1] + s[2] * A.conv_w[c * 4 + 2] + xc * A.conv_w[c * 4 + 3];
-        A.qkv[c] = v / (1.0f + expf(-v));
-        s[0] = s[1]; s[1] = s[2]; s[2] = xc;
+    for (int c = 0; c < NT; ++c) {
+        const float * xac = A.xa + (size_t) c * A.xas;
+        float * qc = A.qkv + (size_t) c * A.qkvs;
+        float * ks = A.ksv ? A.ksv + (size_t) (NT == 1 ? col0 : c) * (size_t) A.kss : nullptr;
+        if (ks) for (int i = b * T + t; i < A.E; i += G * T) ks[i] = xac[i];
+        for (int k = b * T + t; k < A.D; k += G * T) {   // conv
+            float * s = A.conv_st + (size_t) k * 3;
+            const float xc = qc[k];
+            if (ks) ks[A.E + k] = xc;
+            const float v = s[0] * A.conv_w[k * 4] + s[1] * A.conv_w[k * 4 + 1] + s[2] * A.conv_w[k * 4 + 2] + xc * A.conv_w[k * 4 + 3];
+            qc[k] = v / (1.0f + expf(-v));
+            s[0] = s[1]; s[1] = s[2]; s[2] = xc;
+        }
     }
     if (b < n_dr) {   // alpha / beta rows on xa
         const float * wr = b < A.H ? A.W0 + (size_t) b * A.E : A.W1 + (size_t) (b - A.H) * A.E;
-        float s = 0.0f;
-        for (int i = t; i < A.E; i += T) s += wr[i] * A.xa[i];
-        s = nm_sum(s, sh);
-        if (t == 0) { if (b < A.H) A.ga[b] = s; else A.gb[b - A.H] = s; }
+        float s[NT];
+#pragma unroll
+        for (int c = 0; c < NT; ++c) s[c] = 0.0f;
+        for (int i = t; i < A.E; i += T) {
+            const float wv = wr[i];
+#pragma unroll
+            for (int c = 0; c < NT; ++c) s[c] += wv * A.xa[(size_t) c * A.xas + i];
+        }
+#pragma unroll
+        for (int c = 0; c < NT; ++c) {
+            const float sv = nm_sum(s[c], sh);
+            __syncthreads();
+            if (t == 0) {
+                if (b < A.H) A.ga[(size_t) c * A.gas + b] = sv;
+                else A.gb[(size_t) c * A.gbs + (b - A.H)] = sv;
+            }
+        }
     }
     nm_grid_barrier(A.bar, tgt, A.err, A.lim);
     if (b < n_dr) {   // l2norm of q (0..H-1) and k (H..n_dr-1)
-        float * xr = b < A.H ? A.qkv + (size_t) b * A.DL : A.qkv + (size_t) A.H * A.DL + (size_t) (b - A.H) * A.DL;
-        float s = 0.0f;
-        for (int i = t; i < A.DL; i += T) s += xr[i] * xr[i];
-        s = nm_sum(s, sh);
-        const float sc = rsqrtf(s / A.DL + 1e-6f / A.DL) * rsqrtf((float) A.DL);
-        for (int i = t; i < A.DL; i += T) xr[i] *= sc;
+        for (int c = 0; c < NT; ++c) {
+            float * xr = b < A.H ? A.qkv + (size_t) c * A.qkvs + (size_t) b * A.DL
+                                 : A.qkv + (size_t) c * A.qkvs + (size_t) A.H * A.DL + (size_t) (b - A.H) * A.DL;
+            float s = 0.0f;
+            for (int i = t; i < A.DL; i += T) s += xr[i] * xr[i];
+            s = nm_sum(s, sh);
+            __syncthreads();
+            const float sc = rsqrtf(s / A.DL + 1e-6f / A.DL) * rsqrtf((float) A.DL);
+            for (int i = t; i < A.DL; i += T) xr[i] *= sc;
+        }
     }
     if (b == n_dr) {   // g = softplus(alpha + dt) * a, beta = sigmoid(beta)
-        if (t < A.H) {
-            const float x = A.ga[t] + A.dtb[t];
-            const float sp = x > 20.0f ? x : log1pf(expf(x));
-            float gg = sp * A.sa[t];
-            if (A.dmin < 0.0f) gg = fminf(fmaxf(gg, A.dmin), 0.0f);
-            A.gg[t] = gg;
+        for (int c = 0; c < NT; ++c) {
+            const float * gac = A.ga + (size_t) c * A.gas;
+            float * gbc = A.gb + (size_t) c * A.gbs, * ggc = A.gg + (size_t) c * A.ggs;
+            if (t < A.H) {
+                const float x = gac[t] + A.dtb[t];
+                const float sp = x > 20.0f ? x : log1pf(expf(x));
+                float gg = sp * A.sa[t];
+                if (A.dmin < 0.0f) gg = fminf(fmaxf(gg, A.dmin), 0.0f);
+                ggc[t] = gg;
+            }
+            for (int j = t; j < A.H3; j += T) gbc[j] = 1.0f / (1.0f + expf(-gbc[j]));
         }
-        for (int j = t; j < A.H3; j += T) A.gb[j] = 1.0f / (1.0f + expf(-A.gb[j]));
     }
     nm_grid_barrier(A.bar, tgt + (unsigned) G, A.err, A.lim);
-    if (b < A.H) {   // the delta steps, a block a head
+    if (b < A.H) {   // the delta steps, a block a head: the state stays in registers over the columns
         constexpr int NC = 32;   // DL / 4
         const int h = b, j = t >> 2, sub = t & 3;
         float * row = A.ssm + ((size_t) h * 64 + j) * A.DL + sub * NC;
         float m[NC];
 #pragma unroll
         for (int i = 0; i < NC; ++i) m[i] = row[i];
-        const float eg = expf(A.gg[h]);
-        const float * q = A.qkv, * k = A.qkv + (size_t) A.H * A.DL, * v = A.qkv + (size_t) A.H * A.DL * (1 + A.SR);
-        for (int step = 0; step < A.SR; ++step) {
-            const float dec = step == 0 ? eg : 1.0f;
-            const float * ks = k + ((size_t) step * A.H + h) * A.DL + sub * NC;
-            float kv[NC];
+        for (int c = 0; c < NT; ++c) {
+            const float * qc = A.qkv + (size_t) c * A.qkvs;
+            const float * q = qc, * k = qc + (size_t) A.H * A.DL, * v = qc + (size_t) A.H * A.DL * (1 + A.SR);
+            const float eg = expf(A.gg[(size_t) c * A.ggs + h]);
+            const float * gbc = A.gb + (size_t) c * A.gbs;
+            for (int step = 0; step < A.SR; ++step) {
+                const float dec = step == 0 ? eg : 1.0f;
+                const float * ks = k + ((size_t) step * A.H + h) * A.DL + sub * NC;
+                float kv[NC];
 #pragma unroll
-            for (int i = 0; i < NC; ++i) kv[i] = ks[i];
-            float dot = 0.0f;
+                for (int i = 0; i < NC; ++i) kv[i] = ks[i];
+                float dot = 0.0f;
 #pragma unroll
-            for (int i = 0; i < NC; ++i) dot += m[i] * kv[i];
-            dot += __shfl_xor(dot, 1, 64); dot += __shfl_xor(dot, 2, 64);
-            const float vv = v[((size_t) step * A.H + h) * 64 + j];
-            const float delta = (vv - dec * dot) * A.gb[step * A.H + h];
+                for (int i = 0; i < NC; ++i) dot += m[i] * kv[i];
+                dot += __shfl_xor(dot, 1, 64); dot += __shfl_xor(dot, 2, 64);
+                const float vv = v[((size_t) step * A.H + h) * 64 + j];
+                const float delta = (vv - dec * dot) * gbc[step * A.H + h];
 #pragma unroll
-            for (int i = 0; i < NC; ++i) m[i] = dec * m[i] + kv[i] * delta;
+                for (int i = 0; i < NC; ++i) m[i] = dec * m[i] + kv[i] * delta;
+            }
+            const float * qh = q + (size_t) h * A.DL + sub * NC;
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NC; ++i) acc += m[i] * qh[i];
+            acc += __shfl_xor(acc, 1, 64); acc += __shfl_xor(acc, 2, 64);
+            if (sub == 0) A.gdp[(size_t) c * A.gdps + h * 64 + j] = acc * A.scale;
         }
-        const float * qh = q + (size_t) h * A.DL + sub * NC;
-        float acc = 0.0f;
-#pragma unroll
-        for (int i = 0; i < NC; ++i) acc += m[i] * qh[i];
-        acc += __shfl_xor(acc, 1, 64); acc += __shfl_xor(acc, 2, 64);
-        if (sub == 0) A.gdp[h * 64 + j] = acc * A.scale;
 #pragma unroll
         for (int i = 0; i < NC; ++i) row[i] = m[i];
     }
     nm_grid_barrier(A.bar, tgt + 2u * (unsigned) G, A.err, A.lim);
     if (b < A.H) {   // y = out * silu(gate), the per-head rms * norm, and its q8_1
-        float * xr = A.gdp + (size_t) b * A.VG;
-        float y = 0.0f, s = 0.0f;
-        if (t < A.VG) {
-            const float gt = A.gatev[(size_t) b * A.VG + t];
-            y = xr[t] * (gt / (1.0f + expf(-gt)));
-            s = y * y;
+        for (int c = 0; c < NT; ++c) {
+            float * xr = A.gdp + (size_t) c * A.gdps + (size_t) b * A.VG;
+            const float * gt = A.gatev + (size_t) c * A.gates + (size_t) b * A.VG;
+            float y = 0.0f, s = 0.0f;
+            if (t < A.VG) {
+                const float gv = gt[t];
+                y = xr[t] * (gv / (1.0f + expf(-gv)));
+                s = y * y;
+            }
+            s = nm_sum(s, sh);
+            __syncthreads();
+            if (t < A.VG) {
+                const float v = y * rsqrtf(s / A.VG + A.eps) * A.wnorm[(size_t) b * A.VG + t];
+                xr[t] = v;
+                nm_q8_store(v, (int64_t) b * A.VG + t, A.gdp8 + (size_t) c * A.gq8s);
+            }
         }
-        s = nm_sum(s, sh);
-        if (t < A.VG) {
-            const float v = y * rsqrtf(s / A.VG + A.eps) * A.wnorm[(size_t) b * A.VG + t];
-            xr[t] = v;
-            nm_q8_store(v, (int64_t) b * A.VG + t, A.gdp8);
-        }
+    }
+}
+
+
+static void nm_launch_gdp_mix(const NmGdpArgs & A, int nt, int G, hipStream_t s) {
+    switch (nt) {
+        case 1: k_nm_gdp_mix<1><<<G, 256, 0, s>>>(A); break;
+        case 2: k_nm_gdp_mix<2><<<G, 256, 0, s>>>(A); break;
+        case 3: k_nm_gdp_mix<3><<<G, 256, 0, s>>>(A); break;
+        case 4: k_nm_gdp_mix<4><<<G, 256, 0, s>>>(A); break;
+        case 5: k_nm_gdp_mix<5><<<G, 256, 0, s>>>(A); break;
+        case 6: k_nm_gdp_mix<6><<<G, 256, 0, s>>>(A); break;
+        case 7: k_nm_gdp_mix<7><<<G, 256, 0, s>>>(A); break;
+        case 8: k_nm_gdp_mix<8><<<G, 256, 0, s>>>(A); break;
+        default: throw std::runtime_error("nemochonk: gdp mixer columns " + std::to_string(nt));
     }
 }
 
@@ -2912,26 +3310,34 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
     {
         const int E = E_, NZ = c_.n_expert_used;
         const int mff = std::max(12288, FD_) / NG_, mff_e = std::max(FD_, 1) / NG_;
+        const int K = NM_MTP_K;   // N1: the buffers hold the verify's columns (a column a row)
         const int64_t sz[] = {   // in nm_live_regs's order
-            (int64_t) 3 * E * 4, (int64_t) E * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) q8_bytes(E), (int64_t) E * 4,
-            (int64_t) HQR_ * HD_ * 4, (int64_t) HQR_ * HD_ * 4, (int64_t) q8_bytes((int64_t) HQR_ * HD_), (int64_t) HD_ * 4, (int64_t) HD_ * 4,
-            (int64_t) conv_dim_r() * 4, (int64_t) HR_ * 4, (int64_t) HR_ * SR_ * 4, (int64_t) HR_ * 4, (int64_t) HR_ * VG_ * 4,
-            (int64_t) q8_bytes((int64_t) HR_ * VG_), (int64_t) mff * 4, (int64_t) q8_bytes(mff), (int64_t) E * 4,
+            (int64_t) K * 3 * E * 4, (int64_t) K * E * 4, (int64_t) K * E * 4, (int64_t) K * (int64_t) q8_bytes(E), (int64_t) K * (int64_t) q8_bytes(E),
+            (int64_t) K * E * 4,
+            (int64_t) K * HQR_ * HD_ * 4, (int64_t) K * HQR_ * HD_ * 4, (int64_t) K * (int64_t) q8_bytes((int64_t) HQR_ * HD_), (int64_t) K * HD_ * 4,
+            (int64_t) K * HD_ * 4,
+            (int64_t) K * conv_dim_r() * 4, (int64_t) K * HR_ * 4, (int64_t) K * HR_ * SR_ * 4, (int64_t) K * HR_ * 4,
+            (int64_t) K * HR_ * VG_ * 4, (int64_t) K * (int64_t) q8_bytes((int64_t) HR_ * VG_), (int64_t) K * mff * 4, (int64_t) K * (int64_t) q8_bytes(mff),
+            (int64_t) E * 4,
             (int64_t) 16 * mff * 4,      // split-K partials: at most 16 rows of the widest matvec
-            (int64_t) 2 * E * 4,         // a MoE block's two partial outputs (routed, shared)
+            (int64_t) K * 2 * E * 4,     // a MoE block's two partial outputs (routed, shared)
             64,                          // the fused expert kernel's grid-barrier counter and error flag
-            (int64_t) c_.moe_latent * 4, (int64_t) q8_bytes(c_.moe_latent),
-            (int64_t) std::max(NZ, 1) * mff_e * 4, (int64_t) std::max(NZ, 1) * (int64_t) q8_bytes(mff_e), (int64_t) std::max(NZ, 1) * c_.moe_latent * 4,
-            (int64_t) (c_.n_expert + c_.moe_latent) * 4,
-            (int64_t) std::max(c_.n_expert, 1) * 4, (int64_t) std::max(NZ, 1) * 4, (int64_t) std::max(NZ, 1) * 4,
-            (int64_t) E * 4, (int64_t) NM_MTP_K * E * 4, (int64_t) NM_MTP_K * (int64_t) q8_bytes(E), (int64_t) NM_MTP_K * (int64_t) ((c_.n_vocab / NG_ + 64) * 4),
+            (int64_t) K * c_.moe_latent * 4, (int64_t) K * (int64_t) q8_bytes(c_.moe_latent),
+            (int64_t) std::max(NZ, 1) * mff_e * 4, (int64_t) K * std::max(NZ, 1) * (int64_t) q8_bytes(mff_e),
+            (int64_t) K * std::max(NZ, 1) * c_.moe_latent * 4,
+            (int64_t) K * (c_.n_expert + c_.moe_latent) * 4,
+            (int64_t) std::max(c_.n_expert, 1) * 4, (int64_t) std::max(std::max(c_.n_expert, 1), K * std::max(NZ, 1)) * 4,
+            (int64_t) K * std::max(NZ, 1) * 4,
+            (int64_t) K * E * 4, (int64_t) NM_MTP_K * E * 4, (int64_t) NM_MTP_K * (int64_t) q8_bytes(E),
+            (int64_t) NM_MTP_K * (int64_t) ((c_.n_vocab / NG_ + 64) * 4),
             (int64_t) ((c_.n_vocab / NG_ + 4095) / 4096 + 1) * 64 * 4,
             (int64_t) ((c_.n_vocab / NG_ + 4095) / 4096 + 1) * 64 * 4,   // the top-K candidates: values, ids
             // the indexer (NM_ID x NM_IH): the token's key, the normed query input and its q8_1, the query, the head
             // weights, the scores against n_ctx + 1 keys, the picks (NM_ITK + 1 ints a query)
-            (int64_t) NM_ID * 4, (int64_t) E * 4, (int64_t) q8_bytes(E), (int64_t) NM_IH * NM_ID * 4, 64,
-            (int64_t) (o_.n_ctx + 1) * 4, (int64_t) (c_.idx_topk + 1) * 4,
-            (int64_t) HQR_ * NM_SEL_NS * (HD_ + 2) * 4};   // the decode selected attention's partials
+            (int64_t) K * NM_ID * 4, (int64_t) K * E * 4, (int64_t) K * (int64_t) q8_bytes(E), (int64_t) K * NM_IH * NM_ID * 4,
+            (int64_t) K * NM_IH * 4,
+            (int64_t) K * (o_.n_ctx + 1) * 4, (int64_t) K * (c_.idx_topk + 1) * 4,
+            (int64_t) K * HQR_ * NM_SEL_NS * (HD_ + 2) * 4};   // the decode selected attention's partials
         live_.resize(slots_.size());
         for (int si = 0; si < (int) slots_.size(); ++si) {
             NmSlot & T = slots_[si];
@@ -2941,11 +3347,11 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             const std::vector<DevBuf *> reg = nm_live_regs(v);
             if (reg.size() != sizeof sz / sizeof sz[0]) throw std::runtime_error("nemochonk: live scratch list and sizes differ");
             for (size_t i = 0; i < reg.size(); ++i) reg[i]->alloc((size_t) sz[i]);
-            G9_CK(hipHostMalloc((void **) &v.pin_, (size_t) E * 4, hipHostMallocDefault));
+            G9_CK(hipHostMalloc((void **) &v.pin_, (size_t) NM_MTP_K * E * 4, hipHostMallocDefault));
             G9_CK(hipEventCreateWithFlags(&v.pin_ev_, hipEventDisableTiming));
             G9_CK(hipStreamCreateWithFlags(&v.st_, hipStreamNonBlocking));
             G9_CK(hipEventRecord(v.pin_ev_, v.st_));
-            if (nside_ > 1) G9_CK(hipHostMalloc((void **) &v.xfer_, (size_t) (nside_ - 1) * 3 * E * 4, hipHostMallocDefault));
+            if (nside_ > 1) G9_CK(hipHostMalloc((void **) &v.xfer_, (size_t) (nside_ - 1) * NM_MTP_K * 3 * E * 4, hipHostMallocDefault));
         }
         G9_CK(hipHostMalloc((void **) &lpin_, (size_t) c_.n_vocab * 4, hipHostMallocDefault));
         dg_.resize(slots_.size());
@@ -3250,15 +3656,16 @@ void Nemochonk::reset() {
 static bool nm_nosum() { static const bool v = getenv("G9_NM_NOSUM") != nullptr; return v; }
 
 // the mixer's output projection (a column cut of the pair: K is this rank's half) + the pair's sum + the hc write, one
-// launch; false: the caller runs mv() (which sums and writes through sum_hc)
-bool Nemochonk::mv_wo_hc(int il, const char * name, const float * x, void * xq, const char * hc_mix, const char * hc_wr) {
+// launch; false: the caller runs mv() (which sums and writes through sum_hc). xcap: x's row capacity (floats), the
+// q8_1 rows xcap / 32 blocks apart; at nt > 1 the opt-in nm_rg_mv path is off (mv's own)
+bool Nemochonk::mv_wo_hc(int il, const char * name, const float * x, void * xq, const char * hc_mix, const char * hc_wr, int xcap) {
     const DevMat & W = M(il, name);
     const int G = ffn_g_;
     const bool two = paired_ && !nm_nosum();
     // Opt-in (G9_NM_WOHC=1): the matvec here is nm_rg_mv's ggml vecdotq accumulation, not mv_fast's Fast<Q8_0>, and
     // over all 40 layers' output projections that rounding moves mean KLD 0.1002 -> 0.1196 (same top 96.08 -> 95.29)
     static const bool on = getenv("G9_NM_WOHC") && atoi(getenv("G9_NM_WOHC")) != 0;
-    if (on && !nm_no_mv() && W.quant() && !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.N == E_ && W.L.rem == 0 &&
+    if (on && nm_nt_ == 1 && !nm_no_mv() && W.quant() && !W.L.row && W.L.type == GGML_TYPE_Q8_0 && W.L.N == E_ && W.L.rem == 0 &&
         W.L.nsb_full > 0 && W.L.n_rg == (E_ + 63) / 64 && W.L.n_rg <= G && G >= 2) {
         NmWoArgs A{};
         A.W = W.d; A.y = (const block_q8_1 *) xq; A.nsb = (int) W.L.nsb_full; A.Wt = W.L.W_tail; A.rg = W.L.rg_bytes;
@@ -3280,24 +3687,43 @@ bool Nemochonk::mv_wo_hc(int il, const char * name, const float * x, void * xq, 
         k_nm_wo_hc<<<G, 512, sm, LV().st_>>>(A);
         return true;
     }
-    return mv(il, name, x, xq, LV().out_.as<float>(), true, hc_mix, hc_wr);
+    return mv(il, name, x, xq, LV().out_.as<float>(), true, hc_mix, hc_wr, xcap, E_);
 }
 
 bool Nemochonk::mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce, const char * hc_mix,
-                   const char * hc_wr) {
+                   const char * hc_wr, int xcap, int ocap) {
     if (nm_no_mv()) return false;
     const DevMat & W = M(il, name);
     const int64_t K = W.L.K;   // the columns this rank multiplies
+    const int nt = nm_nt_;
+    if (!xcap) xcap = (int) K;
+    if (!ocap) ocap = (int) W.L.N;
     const int cut = paired_ ? nm_cut_kind(c_, il, name) : NM_MIRROR;
     const bool fuse = hc_mix && cut == NM_COLS && do_reduce && !nm_nosum() && W.L.N == E_;
     if (!W.quant()) {
-        mv_f32(W, 0, x, K, out, W.L.N, 1, LV().st_);
-        if (fuse) { S().comm->sum_hc(LV().rank_, out, (size_t) W.L.N, LV().st_, LV().streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_); return true; }
-        if (cut == NM_COLS && do_reduce && !nm_nosum()) S().comm->sum(LV().rank_, out, (size_t) W.L.N, LV().st_);
+        mv_f32(W, 0, x, xcap, out, ocap, nt, LV().st_);
+        if (fuse) {
+            if (ocap != (int) W.L.N) throw std::runtime_error("nemochonk: mv: hc sum needs contiguous rows");
+            if (nt > 1) S().comm->sum_hc_nt(LV().rank_, out, (size_t) W.L.N, nt, LV().st_, LV().streams_.as<float>(), V(il, hc_mix), V(il, hc_wr));
+            else S().comm->sum_hc(LV().rank_, out, (size_t) W.L.N, LV().st_, LV().streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_);
+            return true;
+        }
+        if (cut == NM_COLS && do_reduce && !nm_nosum()) {
+            if (ocap != (int) W.L.N) throw std::runtime_error("nemochonk: mv: pair sum needs contiguous rows");
+            if (nt > 1) S().comm->sum_nt(LV().rank_, out, (size_t) W.L.N, nt, LV().st_);
+            else S().comm->sum(LV().rank_, out, (size_t) W.L.N, LV().st_);
+        }
         return false;
     }
-    if (!xq) { quantize_q8_1(x, (void *) LV().aq8_.p, K, 1, LV().st_); xq = LV().aq8_.p; }
-    const int ks = mv_splits(W);   // few row groups (a pair's half): split K so the card is filled
+    if (!xq) {
+        if (nt > 1) {
+            for (int c = 0; c < nt; ++c)
+                quantize_q8_1(x + (size_t) c * xcap, (char *) LV().aq8_.p + (size_t) c * q8_bytes(E_), K, 1, LV().st_);
+        } else quantize_q8_1(x, (void *) LV().aq8_.p, K, 1, LV().st_);
+        xq = LV().aq8_.p;
+    }
+    const int64_t ys = (nt > 1 ? xcap : (int) K) / QK8;   // q8_1 blocks a column (xcap = the q8 row's float capacity)
+    const int ks = nt > 1 ? 1 : mv_splits(W);   // few row groups (a pair's half): split K so the card is filled
     const bool pair_sum = cut == NM_COLS && do_reduce && !nm_nosum();
     if (ks > 1) {
         mv_q8(W, 0, xq, K / QK8, LV().part_.as<float>(), W.L.N, 1, LV().st_, ks, W.L.N);
@@ -3306,32 +3732,47 @@ bool Nemochonk::mv(int il, const char * name, const float * x, void * xq, float 
         else
             k_nm_combine<<<((int) W.L.N + 255) / 256, 256, 0, LV().st_>>>(LV().part_.as<float>(), out, ks, (int) W.L.N);
     } else {
-        mv_q8(W, 0, xq, K / QK8, out, W.L.N, 1, LV().st_);
+        mv_q8(W, 0, xq, ys, out, ocap, nt, LV().st_);
     }
-    if (fuse) { S().comm->sum_hc(LV().rank_, out, (size_t) W.L.N, LV().st_, LV().streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_); return true; }
-    if (pair_sum && ks == 1) S().comm->sum(LV().rank_, out, (size_t) W.L.N, LV().st_);
+    if (fuse) {
+        if (ocap != (int) W.L.N) throw std::runtime_error("nemochonk: mv: hc sum needs contiguous rows");
+        if (nt > 1) S().comm->sum_hc_nt(LV().rank_, out, (size_t) W.L.N, nt, LV().st_, LV().streams_.as<float>(), V(il, hc_mix), V(il, hc_wr));
+        else S().comm->sum_hc(LV().rank_, out, (size_t) W.L.N, LV().st_, LV().streams_.as<float>(), V(il, hc_mix), V(il, hc_wr), E_);
+        return true;
+    }
+    if (pair_sum && ks == 1) {
+        if (ocap != (int) W.L.N) throw std::runtime_error("nemochonk: mv: pair sum needs contiguous rows");
+        if (nt > 1) S().comm->sum_nt(LV().rank_, out, (size_t) W.L.N, nt, LV().st_);
+        else S().comm->sum(LV().rank_, out, (size_t) W.L.N, LV().st_);
+    }
     return false;
 }
 
 void Nemochonk::read_hc(int il, const char * hc, const char * norm, float * out, void * outq) {
-    k_nm_read<<<1, 512, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, hc), V(il, norm), out, (nm_q8_1 *) outq, E_, c_.eps);
-    if (outq == LV().aq8_.p) { nm_dbg_q8(hc, il, outq, E_ / 32); nm_dbg_vals(hc, il, out, 0, 16); }
+    k_nm_read<<<dim3(1, (unsigned) nm_nt_), 512, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, hc), V(il, norm), out, (nm_q8_1 *) outq,
+                                                              E_, c_.eps);
+    if (nm_nt_ == 1 && outq == LV().aq8_.p) { nm_dbg_q8(hc, il, outq, E_ / 32); nm_dbg_vals(hc, il, out, 0, 16); }
 }
 
 void Nemochonk::write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2) {
-    k_nm_write<<<dim3((E_ + 255) / 256, 1), 256, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, mix), V(il, wr), upd, upd2, E_, E_);
+    // a column's update row: E_ floats, or 2 * E_ (ou2_: the routed and the shared half)
+    const int us = upd2 ? 2 * E_ : E_;
+    k_nm_write<<<dim3((E_ + 255) / 256, (unsigned) nm_nt_), 256, 0, LV().st_>>>(LV().streams_.as<float>(), V(il, mix), V(il, wr), upd, upd2, E_,
+                                                                                us);
 }
 
 // ---- lightning indexer: the query / key preparation (both paths) and the selected attention of a chunk
 void Nemochonk::nm_idx_dec(int il) {
-    mv(il, "indexer.attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().idxk1_.as<float>());
-    k_nm_idx_kln1<<<1, 32, 0, LV().st_>>>(LV().idxk1_.as<float>(), V(il, "indexer.k_norm.weight"), V(il, "indexer.k_norm.bias"),
-                                          S().idxk[il].as<__half>(), c_.ln_eps);
-    k_nm_idx_qln<<<1, 256, 0, LV().st_>>>(LV().xa_.as<float>(), E_, V(il, "indexer.q_norm.weight"), V(il, "indexer.q_norm.bias"),
-                                         LV().idxqn_.as<float>(), E_, E_, c_.ln_eps);
-    quantize_q8_1(LV().idxqn_.as<float>(), LV().idxqn8_.p, E_, 1, LV().st_);
-    mv(il, "indexer.attn_q_b.weight", LV().idxqn_.as<float>(), LV().idxqn8_.p, LV().idxq_.as<float>());
-    mv(il, "indexer.proj.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().idxw_.as<float>());
+    const int nt = nm_nt_;
+    mv(il, "indexer.attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().idxk1_.as<float>(), true, nullptr, nullptr, E_, NM_ID);
+    k_nm_idx_kln<true><<<(unsigned) nt, 32, 0, LV().st_>>>(LV().idxk1_.as<float>(), V(il, "indexer.k_norm.weight"), V(il, "indexer.k_norm.bias"),
+                                                           S().idxk[il].as<__half>(), 0, c_.ln_eps);
+    k_nm_idx_qln<<<(unsigned) nt, 256, 0, LV().st_>>>(LV().xa_.as<float>(), E_, V(il, "indexer.q_norm.weight"), V(il, "indexer.q_norm.bias"),
+                                                      LV().idxqn_.as<float>(), E_, E_, c_.ln_eps);
+    quantize_q8_1(LV().idxqn_.as<float>(), LV().idxqn8_.p, E_, nt, LV().st_);
+    mv(il, "indexer.attn_q_b.weight", LV().idxqn_.as<float>(), LV().idxqn8_.p, LV().idxq_.as<float>(), true, nullptr, nullptr, E_,
+       NM_IH * NM_ID);
+    mv(il, "indexer.proj.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().idxw_.as<float>(), true, nullptr, nullptr, E_, NM_IH);
 }
 
 void Nemochonk::nm_idx_pf(int il, int P) {
@@ -3420,44 +3861,71 @@ void Nemochonk::nm_idx_sel_pf(int il, int r0, int P) {
 }
 
 bool Nemochonk::run_attn(int il) {
-    mv(il, "attn_q.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().qk_.as<float>());
-    if (nm_no_mv() || !mv_q8_pair(M(il, "attn_k.weight"), LV().aq8_.p, LV().kd_.as<float>(), M(il, "attn_v.weight"), LV().aq8_.p, LV().vd_.as<float>(), LV().st_)) {
-        mv(il, "attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().kd_.as<float>());
-        mv(il, "attn_v.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().vd_.as<float>());
+    const int nt = nm_nt_;
+    const int qcap = HQR_ * HD_;   // qk_ / ao_ row capacity
+    const int q8cap = (int) (q8_bytes((int64_t) qcap) / sizeof(nm_q8_1));
+    const int ldsel = ITK_ + 1, partcap = HQR_ * NM_SEL_NS * (HD_ + 2);
+    mv(il, "attn_q.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().qk_.as<float>(), true, nullptr, nullptr, E_, qcap);
+    if (nm_no_mv() || !mv_q8_pair(M(il, "attn_k.weight"), LV().aq8_.p, LV().kd_.as<float>(), M(il, "attn_v.weight"), LV().aq8_.p,
+                                  LV().vd_.as<float>(), LV().st_, nt, E_ / 32, HD_)) {
+        mv(il, "attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().kd_.as<float>(), true, nullptr, nullptr, E_, HD_);
+        mv(il, "attn_v.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().vd_.as<float>(), true, nullptr, nullptr, E_, HD_);
     }
     nm_dbg("Qcur", il, LV().qk_.as<float>(), HQR_ * HD_);
     nm_dbg("Kcur", il, LV().kd_.as<float>(), HD_);
     nm_dbg("Vcur", il, LV().vd_.as<float>(), HD_);
     nm_tr("attn core", il);
     if (idx_on_) nm_idx_dec(il);
-    if (idx_on_ && apos() >= ITK_) {   // the selection: scores -> top idx_topk -> attention over the picks
-        const int hd = HD_;
-        k_nm_kv_store1<<<1, hd, 0, LV().st_>>>(LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
-                                              S().kvv[il].as<__half>(), hd);
-        k_nm_idx_score1<true><<<(unsigned) ((o_.n_ctx + 1 + 255) / 256), 256, 0, LV().st_>>>(
-            LV().idxq_.as<float>(), LV().idxw_.as<float>(), S().idxk[il].as<__half>(), LV().idxs_.as<float>(), 0);
-        k_nm_idx_topk<true><<<1, 1024, 0, LV().st_>>>(LV().idxs_.as<float>(), o_.n_ctx + 1, LV().idxsel_.as<int>(), ITK_ + 1, ITK_, 1, 0, 0);
-        k_nm_attn_sel_ds<<<dim3((unsigned) HQR_, (unsigned) NM_SEL_NS), 256, 0, LV().st_>>>(
-            LV().qk_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), LV().idxsel_.as<int>(), ITK_, NM_SEL_NS,
-            LV().idxpart_.as<float>(), hd, c_.attn_scale);
-        k_nm_attn_sel_dm<<<(unsigned) HQR_, 256, 0, LV().st_>>>(LV().idxpart_.as<float>(), NM_SEL_NS, LV().ao_.as<float>(),
-                                                                (nm_q8_1 *) LV().ao8_.p, hd);
+    if (nt == 1) {
+        if (idx_on_ && apos() >= ITK_) {   // the selection: scores -> top idx_topk -> attention over the picks
+            const int hd = HD_;
+            k_nm_kv_store1<<<1, hd, 0, LV().st_>>>(LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
+                                                  S().kvv[il].as<__half>(), hd);
+            k_nm_idx_score1<true><<<(unsigned) ((o_.n_ctx + 1 + 255) / 256), 256, 0, LV().st_>>>(
+                LV().idxq_.as<float>(), LV().idxw_.as<float>(), S().idxk[il].as<__half>(), LV().idxs_.as<float>(), 0);
+            k_nm_idx_topk<true><<<1, 1024, 0, LV().st_>>>(LV().idxs_.as<float>(), o_.n_ctx + 1, LV().idxsel_.as<int>(), ITK_ + 1, ITK_, 1, 0, 0);
+            k_nm_attn_sel_ds<<<dim3((unsigned) HQR_, (unsigned) NM_SEL_NS, 1), 256, 0, LV().st_>>>(
+                LV().qk_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), LV().idxsel_.as<int>(), ITK_, NM_SEL_NS,
+                LV().idxpart_.as<float>(), hd, c_.attn_scale, qcap, ldsel, partcap);
+            k_nm_attn_sel_dm<<<dim3((unsigned) HQR_, 1), 256, 0, LV().st_>>>(LV().idxpart_.as<float>(), NM_SEL_NS, LV().ao_.as<float>(),
+                                                                           (nm_q8_1 *) LV().ao8_.p, hd, qcap, partcap, q8cap);
+        } else {
+            k_nm_attn<<<HQR_, HD_, 0, LV().st_>>>(LV().qk_.as<float>(), LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
+                                                  S().kvv[il].as<__half>(), LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, HD_, c_.attn_scale);
+        }
     } else {
-        k_nm_attn<<<HQR_, HD_, 0, LV().st_>>>(LV().qk_.as<float>(), LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
-                                              S().kvv[il].as<__half>(), LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, HD_, c_.attn_scale);
+        // N1: the nt columns' KV rows first (every column reads its predecessors' rows), then one kernel over (head, column)
+        const int hd = HD_;
+        k_nm_kv_store_m<<<(unsigned) nt, 256, 0, LV().st_>>>(LV().kd_.as<float>(), LV().vd_.as<float>(), S().kvk[il].as<__half>(),
+                                                             S().kvv[il].as<__half>(), hd, hd, hd);
+        if (idx_on_ && apos() >= ITK_) {
+            const int ldsc = o_.n_ctx + 1;
+            k_nm_idx_score1_m<<<dim3((unsigned) ((o_.n_ctx + 1 + 255) / 256), (unsigned) nt), 256, 0, LV().st_>>>(
+                LV().idxq_.as<float>(), LV().idxw_.as<float>(), S().idxk[il].as<__half>(), LV().idxs_.as<float>(), ldsc, NM_IH * NM_ID, NM_IH);
+            k_nm_idx_topk_m<<<(unsigned) nt, 1024, 0, LV().st_>>>(LV().idxs_.as<float>(), ldsc, LV().idxsel_.as<int>(), ldsel, ITK_);
+            k_nm_attn_sel_ds<<<dim3((unsigned) HQR_, (unsigned) NM_SEL_NS, (unsigned) nt), 256, 0, LV().st_>>>(
+                LV().qk_.as<float>(), S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), LV().idxsel_.as<int>(), ITK_, NM_SEL_NS,
+                LV().idxpart_.as<float>(), hd, c_.attn_scale, qcap, ldsel, partcap);
+            k_nm_attn_sel_dm<<<dim3((unsigned) HQR_, (unsigned) nt), 256, 0, LV().st_>>>(
+                LV().idxpart_.as<float>(), NM_SEL_NS, LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, hd, qcap, partcap, q8cap);
+        } else {
+            k_nm_attn_nt<<<dim3((unsigned) HQR_, (unsigned) nt), 256, 0, LV().st_>>>(LV().qk_.as<float>(), S().kvk[il].as<__half>(),
+                S().kvv[il].as<__half>(), LV().ao_.as<float>(), (nm_q8_1 *) LV().ao8_.p, hd, c_.attn_scale, qcap, qcap, q8cap);
+        }
     }
     nm_dbg("attn_out", il, LV().ao_.as<float>(), HQR_ * HD_);
     nm_tr("attn wo", il);
     if (il >= c_.n_layer) {   // the MTP draft layer: the mixer's output alone (no hyper-connection, no write)
-        mv(il, "attn_output.weight", LV().ao_.as<float>(), LV().ao8_.p, LV().out_.as<float>());
+        mv(il, "attn_output.weight", LV().ao_.as<float>(), LV().ao8_.p, LV().out_.as<float>(), true, nullptr, nullptr, qcap, E_);
         return false;
     }
-    return mv_wo_hc(il, "attn_output.weight", LV().ao_.as<float>(), LV().ao8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
+    return mv_wo_hc(il, "attn_output.weight", LV().ao_.as<float>(), LV().ao8_.p, "hc_attn_mix.weight", "hc_attn_write.weight", qcap);
 }
 
 bool Nemochonk::run_gdp(int il) {
     const int H = HR_, DL = DL_, VG = VG_, SR = SR_;
-    const int D = conv_dim_r();
+    const int D = conv_dim_r(), nt = nm_nt_;
+    const int qcap = HQR_ * HD_;   // ao_'s row capacity (the gate output lands there)
     float * qkv = LV().qkv_.as<float>();
     const size_t oq = 0, ok = (size_t) H * DL, ov = (size_t) H * DL * (1 + SR);
     nm_tr("gdp qkv", il);
@@ -3465,11 +3933,12 @@ bool Nemochonk::run_gdp(int il) {
         const DevMat * Ws[4] = {&M(il, "attn_q.weight"), &M(il, "attn_k.weight"), &M(il, "attn_v.weight"), &M(il, "attn_gate.weight")};
         const void * ys[4] = {LV().aq8_.p, LV().aq8_.p, LV().aq8_.p, LV().aq8_.p};
         float * os[4] = {qkv + oq, qkv + ok, qkv + ov, LV().ao_.as<float>()};
-        if (nm_no_mv() || !mv_q8_quad(Ws, ys, os, LV().st_)) {
-            mv(il, "attn_q.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + oq);
-            mv(il, "attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + ok);
-            mv(il, "attn_v.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + ov);
-            mv(il, "attn_gate.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().ao_.as<float>());
+        const int64_t ocol[4] = {D, D, D, qcap};
+        if (nm_no_mv() || !mv_q8_quad(Ws, ys, os, LV().st_, nullptr, nt, ocol)) {
+            mv(il, "attn_q.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + oq, true, nullptr, nullptr, E_, D);
+            mv(il, "attn_k.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + ok, true, nullptr, nullptr, E_, D);
+            mv(il, "attn_v.weight", LV().xa_.as<float>(), LV().aq8_.p, qkv + ov, true, nullptr, nullptr, E_, D);
+            mv(il, "attn_gate.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().ao_.as<float>(), true, nullptr, nullptr, E_, qcap);
         }
     }
     nm_tr("gdp conv", il);
@@ -3484,15 +3953,15 @@ bool Nemochonk::run_gdp(int il) {
         A.ga = LV().galpha_.as<float>(); A.gb = LV().gbeta_.as<float>(); A.gg = LV().gg_.as<float>();
         A.ssm = S().ssm[il].as<float>(); A.gdp = LV().gdp_.as<float>(); A.gdp8 = (nm_q8_1 *) LV().gdp8_.p;
         A.E = E_; A.H = H; A.H3 = SR * H; A.DL = DL; A.VG = VG; A.SR = SR; A.D = D;
+        A.xas = E_; A.qkvs = D; A.gas = H; A.gbs = SR * H; A.ggs = H; A.gdps = H * VG; A.gq8s = H * VG / 32; A.gates = qcap; A.kss = E_ + D;
         A.eps = c_.eps; A.dmin = c_.decay_min; A.scale = 1.0f / sqrtf((float) DL);
-        // N1: the decode-path verify (nm_defer_): what commit(a) re-runs this column from - the input xa and the
-        // pre-conv qkv row - the mixer saves into ksav; the state advances here as decode's would
-        if (nm_defer_ && S().ksav.size() > (size_t) il && S().ksav[il].p && nm_col_ < NM_MTP_K)
-            A.ksv = S().ksav[il].as<float>() + (size_t) nm_col_ * (size_t) (E_ + D);
+        // N1: the decode-path verify (nm_defer_): what commit(a) re-runs the columns from - the input xa and the
+        // pre-conv qkv row - the mixer saves into ksav row c; the state advances here as decode's would
+        if (nm_defer_ && S().ksav.size() > (size_t) il && S().ksav[il].p) A.ksv = S().ksav[il].as<float>();
         A.bar = LV().bar_.as<unsigned>(); A.target = nm_off(bar_next_[cur_slot()] + (unsigned) G, bar_base_[cur_slot()]);
         A.err = (int *) LV().bar_.as<unsigned>() + 1; A.lim = nm_lim2(LV().dev_);
         bar_next_[cur_slot()] += 3u * (unsigned) G;
-        k_nm_gdp_mix<<<G, 256, 0, LV().st_>>>(A);
+        nm_launch_gdp_mix(A, nt, G, LV().st_);
         nm_dbg("qkv_conv_norm", il, qkv, D);
         nm_dbg("gdn_alpha", il, LV().galpha_.as<float>(), H);
         nm_dbg("gdn_beta", il, LV().gbeta_.as<float>(), SR * H);
@@ -3517,20 +3986,22 @@ bool Nemochonk::run_gdp(int il) {
         nm_dbg("gdp_normed", il, LV().gdp_.as<float>(), H * VG);
     }
     nm_tr("gdp wo", il);
-    return mv_wo_hc(il, "attn_output.weight", LV().gdp_.as<float>(), LV().gdp8_.p, "hc_attn_mix.weight", "hc_attn_write.weight");
+    return mv_wo_hc(il, "attn_output.weight", LV().gdp_.as<float>(), LV().gdp8_.p, "hc_attn_mix.weight", "hc_attn_write.weight", H * VG);
 }
 
 bool Nemochonk::run_ffn(int il) {
     const int F = (int) M(il, "ffn_up.weight").L.N;   // the rows this rank holds
+    const int nt = nm_nt_;
+    const int mcap = std::max(12288, FD_) / NG_;      // mid_'s row capacity (the fused MoE's shared expert rows too)
     read_hc(il, "hc_ffn_read.weight", "ffn_norm.weight", LV().xa_.as<float>(), LV().aq8_.p);
     nm_dbg("ffn_in", il, LV().xa_.as<float>(), E_);
     nm_tr("ffn up", il, "start");
-    mv(il, "ffn_up.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().mid_.as<float>());
+    mv(il, "ffn_up.weight", LV().xa_.as<float>(), LV().aq8_.p, LV().mid_.as<float>(), true, nullptr, nullptr, E_, mcap);
     nm_dbg("ffn_up", il, LV().mid_.as<float>(), F);
-    k_nm_relu2<<<(F + 255) / 256, 256, 0, LV().st_>>>(LV().mid_.as<float>(), (nm_q8_1 *) LV().mid8_.p, F, c_.relu_clamp);
+    k_nm_relu2<<<((nt * F + 255) / 256), 256, 0, LV().st_>>>(LV().mid_.as<float>(), (nm_q8_1 *) LV().mid8_.p, (int64_t) nt * F, c_.relu_clamp);
     nm_dbg("ffn_relu2", il, LV().mid_.as<float>(), F);
     nm_tr("ffn down", il);
-    const bool wrote = mv_wo_hc(il, "ffn_down.weight", LV().mid_.as<float>(), LV().mid8_.p, "hc_ffn_mix.weight", "hc_ffn_write.weight");
+    const bool wrote = mv_wo_hc(il, "ffn_down.weight", LV().mid_.as<float>(), LV().mid8_.p, "hc_ffn_mix.weight", "hc_ffn_write.weight", mcap);
     nm_dbg("ffn_down", il, LV().out_.as<float>(), E_);
     return wrote;
 }
@@ -3566,11 +4037,16 @@ bool Nemochonk::run_moe_fused(int il) {
     const DevMat & Su = M(il, "ffn_up_shexp.weight"), & Sd = M(il, "ffn_down_shexp.weight");
     const DevMat & Wg = M(il, "ffn_gate_inp.weight"), & Ld = M(il, "ffn_latent_down.weight"), & Lu = M(il, "ffn_latent_up.weight");
     const DevMat & Wu = M(il, "ffn_up_exps.weight"), & Wd = M(il, "ffn_down_exps.weight");
-    const int G = ffn_g_;
+    const int G = ffn_g_, nt = nm_nt_;
+    const int mcap = std::max(12288, FD_) / NG_;   // mid8_'s float capacity (the shared expert's up rows)
     const bool two = paired_ && !nm_nosum();
     NmFfnArgs A{};
     A.E = E; A.L = L; A.NE = NE; A.NZ = NZ; A.F = (int) Su.L.N; A.FR = (int) Wu.L.N;
     A.K1 = E / NG_; A.KL = L / NG_; A.rank = LV().rank_;
+    A.nt = nt;
+    A.dbg = nm_dbg_on() ? 1 : 0;
+    A.aqs = E / 32; A.shqs = mcap / 32; A.lat8s = L / 32;   // q8_1 blocks a column
+    A.gs = NE + L; A.ls = L; A.dns = NZ * L; A.idss = NZ; A.wtss = NZ; A.ous = 2 * E; A.xbs = E;   // floats a column
     A.n_shu = A.F / 64; A.n_shd = E / 64; A.n_rt = NE / 64; A.n_ld = L / 64;
     A.two = two ? 1 : 0;
     A.bias_on_logits = c_.bias_on_logits ? 1 : 0;
@@ -3606,14 +4082,18 @@ bool Nemochonk::run_moe_fused(int il) {
     A.bar = LV().bar_.as<unsigned>();
     A.target = nm_off(bar_next_[cur_slot()] + (unsigned) G, bar_base_[cur_slot()]);
     bar_next_[cur_slot()] += (two ? 8u : 6u) * (unsigned) G;   // paired: 8 barriers, unpaired: 6
-    const int64_t yneed = std::max<int64_t>(E / NG_, (int64_t) (E / 32) * 9);   // float router / staged q8 activation words
-    const size_t sm = (size_t) (512 / 64 + 1) * 64 * sizeof(float) + (size_t) (yneed + 32) * 4;
+    // N1: red (S x 64 floats), dst (64 floats a column), ybuf (a column's staged q8 ints: the widest of the units)
+    const int yk = std::max(std::max(E, (int) A.F), std::max((int) A.K1, std::max((int) A.KL, std::max(L, (int) A.FR))));
+    // ints a column: the widest unit's staged q8_1 activation; the nt = 1 router stages its K1 floats beside them
+    const int yints = nt == 1 ? std::max((yk / 32) * 9, (int) A.K1) : (yk / 32) * 9;
+    const size_t sm = (size_t) (512 / 64 * 64 + 64 * nt + nt * yints) * sizeof(float);
     if (nm_fts_on() && n_past_ == nm_fts_pos() && S().tsb.p)
         A.ts = (unsigned long long *) S().tsb.p + (size_t) il * 64 * 28;
     nm_tr("moe ffn fused", il);
-    k_nm_ffn<<<G, 512, sm, LV().st_>>>(A);
+    nm_launch_ffn(A, nt, G, sm, LV().st_);
     if (nm_dbg_on()) {   // the phases are inside the kernel: these are the block's final values
-        nm_dbg("ffn_moe_logits", il, A.glat, NE);
+        nm_dbg("ffn_moe_logits", il, A.ou, NE);
+        nm_dbg("ffn_moe_ld", il, A.ou + NE, L);
         nm_dbg_int("ffn_moe_topk", il, A.ids, NZ);
         nm_dbg("ffn_moe_weights_scaled", il, A.wts, NZ);
         nm_dbg("ffn_routed_norm", il, A.lat, L);
@@ -3629,7 +4109,7 @@ void Nemochonk::nm_fts_print() {
     static const bool once = [] {
         G9_CK(hipSetDevice(0));
         hipFuncAttributes fa{};
-        if (hipFuncGetAttributes(&fa, (const void *) k_nm_ffn) == hipSuccess)
+        if (hipFuncGetAttributes(&fa, (const void *) k_nm_ffn<1>) == hipSuccess)
             printf("nmts k_nm_ffn: regs=%d lds=%zu maxthr=%d vshared=%zu\n", fa.numRegs, (size_t) fa.sharedSizeBytes, fa.maxThreadsPerBlock,
                    (size_t) fa.localSizeBytes);
         return true;
@@ -3913,6 +4393,7 @@ uint64_t Nemochonk::nm_graph_key(int si, int r) const {
     mix((uint64_t) si); mix((uint64_t) r); mix((uint64_t) ffn_g_);
     mix((uint64_t) (idx_on_ && n_past_ >= ITK_));   // the selection's kernels are a different graph
     mix((uint64_t) (nm_no_head_ ? 1 : 0));         // the verify's columns: no head in the recorded body (forward_n does it)
+    mix((uint64_t) nm_nt_);                        // N1: the columns of the pass (the kernels' nt and the grid shapes)
     mix((uintptr_t) v.streams_.p); mix((uintptr_t) v.bar_.p); mix((uintptr_t) v.logits_.p);
     return h;
 }
@@ -3934,17 +4415,32 @@ void Nemochonk::nm_run_side(int s, int r) {
     const uint32_t seq0 = C ? C->seq[r] : 0;
     const bool was = G.dg.has(key);
     G.dg.launch(key, LV().st_, body);
-    if (!was) {   // recorded by this pass: what it advanced the host's counters by is the replay's advance
-        G.bar_d = bar_next_[si] - bar0;
-        G.seq_d = (C ? C->seq[r] : 0) - seq0;
+    if (!was) {   // recorded by this pass: what it advanced the host's counters by is the replay's advance (a key)
+        G.bar_dk[key] = bar_next_[si] - bar0;
+        G.seq_dk[key] = (C ? C->seq[r] : 0) - seq0;
     } else {
-        bar_next_[si] = bar0 + G.bar_d;
-        if (C) C->seq[r] = seq0 + G.seq_d;
+        bar_next_[si] = bar0 + G.bar_dk[key];
+        if (C) C->seq[r] = seq0 + G.seq_dk[key];
     }
 }
 
 void Nemochonk::pass(int32_t token) {
-    if (!idx_on_ && n_past_ + 1 > c_.idx_topk)
+    const int ont = nm_nt_;
+    nm_nt_ = 1;
+    pass_impl(&token, 1);
+    nm_nt_ = ont;
+}
+
+void Nemochonk::pass_n(const int32_t * toks, int n) {
+    if (n < 1 || n > NM_MTP_K) throw std::runtime_error("nemochonk: pass_n 1 .. " + std::to_string(NM_MTP_K) + " tokens");
+    const int ont = nm_nt_;
+    nm_nt_ = n;
+    pass_impl(toks, n);
+    nm_nt_ = ont;
+}
+
+void Nemochonk::pass_impl(const int32_t * toks, int n) {
+    if (!idx_on_ && n_past_ + n > c_.idx_topk)
         throw std::runtime_error("nemochonk: position " + std::to_string(n_past_) + " is past the dense attention limit (" +
                                  std::to_string(c_.idx_topk) + "): the lightning indexer is off or its tensors are missing");
     nm_dbg_cur = n_past_;
@@ -3953,13 +4449,13 @@ void Nemochonk::pass(int32_t token) {
     if (NG_ > 1) {
         std::thread w;
         werr_ = nullptr;
-        w = std::thread([this, token] {
+        w = std::thread([this, toks, n] {
             nm_worker = true;
-            try { pass_rank(token, 1); } catch (...) { werr_ = std::current_exception(); }
+            try { pass_rank_n(toks, n, 1); } catch (...) { werr_ = std::current_exception(); }
             nm_worker = false;
         });
         try {
-            pass_rank(token, 0);
+            pass_rank_n(toks, n, 0);
         } catch (...) {
             w.join();
             throw;
@@ -3967,34 +4463,40 @@ void Nemochonk::pass(int32_t token) {
         w.join();
         if (werr_) { const std::exception_ptr e = werr_; werr_ = nullptr; std::rethrow_exception(e); }
     } else {
-        pass_rank(token, 0);
+        pass_rank_n(toks, n, 0);
     }
     if (nm_fts_on() && n_past_ == nm_fts_pos()) nm_fts_print();
     for (auto & c : comms_) c->check();
 }
 
 void Nemochonk::head() {
-    k_nm_read<<<1, 512, 0, LV().st_>>>(LV().streams_.as<float>(), Gl("hc_head_read.weight"), Gl("output_norm.weight"), LV().xf_.as<float>(),
-                                      (nm_q8_1 *) LV().xf8_.p, E_, c_.eps);
+    const int nt = nm_nt_;
+    k_nm_read<<<dim3(1, (unsigned) nt), 512, 0, LV().st_>>>(LV().streams_.as<float>(), Gl("hc_head_read.weight"), Gl("output_norm.weight"),
+                                                           LV().xf_.as<float>(), (nm_q8_1 *) LV().xf8_.p, E_, c_.eps);
     nm_dbg("result_norm", -1, LV().xf_.as<float>(), E_);
     const DevMat & W = lm();
     if (!nm_no_mv()) {
-        if (W.quant()) mv_q8(W, 0, LV().xf8_.p, E_ / QK8, LV().logits_.as<float>(), W.L.N, 1, LV().st_);
-        else mv_f32(W, 0, LV().xf_.as<float>(), E_, LV().logits_.as<float>(), W.L.N, 1, LV().st_);
+        if (W.quant()) mv_q8(W, 0, LV().xf8_.p, E_ / QK8, LV().logits_.as<float>(), W.L.N, nt, LV().st_);
+        else mv_f32(W, 0, LV().xf_.as<float>(), E_, LV().logits_.as<float>(), W.L.N, nt, LV().st_);
     }
 }
 
-void Nemochonk::pass_rank(int32_t token, int r) {
-    // the embedding row to this rank's card of the first side (plain: a copy is not ordered before a replayed graph)
+void Nemochonk::pass_rank(int32_t token, int r) { pass_rank_n(&token, 1, r); }
+
+void Nemochonk::pass_rank_n(const int32_t * toks, int n, int r) {
+    // the embedding rows to this rank's card of the first side (plain: a copy is not ordered before a replayed graph)
     set_live(slot_of(0, r));
     nm_prof_mark(NM_INIT, LV().st_);
     G9_CK(hipEventSynchronize(LV().pin_ev_));
-    embed_row(f_, *emb_, token, LV().pin_);
-    G9_CK(hipMemcpyAsync(LV().embd_d_.p, LV().pin_, (size_t) E_ * 4, hipMemcpyHostToDevice, LV().st_));
+    for (int c = 0; c < n; ++c) embed_row(f_, *emb_, toks[c], LV().pin_ + (size_t) c * E_);
+    G9_CK(hipMemcpyAsync(LV().embd_d_.p, LV().pin_, (size_t) n * E_ * 4, hipMemcpyHostToDevice, LV().st_));
     G9_CK(hipEventRecord(LV().pin_ev_, LV().st_));
     static const float pert = getenv("G9_NM_PERTURB") ? (float) atof(getenv("G9_NM_PERTURB")) : 0.0f;
     nm_dbg("embd", -1, LV().embd_d_.as<float>(), E_);
-    k_nm_init<<<(E_ + 255) / 256, 256, 0, LV().st_>>>(LV().embd_d_.as<float>(), LV().streams_.as<float>(), E_, pert);
+    if (n == 1)
+        k_nm_init<<<(E_ + 255) / 256, 256, 0, LV().st_>>>(LV().embd_d_.as<float>(), LV().streams_.as<float>(), E_, pert);
+    else
+        k_nm_init_n<<<dim3((E_ + 255) / 256, (unsigned) n), 256, 0, LV().st_>>>(LV().embd_d_.as<float>(), LV().streams_.as<float>(), E_);
     nm_dbg("streams0", -1, LV().streams_.as<float>(), 3 * E_);
     nm_prof_mark(NM_INIT, LV().st_);
     for (int s = 0; s < nside_; ++s) {
@@ -4006,20 +4508,19 @@ void Nemochonk::pass_rank(int32_t token, int r) {
             // stream-relative copies only: a blocking hipMemcpy (the legacy stream) while the other rank's thread
             // captures its graph makes HIP fail ("the legacy stream would depend on a capturing stream")
             G9_CK(hipStreamSynchronize(LV().st_));
-            float * xf = LV().xfer_ + (size_t) (s - 1) * 3 * E_;
-            G9_CK(hipMemcpyAsync(xf, LV().streams_.p, (size_t) 3 * E_ * 4, hipMemcpyDeviceToHost, LV().st_));
+            float * xf = LV().xfer_ + (size_t) (s - 1) * NM_MTP_K * 3 * E_;
+            G9_CK(hipMemcpyAsync(xf, LV().streams_.p, (size_t) n * 3 * E_ * 4, hipMemcpyDeviceToHost, LV().st_));
             G9_CK(hipStreamSynchronize(LV().st_));
             set_live(slot_of(s, r));
-            G9_CK(hipMemcpyAsync(LV().streams_.p, xf, (size_t) 3 * E_ * 4, hipMemcpyHostToDevice, LV().st_));
+            G9_CK(hipMemcpyAsync(LV().streams_.p, xf, (size_t) n * 3 * E_ * 4, hipMemcpyHostToDevice, LV().st_));
         }
         set_live(slot_of(s, r));
-        nm_step_write(s, r);   // the token's position and the pass's bases, before anything of the side runs
+        nm_step_write(s, r);   // the first token's position and the pass's bases, before anything of the side runs
         nm_run_side(s, r);
     }
     nm_tr("head", -1);
     nm_prof_mark(NM_HEAD, LV().st_);
     set_live(slot_of(home_side(), r));
-    nm_prof_mark(NM_HEAD, LV().st_);
     nm_prof_pass_done(LV().st_);
 }
 
@@ -4125,6 +4626,8 @@ const float * Nemochonk::mtp_step(int32_t token, int pos, int hsrc, bool head) {
     if (!mtp_on_) throw std::runtime_error("nemochonk: no MTP head loaded");
     if (pos < 0 || pos > o_.n_ctx) throw std::runtime_error("nemochonk: draft position " + std::to_string(pos) + " is outside the context");
     const int il = c_.n_layer, E = E_;
+    const int ontsv = nm_nt_;
+    nm_nt_ = 1;   // the draft's layer is one column (the decode kernels' nt = 1 path)
     nm_dbg_cur = pos;
     mtp_dpos_ = pos;
     nm_seq_alloc();
@@ -4219,6 +4722,7 @@ const float * Nemochonk::mtp_step(int32_t token, int pos, int hsrc, bool head) {
         }
     });
     mtp_dpos_ = -1;
+    nm_nt_ = ontsv;
     for (auto & c : comms_) c->check();
     if (getenv("G9_NM_MTP_TRACE"))
         fprintf(stderr, "nm mtp step pos %d tok %d hsrc %d: pair sums %u %u, bar %u\n", pos, token, hsrc,
@@ -4392,17 +4896,16 @@ void Nemochonk::commit(int a) {
                 if (!any) continue;
                 nm_live(si);
                 const int D = conv_dim_r();
-                const size_t per = (size_t) (E_ + D) * 4;
+                const int per = E_ + D;   // a column's saved row (xa then the raw qkv), floats
                 for (int il = lo; il < hi; ++il) {
                     if (!c_.is_recr[il] || !T.ksav[il].p) continue;
-                    for (int col = 0; col < a; ++col) {
-                        const float * ks = (const float *) ((const char *) T.ksav[il].p + (size_t) col * per);
-                        float * qkv = (float *) ((char *) ks + (size_t) E_ * 4);
-                        if (ctr && r == 0 && il == lo + 3)
-                            fprintf(stderr, "nm commit: rank %d si %d il %d col %d ks %p qkv %p ssm %p barn %u base %u\n", r, si, il, col,
-                                    (const void *) ks, (void *) qkv, T.ssm[il].p, bar_next_[si], bar_base_[si]);
-                        gdp_mix_run(il, ks, qkv);
-                    }
+                    const float * ks = T.ksav[il].as<float>();
+                    float * qkv = (float *) (ks + E_);
+                    if (ctr && r == 0 && il == lo + 3)
+                        fprintf(stderr, "nm commit: rank %d si %d il %d ks %p qkv %p ssm %p barn %u base %u\n", r, si, il,
+                                (const void *) ks, (void *) qkv, T.ssm[il].p, bar_next_[si], bar_base_[si]);
+                    // one launch a layer, a columns: the mixer's own recurrence over the accepted prefix
+                    gdp_mix_run(il, ks, qkv, a, per, per);
                 }
             }
         });
@@ -4477,36 +4980,73 @@ void Nemochonk::forward_n(const int32_t * toks, int n) {
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("nemochonk: context full");
     const int base = n_past_;
     const bool od = nm_defer_, oh = nm_no_head_;
+    if (!nm_tl_live) set_live(slot_of(home_side(), 0));
     state_save_vram();   // the state the columns start from: commit(a) comes back here and re-runs the accepted prefix
     nm_vbase_ = base;
-    nm_defer_ = true; nm_no_head_ = true;
-    for (int i = 0; i < n; ++i) {
-        n_past_ = base + i;
-        nm_col_ = i;
-        pass(toks[i]);
-        for (int r = 0; r < NG_; ++r) {   // the column's output-normed h row into xf_ row i
+    nm_defer_ = true;
+    const bool nt = n > 1 && nm_nt_possible(base, n);
+    if (getenv("G9_NM_NT_DBG")) fprintf(stderr, "nm forward_n n %d base %d: %s\n", n, base, nt ? "nt columns" : "one column a pass");
+    if (nt) {
+        // N1: one pass, n columns: decode's own kernels with a column count (their rows and the state are decode's)
+        nm_no_head_ = false;
+        nm_col_ = 0;
+        pass_n(toks, n);   // the head is in the pass (its n h rows and n logit rows)
+    } else {
+        nm_no_head_ = true;
+        for (int i = 0; i < n; ++i) {
+            n_past_ = base + i;
+            nm_col_ = i;
+            pass(toks[i]);
+            for (int r = 0; r < NG_; ++r) {   // the column's output-normed h row into xf_ row i
+                const int si = slot_of(home_side(), r);
+                nm_live(si);
+                NmLive & v = live_[si];
+                k_nm_read<<<1, 512, 0, v.st_>>>(v.streams_.as<float>(), slots_[si].w.vec("hc_head_read.weight"),
+                                                slots_[si].w.vec("output_norm.weight"), v.xf_.as<float>() + (size_t) i * E_,
+                                                (nm_q8_1 *) v.xf8_.p + (size_t) i * (q8_bytes(E_) / sizeof(nm_q8_1)), E_, c_.eps);
+            }
+        }
+        n_past_ = base; nm_col_ = 0;
+        for (int r = 0; r < NG_; ++r) {   // the n logit rows: one n-column matvec (mv_q8's columns are decode's own sums)
             const int si = slot_of(home_side(), r);
             nm_live(si);
             NmLive & v = live_[si];
-            k_nm_read<<<1, 512, 0, v.st_>>>(v.streams_.as<float>(), slots_[si].w.vec("hc_head_read.weight"), slots_[si].w.vec("output_norm.weight"),
-                                            v.xf_.as<float>() + (size_t) i * E_, (nm_q8_1 *) v.xf8_.p + (size_t) i * (q8_bytes(E_) / sizeof(nm_q8_1)), E_,
-                                            c_.eps);
+            const DevMat & W = lm();
+            if (!nm_no_mv()) {
+                if (W.quant()) mv_q8(W, 0, v.xf8_.p, E_ / QK8, v.logits_.as<float>(), W.L.N, n, v.st_);
+                else mv_f32(W, 0, v.xf_.as<float>(), E_, v.logits_.as<float>(), W.L.N, n, v.st_);
+            }
         }
     }
-    n_past_ = base; nm_col_ = 0;
     nm_defer_ = od; nm_no_head_ = oh;
-    for (int r = 0; r < NG_; ++r) {   // the n logit rows: one n-column matvec (mv_q8's columns are decode's own sums)
-        const int si = slot_of(home_side(), r);
-        nm_live(si);
-        NmLive & v = live_[si];
-        const DevMat & W = lm();
-        if (!nm_no_mv()) {
-            if (W.quant()) mv_q8(W, 0, v.xf8_.p, E_ / QK8, v.logits_.as<float>(), W.L.N, n, v.st_);
-            else mv_f32(W, 0, v.xf_.as<float>(), E_, v.logits_.as<float>(), W.L.N, n, v.st_);
-        }
-    }
     nm_live(slot_of(home_side(), 0));
     pf_last_P_ = n;
+}
+
+int Nemochonk::nm_ffn_sm(int nt) const {
+    const int L = c_.moe_latent, FR = std::max(FD_, 1) / NG_, K1 = E_ / NG_, KL = L / NG_;
+    const int k = std::max(std::max(E_, FR), std::max(K1, std::max(KL, L)));
+    const int yints = (k / 32) * 9;   // ints a column (the staged q8_1 activation of the widest unit)
+    return (int) ((8 * 64 + 64 * nt + nt * yints + 32) * 4);   // red (8 x 64), dst (64 a column), ybuf
+}
+
+bool Nemochonk::nm_nt_possible(int base, int n) const {
+    if (n < 2 || n > NM_MTP_K) return false;
+    static const bool nt_off = [] { const char * e = getenv("G9_NM_NT"); return e && *e && atoi(e) == 0; }();   // A/B: the per-column pass
+    if (nt_off) return false;
+    if (nm_no_mv() || nm_nosum() || nm_fts_on()) return false;
+    static const char * off[] = {"G9_NM_NOFUSE", "G9_NM_NOGDPMIX", "G9_NM_WOHC", "G9_NM_MOE_HOST", "G9_NM_GDP_OLD"};
+    for (const char * e : off) if (getenv(e) && *getenv(e)) return false;
+    if (nm_ffn_sm(n) > 32 * 1024) return false;   // the dynamic shared memory a block may take by default
+    if (idx_on_ && base < ITK_ && base + n > ITK_) return false;   // the columns straddle the selection's threshold
+    const int H = HR_, G = ffn_g_, n_dr = H + SR_ * H;
+    if (!(G > n_dr && G >= H && DL_ == 128)) return false;   // the GDP mixer's block/unit shape
+    if (G < E_ / 64) return false;                           // the fused block's shared-down / latent-up row groups
+    const int ntail1 = (c_.n_expert_used * (c_.moe_latent / 64)) % G;   // phase 4's split tail: its temp lives in glat
+    if (ntail1 * 64 > c_.n_expert + c_.moe_latent) return false;
+    for (int il = 0; il < c_.n_layer; ++il)
+        if (c_.n_ff_exp[il] && !mffn_ok(il)) return false;
+    return true;
 }
 
 const float * Nemochonk::h_n(int i) const {
@@ -4629,9 +5169,9 @@ void Nemochonk::state_restore_vram() {
 
 // gdp_mix's launch for a layer from a given input row (commit(a)'s re-run of a verify column): the layer's state,
 // vectors and scratch are the live slot's; xa and qkv are the saved column's
-void Nemochonk::gdp_mix_run(int il, const float * xa, float * qkv) {
+void Nemochonk::gdp_mix_run(int il, const float * xa, float * qkv, int nt, int xas, int qkvs) {
     const int H = HR_, DL = DL_, VG = VG_, SR = SR_, D = conv_dim_r();
-    const int G = ffn_g_;
+    const int G = ffn_g_, qcap = HQR_ * HD_;
     NmGdpArgs A{};
     A.ksv = nullptr;
     A.qkv = qkv; A.conv_st = S().convs[il].as<float>(); A.conv_w = GV(il, 0);
@@ -4640,11 +5180,12 @@ void Nemochonk::gdp_mix_run(int il, const float * xa, float * qkv) {
     A.ga = LV().galpha_.as<float>(); A.gb = LV().gbeta_.as<float>(); A.gg = LV().gg_.as<float>();
     A.ssm = S().ssm[il].as<float>(); A.gdp = LV().gdp_.as<float>(); A.gdp8 = (nm_q8_1 *) LV().gdp8_.p;
     A.E = E_; A.H = H; A.H3 = SR * H; A.DL = DL; A.VG = VG; A.SR = SR; A.D = D;
+    A.xas = xas; A.qkvs = qkvs; A.gas = H; A.gbs = SR * H; A.ggs = H; A.gdps = H * VG; A.gq8s = H * VG / 32; A.gates = qcap; A.kss = E_ + D;
     A.eps = c_.eps; A.dmin = c_.decay_min; A.scale = 1.0f / sqrtf((float) DL);
     A.bar = LV().bar_.as<unsigned>(); A.target = nm_off(bar_next_[cur_slot()] + (unsigned) G, bar_base_[cur_slot()]);
     A.err = (int *) LV().bar_.as<unsigned>() + 1; A.lim = nm_lim2(LV().dev_);
     bar_next_[cur_slot()] += 3u * (unsigned) G;
-    k_nm_gdp_mix<<<G, 256, 0, LV().st_>>>(A);
+    nm_launch_gdp_mix(A, nt, G, LV().st_);
 }
 
 // the draft head's vocabulary: a row view of the trunk's output matrix (this rank's first ids) as Qwen4's mtp_vocab. The

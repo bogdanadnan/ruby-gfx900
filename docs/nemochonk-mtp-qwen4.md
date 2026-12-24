@@ -156,18 +156,19 @@ at that row.
 | 0 | done | `state_save_vram` (0.06 ms), `set_mtp_vocab` / `mtp_topk`, `pf_head_` |
 | 1 = N3 + the rerun removed | **done**: `prefill(..., state_defer)`, `NmSlot::gsv`, `k_nm_gdp_p2<...,WST=false>`, `k_nm_conv_p(..., wst)`, `k_nm_conv_commit`, `Nemochonk::commit(a)`, the server cycle | `commit` **0.3 ms** a cycle; decode **19.3 – 23.1 tok/s** (was 11.5 – 13.2); the state after a deferred 4-token chunk + `commit(a)` **byte-identical** to a plain chunk of a tokens for a = 1..4 (`g9-mtptest`, `G9_MTP_DEFER_TEST=1`) |
 | 2a = N2 (the verify as the decode pass) | **done**, and **verified end to end**: a 200-token greedy reply with `--mtp 3` is byte-identical to `--mtp 0`'s: `forward_n` + the VRAM snapshot + `ksav` + `commit(a)` (decode branch) + `logits_rows` / `h_n(i)` / `logits_n(i)` / `mtp_h_from_xf(i)` + `nm_no_head_`, the server's cycle | **42.8 tok/s** (was 23.1); verify 4 columns **46.1 ms** (= 4 decodes: 45.8), rows **5.3 ms**, commit **0.4 – 1.2 ms** a cycle; the rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4 (`G9_FWDN_TEST=1`) |
-| 2b = N1 (nt columns in the decode kernels) | **not started**: `forward_n` runs the whole pass once a column, so the verify is nt decodes | the amortisation is still open: the verify 46 ms -> the ~15 ms of step 2's estimate |
+| 2b = N1 (nt columns in the decode kernels) | **done**: `pass_n(toks, nt)` / `pass_impl` with `nm_nt_`, the column counts inside `k_nm_gdp_mix`, `k_nm_ffn`, the attention / indexer / head kernels and `mv`, `sum_nt` / `sum_hc_nt`, graphs keyed on nt; `G9_NM_NT=0` falls back to the per-column pass | verify 4 columns **27.6 ms** (was 46.1), rows 5.3, commit 0.6 - 0.8; rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4, and the pass **deterministic** over 3000 repeats (`G9_FWDN_TEST=1 G9_FWDN_FLAKY=3000`); server: verify+rows **28.4 ms** (enq 21.8), **78.3 tok/s** decode against 70.0 - 70.4 with `--mtp 0` |
 | 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft 6.9 -> ~3.4 ms a cycle (pairs); the draft's KV rows from the trunk's h |
 | 4 = N5 tail | | |
 
-The server's cycle now (K = 3, `G9_MTP_TRACE=1`, 5-board split): draft 6.8 ms (3 steps), verify + rows 45.4 ms (the
-enqueue 41.2: the 4 columns 46 ms), accept 0.0 (the top-K rows, 4.3 #8), commit 0.4 — **1.65 drafts accepted a
-cycle**, ~52.8 ms a cycle, i.e. 2.65 tokens a cycle at **50.1 tok/s**.
+The server's cycle with 2b (K = 3, `G9_MTP_TRACE=1`, 5-board split): draft 6.9 ms (3 steps), verify + rows
+**28.5 ms** (the enqueue 21.8: the 4 columns 27.6-30), accept 0.0 (the top-K rows, 4.3 #8), commit 0.3 — **1.83
+drafts accepted a cycle**, ~35.7 ms a cycle, i.e. 2.83 tokens a cycle at **78.3 tok/s**.
 
-**And that is still a loss against plain decode**: `--mtp 0` on the same 5-board split serves **70.0 - 70.4 tok/s**
-(14.2 ms a token), so the MTP has to reach a cycle of <= 37 ms to pay off, i.e. the 4 verify columns from 46 ms to
-<= 27 ms. 2b (N1) is the only lever: at ~15 ms the cycle becomes ~22 ms -> ~120 tok/s. Until then the server is
-better off with `--mtp 0`.
+**That is now above plain decode**: `--mtp 0` on the same 5-board split serves **67.3 - 70.4 tok/s** (14.2 ms a
+token), and a 150-token greedy reply with `--mtp 3` is byte-identical to `--mtp 0`'s (the verify is decode's own
+arithmetic, column by column). What is left of the cycle is the draft (6.9 ms = 3 chained `mtp_step`s, N4's pairs
+take it to ~3.4 ms and 3.4 #2's `mtp_ranks` spawns) and the rows (5.3 ms, 4.3 #8): with both the cycle is ~29 ms
+-> ~95 tok/s.
 
 The decode's own split (G9_NM_PROF, 5 boards, graphs off so launch costs are in it: 16.4 ms a token): **mixer 7.05,
 ffn 6.14, read 2.57**, write 0.43, init 0.17, head 0.04. So N1's two targets are `k_nm_gdp_mix` (32 layers) and
@@ -215,6 +216,42 @@ grid bucket (`idx_score1`: the largest column's key count, as `G.nblk`); the pai
 column-count, so a graph's `bar_d` / `seq_d` / `xseq_d` are recorded per key (already how `NmGraphs` works: one
 `bar_d`, `seq_d` a graph — they become per key). `pass_n` writes the embedding rows of all nt tokens to the first
 side (one H2D copy of nt x E), runs `nm_step_write` with `pos = n_past_`, then per side `nm_run_side(s, r, nt)`.
+
+**As built (step 2b, `G9_FWDN_TEST=1` passes and is deterministic over 3000 repeats).** The kernel table above is a
+wish list; what the verify actually needed was less, because a column must be decode's arithmetic bit for bit:
+
+- `nm_nt_` (1 = decode) with `pass_n(toks, n)` / `pass_impl`, and the kernels taking a template column count
+  (`k_nm_gdp_mix<NT>`, `k_nm_ffn<NT>`, `nm_rg_mv_nt` / `nm_rg_mvf_nt` for the row-group matvecs) or a grid axis over
+  the columns (`k_nm_kv_store_m`, `k_nm_attn_nt`, `k_nm_idx_score1_m` / `k_nm_idx_topk_m`, `k_nm_attn_sel_ds/dm`,
+  `k_nm_read`, `k_nm_write`, `k_nm_init_n`, `head`). `mv_q8_pair` / `mv_q8_quad` take nt with an output stride,
+  `sum_nt` / `sum_hc_nt` exchange an nt * n flat vector in one launch.
+- the buffers are `[nt][capacity]` rows (every q8 buffer `nt` rows of `capacity/32` blocks), the exchange planes are
+  `NMX_CAP = 64 * NM_MTP_K` floats a block slot (the phase-1 row-group partials of all nt columns in one exchange),
+  and the graphs are keyed on `nm_nt_` (the barrier and sequence advances recorded per key).
+- `k_nm_gdp_mix<NT>` loops the columns inside its three barrier phases: the conv window advances a column a step in
+  the same thread, the recurrence keeps `m[32]` in registers across the columns (column c + 1 starts from column c's
+  state), the alpha/beta rows, the l2norms, the gates and the output norms take a column loop each.
+- `k_nm_ffn<NT>` loops the columns in every phase; phase 4 keeps a *column's own* full/tail split (its tail halves
+  meet in the block-0 plane, `glat` the temp), so a column's sums are the decode's.
+- measured: 4 columns **27.6 ms** (a=2..4; 31 on the first call) against 4 decodes 44.5 ms = 1.6x; the verify's rows
+  (5.3 ms) and the commit (0.6 - 0.8 ms) are unchanged. Per-column cost is 6.9 ms against 11.1 for a decode: the
+  weight traffic is shared, the grid barriers (6 a layer in the MoE, 3 in the mixer) and the exchanges are not.
+
+Two bugs the bit-identity test caught (both would have been invisible in a timing benchmark):
+
+1. **the nt = 1 router's staged activation overflowed the new shared size**: the fused kernel's `yints` (the staging
+   words a column) had dropped the original `yneed`'s `E/NG` term, so the decode's `nm_rg_mvf` staged 1536 floats
+   into 864 (writing past the block's dynamic shared memory). Deterministic but wrong: the decode's router logits
+   differed from the verify's. `yints` now takes the `K1` router term for nt = 1 and only the q8 activations for
+   nt > 1 (where the router reads x directly).
+2. **the folded hyper-connection write read peer data it had not waited for**: `k_nm_ts_sum`'s `st` branch
+   (`sum_hc_nt`) looped the columns inside the block's share (`e4 = E/4` a column) while the exchange above wrote
+   `mine` flat over nt * E/4 - blocks 0..2 read what the peer's blocks 3..15 had written, with only their own flags
+   waited (a ~1 % flake in `G9_FWDN_FLAKY`: 4 of 400 passes, the corrupted layer's state and everything after it).
+   The branch now uses the same flat partition as the exchange (and for nt = 1 it is the same partition as before).
+
+Both are worth remembering for N4 / N5: a column loop inside a block must not cross the exchange's block partition,
+and any shared staging size has to be derived from the same units as the kernel's own loops.
 
 ### N2. The verify = `forward_n` + `logits_n` + `commit`
 
@@ -320,7 +357,7 @@ the matvec path there, that is fine for a prompt tail).
 | 0 (done) | `state_save_vram`, `set_mtp_vocab`/`mtp_topk`, `pf_head_` | snapshot 8.3 -> 0.06 ms; draft step 2.12 -> 1.13 ms at 32768 |
 | 1 = N3 + N5's rerun removal | deferred GDP + `commit(a)`; the verify stays a prefill chunk for now | the rerun (60 – 93 ms, 60 % of cycles) -> ~1 ms; a cycle ~129 -> ~84 ms, i.e. ~1.5x the present rate (~18 – 20 tok/s) |
 | 2a (done) = N2 | `forward_n`/`logits_n`/`logits_rows`/`commit(a)`; the verify is decode's own kernels | the verify 105 -> 51.4 ms for 4 rows (46.1 the columns = 4 decodes, 5.3 the rows); a cycle ~84 -> ~61 ms; **42.8 tok/s** |
-| 2b = N1 | nt columns *inside* the decode kernels; the per-column tables; graphs keyed on nt | the verify 46 -> ~15 ms (decode 12.55 + per-column work: 8 experts a token, no share; the head's nt path, below): a cycle ~61 -> ~28 ms = **~90 tok/s** |
+| 2b (done) = N1 | nt columns *inside* the decode kernels; the per-column tables; graphs keyed on nt | the verify 46.1 -> **27.6 ms** for 4 columns (not the ~15 ms estimated: the column loops amortise the weight loads, not the grid barriers and the exchanges, and the MoE phases run the decode's 6 barriers a layer once for nt columns); a cycle ~53 -> **35.7 ms** = **78.3 tok/s** (plain decode 70) |
 | 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft 6.9 -> ~3.4 ms a cycle (pairs); the draft's KV rows from the trunk's h |
 | 4 = N5 tail + the flags | the server at the settle shape, the gap rule; the rows' copy (4.3 #8), `mtp_ranks`' spawns (4.3 #2) | a cycle ~23 ms (verify 15 + draft pairs 3.4 + commit 1 + accept 2.4): at today's acceptance ~65 - 70 tok/s, i.e. parity with the 67.4 baseline; Qwen4's rate (2.42 tokens a cycle) would put it well above |
 

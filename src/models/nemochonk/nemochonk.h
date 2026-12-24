@@ -58,12 +58,11 @@ struct NmSlot {
 };
 
 // a card's recorded decode graphs (G14); a replay does not run the host's side of the pass, so the counters the
-// recording advanced are advanced here by the same amounts
+// recording advanced are advanced here by the same amounts (a graph key: the decode pass's nt columns and variant)
 struct NmGraphs {
     DGraphs dg;
-    unsigned bar_d = 0;     // k_nm_ffn / gdp_mix / wo_hc's barrier counter, a pass
-    uint32_t seq_d = 0;     // this rank's all-reduce sequence, a pass
-    std::map<uint64_t, uint32_t> seq_dk;   // G21: the verify chunk's graphs: the sums its recording issued, a key
+    std::map<uint64_t, unsigned> bar_dk;   // k_nm_ffn / gdp_mix's barrier counter, a pass, a key
+    std::map<uint64_t, uint32_t> seq_dk;   // the all-reduce sequence a recording issued, a key (G21's chunk graphs too)
 };
 
 // a slot's live state (one a rank: rank 0's thread and rank 1's each have their own, so both enqueue at once)
@@ -218,6 +217,11 @@ private:
     void set_live(int si);
     void pass(int32_t token);
     void pass_rank(int32_t token, int r);    // one rank's walk (rank 0 on the caller's thread, rank 1 on a worker)
+    void pass_impl(const int32_t * toks, int n);
+    void pass_n(const int32_t * toks, int n);              // N1: nt columns (1 .. NM_MTP_K) in one pass, decode's kernels
+    void pass_rank_n(const int32_t * toks, int n, int r);
+    bool nm_nt_possible(int base, int n) const;            // the nt pass's preconditions (fall back: one column a pass)
+    int nm_ffn_sm(int nt) const;                           // k_nm_ffn's dynamic shared memory at nt columns
     void nm_seq_alloc();                     // the pass's bases: the barrier targets, the sequence numbers (both ranks)
     void nm_step_write(int s, int r);        // k_nm_step: the token's position and the pass's bases, on the card
     void nm_side_kernels(int s);             // a side's layers on this rank's card, and the head on the home side
@@ -255,9 +259,9 @@ private:
     bool run_moe_fused(int il);
     void nm_fts_print();             // G16: print k_nm_ffn's phase ticks of the profiled token
     bool mv(int il, const char * name, const float * x, void * xq, float * out, bool do_reduce = true,
-            const char * hc_mix = nullptr, const char * hc_wr = nullptr);
+            const char * hc_mix = nullptr, const char * hc_wr = nullptr, int xcap = 0, int ocap = 0);
     // the mixer's output projection (a column cut of the pair) + its sum + the hyper-connection write in one launch
-    bool mv_wo_hc(int il, const char * name, const float * x, void * xq, const char * hc_mix, const char * hc_wr);
+    bool mv_wo_hc(int il, const char * name, const float * x, void * xq, const char * hc_mix, const char * hc_wr, int xcap = 0);
     void read_hc(int il, const char * hc, const char * norm, float * out, void * outq);
     void write_hc(int il, const char * mix, const char * wr, const float * upd, const float * upd2 = nullptr);
     int slot_of(int side, int rank) const { return side * NG_ + rank; }
@@ -306,13 +310,15 @@ private:
     std::vector<NmMtp> mtp_b_;
     bool mtp_on_ = false;
     bool pf_defer_ = false;                 // this chunk defers the recurrent state (commit(a) after it)
-    // N1 (the decode-path verify): forward_n runs the decode pass once a column, the mixer saves that column's inputs
-    // for commit's re-run (nm_defer_), the head's rows stay for the logits matvec (nm_no_head_), nm_col_ is the column
-    // (the card reads it off g_nm_step: a recorded graph freezes host-side values)
+    // N1 (the decode-path verify): the pass runs nt columns (nm_nt_; 1: decode) through decode's own kernels: a column
+    // c is the decode of token c at position base + c, with the buffers' rows c apart. The mixer saves each column's
+    // inputs for commit's re-run (nm_defer_), nm_no_head_ skips the head when the columns run one at a time (the
+    // fallback), nm_col_ is that column
     bool nm_defer_ = false, nm_no_head_ = false;
+    int nm_nt_ = 1;
     int nm_col_ = 0;
     int nm_vbase_ = -1;                     // forward_n's first position (commit(a) restores the state and re-runs from here)
-    void gdp_mix_run(int il, const float * xa, float * qkv);
+    void gdp_mix_run(int il, const float * xa, float * qkv, int nt = 1, int xas = 0, int qkvs = 0);
     bool pf_step_ = false;                  // G21: the chunk's kernels read the position off g_nm_step (a recorded graph)
     bool pf_graph_side(int P) const;        // this chunk's side body is a recorded graph (G21)
     uint64_t nm_pf_graph_key(int si, int r, int P) const;
