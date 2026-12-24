@@ -110,7 +110,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
         const int i4 = tid + j * MBS;
         if (i4 < n4) {
             float4 a;
-            if constexpr (MODE == 0) {
+            if constexpr (MODE == 0 || MODE == 3) {
                 a = xi4[i4];
             } else if constexpr (T_F16) {
                 const uint2 u = th4[i4];
@@ -135,19 +135,22 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row4(const float * __restrict__ 
             float4 v;
             if constexpr (MODE == 0) {
                 v = make_float4(buf[j].x * r1, buf[j].y * r1, buf[j].z * r1, buf[j].w * r1);
+            } else if constexpr (MODE == 3) {
+                v = buf[j];   // xi is already the residual (a layer split's cut: the post norm ran on the other card)
             } else {
                 const float4 x = xi4[i4], w = wp4[i4];
                 v = make_float4(x.x + (buf[j].x * r1) * w.x, x.y + (buf[j].y * r1) * w.y,
                                 x.z + (buf[j].z * r1) * w.z, x.w + (buf[j].w * r1) * w.w);
             }
             buf[j] = v;
-            xo4[i4] = v;
+            if constexpr (MODE != 3) xo4[i4] = v;   // MODE 3: nothing written back
             s2 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
     }
     s2 = gl_block_sum<MBS>(s2, sh);
     const float r2 = rsqrtf(s2 / n + eps2);
 
+    if constexpr (MODE == 2) return;   // MODE 2: v and xo only (the next layer's norm is on the other card)
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int i4 = tid + j * MBS;
@@ -205,7 +208,7 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
     float s = 0.0f;
     int nj = 0;
     for (int i = threadIdx.x; i < n; i += MBS, ++nj) {
-        const float a = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
+        const float a = MODE == 0 || MODE == 3 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
         buf[nj] = a;
         s += a * a;
     }
@@ -214,14 +217,15 @@ __global__ void __launch_bounds__(MBS) k_gl_mix_row(const float * __restrict__ x
 
     float s2 = 0.0f;
     for (int j = 0, i = threadIdx.x; j < nj; ++j, i += MBS) {
-        const float v = MODE == 0 ? buf[j] * r1 : xi[i] + (buf[j] * r1) * wp[i];
+        const float v = MODE == 0 ? buf[j] * r1 : MODE == 3 ? buf[j] : xi[i] + (buf[j] * r1) * wp[i];
         buf[j] = v;
-        xo[i] = v;
+        if constexpr (MODE != 3) xo[i] = v;
         s2 += v * v;
     }
     s2 = gl_block_sum<MBS>(s2, sh);
     const float r2 = rsqrtf(s2 / n + eps2);
 
+    if constexpr (MODE == 2) return;
     for (int j = 0, i = threadIdx.x; j < nj; ++j, i += MBS) {
         const float yi = (buf[j] * r2) * wn[i];
         if constexpr (Y_F16) yh[i] = __float2half(yi);
@@ -245,30 +249,33 @@ __global__ void __launch_bounds__(NBS) k_gl_mix(const float * __restrict__ xi, c
     __half * yh = Y_F16 ? (__half *) yv + ro : nullptr;
     float s = 0.0f;
     for (int i = threadIdx.x; i < n; i += NBS) {
-        const float a = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
+        const float a = MODE == 0 || MODE == 3 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
         s += a * a;
     }
     s = gl_block_sum<NBS>(s, sh);
     const float r1 = rsqrtf(s / n + eps1);
     float s2 = 0.0f;
     for (int i = threadIdx.x; i < n; i += NBS) {
-        const float a = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
-        const float v = MODE == 0 ? a * r1 : xi[i] + (a * r1) * wp[i];
+        const float a = MODE == 0 || MODE == 3 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
+        const float v = MODE == 0 ? a * r1 : MODE == 3 ? a : xi[i] + (a * r1) * wp[i];
         s2 += v * v;
     }
     s2 = gl_block_sum<NBS>(s2, sh);
     const float r2 = rsqrtf(s2 / n + eps2);
     const int i = blockIdx.x * NBS + threadIdx.x;
     if (i >= n) return;
-    const float a = MODE == 0 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
-    const float v = MODE == 0 ? a * r1 : xi[i] + (a * r1) * wp[i];
-    xo[i] = v;
+    const float a = MODE == 0 || MODE == 3 ? xi[i] : (T_F16 ? __half2float(th[i]) : tf[i]);
+    const float v = MODE == 0 ? a * r1 : MODE == 3 ? a : xi[i] + (a * r1) * wp[i];
+    if constexpr (MODE != 3) xo[i] = v;
+    if constexpr (MODE == 2) return;
     const float yi = (v * r2) * wn[i];
     if constexpr (Y_F16) yh[i] = __float2half(yi);
     else yf[i] = yi;
     if constexpr (WRITE_Q8) gl_q8_store(yi, (int64_t) i, yq);
 }
 
+// MODE 0: embedding norm; 1: post norm + add, then the next layer's norm (v and y); 2: v and xo only (a layer split's
+// cut: the next layer's attn_norm weight is on another card); 3: y only, xi is already the residual (that attn_norm)
 template <int MODE, bool T_F16, bool Y_F16, bool WRITE_Q8>
 static void launch_mix(int nt, int E, const float * xi, const void * tv, const float * wp, float eps1,
                        float * xo, const float * wn, float eps2, void * yv, gl_q8_1 * yq, hipStream_t st,
@@ -1137,6 +1144,31 @@ __global__ void __launch_bounds__(256) k_gl_tap(const float4 * __restrict__ x, f
 
 int env_int(const char * n, int d) { const char * v = getenv(n); return v && *v ? atoi(v) : d; }
 
+// "d0,d1,..." -> ints (a split's card list or cut list)
+static std::vector<int> gl_split_ints(const std::string & t, const char * all, const char * what) {
+    std::vector<int> v;
+    size_t p = 0;
+    for (;;) {
+        const size_t q = t.find(',', p);
+        const std::string tok = t.substr(p, q == std::string::npos ? std::string::npos : q - p);
+        if (tok.empty() || tok.find_first_not_of("0123456789") != std::string::npos)
+            throw std::runtime_error(std::string("G9_SPLIT=") + all + ": " + what + ": not a list of numbers");
+        v.push_back(std::stoi(tok));
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    return v;
+}
+
+// the RoPE inv_freq table: row 0 global, row 1 swa (matches powf(powf(base, -2/HD), i) bit-for-bit)
+static void gl_rope_inv(const GlimmerConfig & c, float * inv) {
+    const float ts_g = powf(c.rope_base, -2.0f / HD), ts_s = powf(c.rope_base_swa, -2.0f / HD);
+    for (int i = 0; i < HD / 2; ++i) {
+        inv[i] = powf(ts_g, (float) i);
+        inv[HD / 2 + i] = powf(ts_s, (float) i);
+    }
+}
+
 } // namespace
 
 #include "tsplit.inc"
@@ -1165,8 +1197,50 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
 #endif
     const char * tse = getenv("G9_TSPLIT");
     int b = -1;
+    // G9_SPLIT's sides: one card each, or a pair each (the hybrid: a tensor split inside the side). Both ranks parse it:
+    // rank 1's object (peer_of) takes the pair's other card of every side
+    std::vector<std::vector<int>> sides;
+    if (const char * sp = getenv("G9_SPLIT"); sp && *sp) {
+        int nd = 0;
+        G9_CK(hipGetDeviceCount(&nd));
+        const std::string s(sp);
+        const size_t colon = s.find(':');
+        const std::string ds = colon == std::string::npos ? s : s.substr(0, colon);
+        if (ds.find(';') == std::string::npos)   // d0,d1[,d2...]: a card a side
+            for (int v : gl_split_ints(ds, sp, "cards")) sides.push_back({v});
+        else   // d0,d1;e0,e1:...: a pair a side (the hybrid)
+            for (size_t p0 = 0;;) {
+                const size_t q0 = ds.find(';', p0);
+                sides.push_back(gl_split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
+                if (q0 == std::string::npos) break;
+                p0 = q0 + 1;
+            }
+        const size_t w = sides[0].size();
+        if (w < 1 || w > 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a side is one card (d) or a pair (d0,d1)");
+        for (const auto & d : sides)
+            if (d.size() != w) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": every side must have the same number of cards");
+        if (sides.size() < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two sides");
+        std::vector<int> seen;
+        for (const auto & d : sides)
+            for (int v : d) {
+                if (v < 0 || v >= nd)
+                    throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(v) + " (" + std::to_string(nd) + " visible)");
+                for (int u : seen)
+                    if (u == v) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(v) + " twice");
+                seen.push_back(v);
+            }
+        if (colon != std::string::npos && colon + 1 < s.size()) cuts_ = gl_split_ints(s.substr(colon + 1), sp, "cuts");
+        if (cuts_.size() != sides.size() - 1)
+            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(sides.size()) + " sides need " +
+                                     std::to_string(sides.size() - 1) + " cut(s): G9_SPLIT=d0,d1[,d2...]:K0[,K1...]");
+        for (size_t i = 0; i < cuts_.size(); ++i)
+            if (cuts_[i] < 1 || cuts_[i] >= c0.n_layer || (i && cuts_[i] <= cuts_[i - 1]))
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": the cuts must rise within 1 .. " + std::to_string(c0.n_layer - 1));
+        if (tse && *tse) throw std::runtime_error("G9_TSPLIT and G9_SPLIT exclude each other");
+        if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) throw std::runtime_error("glimmer: no row split (G9_RSPLIT); use G9_TSPLIT or G9_SPLIT pairs");
+    }
     if (peer_of) {
-        comm_ = peer_of->comm; rank_ = peer_of->rank; dev_ = peer_of->dev;
+        comm_ = peer_of->comm; rank_ = peer_of->rank; dev_ = peer_of->dev; comms_all_ = peer_of->comms;
         G9_CK(hipSetDevice(dev_));
     } else if (tse && *tse) {
         int a = -1, nd = 0;
@@ -1175,14 +1249,43 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             throw std::runtime_error("G9_TSPLIT=a,b (two visible cards; a,a: both halves on one card, for testing)");
         if (const char * sp = getenv("G9_SPLIT"); sp && *sp) throw std::runtime_error("G9_TSPLIT and G9_SPLIT exclude each other");
         if (const char * rs = getenv("G9_RSPLIT"); rs && *rs) throw std::runtime_error("glimmer: no row split (G9_RSPLIT); use G9_TSPLIT");
-        ts_ = std::make_unique<GlTsGroup>(a, b);
-        comm_ = &ts_->comm0(); rank_ = 0; dev_ = a;
+        ts_ = std::make_unique<GlTsGroup>(std::vector<std::pair<int, int>>{{a, b}});
+        comms_all_ = &ts_->comms;
+        comm_ = comms_all_->at(0).get(); rank_ = 0; dev_ = a;
         G9_CK(hipSetDevice(a));
         fprintf(stderr, "g9: glimmer tensor split: half of every layer on card %d and half on card %d\n", a, b);
         if (const char * e = getenv("G9_GL_W4"); e || getenv("G9_GL_VERIFY_GEMM"))
             fprintf(stderr, "g9: glimmer: G9_GL_W4=%d G9_GL_VERIFY_GEMM=%d\n", env_int("G9_GL_W4", 2), env_int("G9_GL_VERIFY_GEMM", 0));
+    } else if (!sides.empty()) {
+        if (sides[0].size() == 2) {   // the hybrid: a tensor split inside every side
+            std::vector<std::pair<int, int>> pr;
+            for (const auto & d : sides) pr.push_back({d[0], d[1]});
+            ts_ = std::make_unique<GlTsGroup>(pr);
+            comms_all_ = &ts_->comms;
+            comm_ = comms_all_->at(0).get();
+        }
+        rank_ = 0;
+        dev_ = sides[home_side()][0];
+        G9_CK(hipSetDevice(dev_));
     } else
         G9_CK(hipGetDevice(&dev_));
+    if (!sides.empty()) {   // each side's card (this rank's) and the other rank's
+        sdev_.resize(sides.size());
+        sdev_peer_.resize(sides.size());
+        for (size_t i = 0; i < sides.size(); ++i) {
+            sdev_[i] = sides[i][rank_];
+            sdev_peer_[i] = sides[i].size() == 2 ? sides[i][1 - rank_] : -1;
+        }
+        side_ = home_side();   // the members are the home side's
+        if (peer_of) dev_ = sdev_[home_side()];
+        fprintf(stderr, "g9: glimmer %s:", comms_all_ ? "hybrid" : "layer split");
+        for (int i = 0; i < nside(); ++i) {
+            fprintf(stderr, " layers %d-%d on card %d", i ? cuts_[i - 1] : 0, (i < nside() - 1 ? cuts_[i] : c0.n_layer) - 1, sdev_[i]);
+            if (sdev_peer_[i] >= 0) fprintf(stderr, " + %d", sdev_peer_[i]);
+            if (i == home_side() && !sdev_peer_.empty()) fprintf(stderr, " (the head)");
+        }
+        fprintf(stderr, "\n");
+    }
     if (comm_) c_ = glimmer_ts_config(c0);
     const GlimmerConfig & c = c_;
     if (o_.n_ctx < 1 || o_.n_ctx > c.n_ctx_train) throw std::runtime_error("glimmer: n_ctx " + std::to_string(o_.n_ctx) + " (1 .. " +
@@ -1209,7 +1312,19 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             return weight_layout(t);
         };
     }
-    w_.load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied); }, true, cut, comm_ ? rank_ : 0, {}, lfn);
+    // the side of a tensor of the file: its layer's side; a global tensor (not blk.) is the home side's
+    auto tensor_side = [&](const TensorInfo & t) -> int {
+        if (cuts_.empty()) return 0;
+        if (t.name.rfind("blk.", 0) != 0) return home_side();
+        return side_of_layer(std::stoi(t.name.substr(4)));
+    };
+    w_.load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied) || tensor_side(t) != home_side(); }, true, cut, comm_ ? rank_ : 0, {}, lfn);
+    wsides_.resize(cuts_.empty() ? 0 : home_side());
+    for (int s = 0; s < (int) wsides_.size(); ++s) {
+        G9_CK(hipSetDevice(sdev_[s]));
+        wsides_[s].load(f, glimmer_is_mat, [&](const TensorInfo & t) { return glimmer_skip(t, rk, tied) || tensor_side(t) != s; }, true, cut, comm_ ? rank_ : 0, {}, lfn);
+    }
+    if (!cuts_.empty()) G9_CK(hipSetDevice(dev_));
     lm_split_ = (comm_ != nullptr) && !tied && glimmer_ts_lm_on() && (c0_.n_vocab % 2 == 0);
     v_loc_ = lm_split_ ? c0_.n_vocab / 2 : c0_.n_vocab;
     v_off_ = (lm_split_ && rank_ == 1) ? v_loc_ : 0;
@@ -1224,11 +1339,13 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     // KV: global layers n_ctx rows; sliding-window layers a ring of a window + a pass (never more than n_ctx: it cannot wrap then)
     W_ = std::min(o_.n_ctx, c.n_swa - 1 + T_);
     kc_.resize(c.n_layer); vc_.resize(c.n_layer);
-    for (int il = 0; il < c.n_layer; ++il) {
+    for (int il = 0; il < c.n_layer; ++il) {   // a layer's KV on the card that runs the layer
+        G9_CK(hipSetDevice(owner(il)));
         const size_t rows = c.is_swa[il] ? W_ : o_.n_ctx;
         kc_[il].alloc(rows * kvrow_ * 2);
         vc_[il].alloc(rows * kvrow_ * 2);
     }
+    G9_CK(hipSetDevice(dev_));
     const size_t T = T_;
     for (auto & x : xres_) x.alloc(T * E * 4);
     xn_.alloc(T * E * 4); t_.alloc(T * E * 4);
@@ -1260,13 +1377,9 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         w4y_.alloc(gl_w4_rec_bytes(kmax, GLW4_NT));
         if (has_lm) lmw4y_.alloc(gl_w4_rec_bytes(c0_.n_embd, GLW4_NT));
     }
-    {   // precomputed RoPE inv_freq [2][HD/2]: row 0 global, row 1 swa (matches powf(powf(base, -2/HD), i) bit-for-bit)
+    {   // precomputed RoPE inv_freq [2][HD/2]: row 0 global, row 1 swa
         float inv[HD];
-        const float ts_g = powf(c.rope_base, -2.0f / HD), ts_s = powf(c.rope_base_swa, -2.0f / HD);
-        for (int i = 0; i < HD / 2; ++i) {
-            inv[i] = powf(ts_g, (float) i);
-            inv[HD / 2 + i] = powf(ts_s, (float) i);
-        }
+        gl_rope_inv(c, inv);
         rope_inv_.alloc(sizeof(inv));
         G9_CK(hipMemcpyAsync(rope_inv_.p, inv, sizeof(inv), hipMemcpyHostToDevice, st_));
     }
@@ -1287,6 +1400,57 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     GL_RB(rocblas_set_atomics_mode(h, rocblas_atomics_not_allowed));   // the same bits every run (and on both cards)
     blas_ = h;
     tap_of_.assign(c.n_layer, -1);
+    if (!cuts_.empty()) {
+        // every side but the home one (the current one, whose buffers are the members): a copy of each reg_ buffer, its
+        // own stream, GEMM, rocBLAS handle and pinned input rows
+        reg_ = {&xres_[0], &xres_[1], &xn_, &t_, &q8_, &q_, &k_, &v_, &g_, &ao_, &fg_, &fu_, &part_, &as_, &ap_, &aq_, &ao2_,
+                &ml_, &ao_acc_, &tile_w_, &w4y_, &amax_, &amax_val_, &rope_inv_};
+        const int ns = nside();
+        sides_.resize(ns);
+        for (int s = 0; s < ns; ++s) sides_[s].reg.resize(reg_.size());
+        ev_out_.assign(ns, nullptr); ev_in_.assign(ns, nullptr);
+        const bool ownq = env_int("G9_GL_GEMM_OWNQ", 1) != 0;
+        for (int s = 0; s < ns; ++s) {   // a HIP event belongs to the device it was created on
+            G9_CK(hipSetDevice(sdev_[s]));
+            G9_CK(hipEventCreateWithFlags(&ev_out_[s], hipEventDisableTiming));
+            G9_CK(hipEventCreateWithFlags(&ev_in_[s], hipEventDisableTiming));
+        }
+        for (int s = 0; s < ns - 1; ++s) {
+            G9_CK(hipSetDevice(sdev_[s]));
+            GlSide & R = sides_[s];
+            for (size_t i = 0; i < reg_.size(); ++i) if (reg_[i]->n) R.reg[i].alloc(reg_[i]->n);
+            G9_CK(hipStreamCreateWithFlags(&R.st, hipStreamNonBlocking));
+            R.gemm = std::make_unique<Gemm>(R.st, ownq);
+            rocblas_handle rh = nullptr;
+            GL_RB(rocblas_create_handle(&rh));
+            GL_RB(rocblas_set_stream(rh, R.st));
+            GL_RB(rocblas_set_atomics_mode(rh, rocblas_atomics_not_allowed));
+            R.blas = rh;
+            G9_CK(hipHostMalloc((void **) &R.pin, (size_t) T_ * E * 4, hipHostMallocDefault));
+            G9_CK(hipEventCreateWithFlags(&R.pin_ev, hipEventDisableTiming));
+            G9_CK(hipEventRecord(R.pin_ev, R.st));
+        }
+        {   // the RoPE table is read by every side's kernels: each side its copy
+            float inv[HD];
+            gl_rope_inv(c, inv);
+            for (int s = 0; s < ns - 1; ++s) {
+                G9_CK(hipSetDevice(sdev_[s]));
+                G9_CK(hipMemcpy(sides_[s].reg[reg_.size() - 1].p, inv, sizeof(inv), hipMemcpyHostToDevice));
+            }
+        }
+        G9_CK(hipHostMalloc((void **) &xfer_, (size_t) T_ * E * 4, hipHostMallocDefault));   // a hop's rows
+        side_ = home_side();   // the members are the home side's (the scratch was allocated on its card)
+        for (int s = 0; s < ns; ++s) {
+            G9_CK(hipSetDevice(sdev_[s]));
+            size_t fr = 0, tt = 0;
+            G9_CK(hipMemGetInfo(&fr, &tt));
+            fprintf(stderr, "g9: glimmer %s: side %d (card %d, layers %d-%d): weights %.2f GB, free %.2f GB%s\n", comms_all_ ? "hybrid" : "layer split",
+                    s, sdev_[s], s ? cuts_[s - 1] : 0, (s < ns - 1 ? cuts_[s] : c.n_layer) - 1,
+                    (s == home_side() ? w_.bytes() : wsides_[s].bytes()) / 1e9, fr / 1e9, s == home_side() ? " (the head)" : "");
+        }
+        G9_CK(hipSetDevice(dev_));
+        gr_on_ = false;   // the decode graphs record one side's pointers: no graph form on a layer split
+    }
     G9_CK(hipStreamSynchronize(st_));
     if (ts_) {
         std::exception_ptr e = ts_->worker->wait();
@@ -1296,9 +1460,34 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
 }
 
 Glimmer::~Glimmer() {
+    if (!sides_.empty()) sync_sides();
     if (st_) (void) hipStreamSynchronize(st_);
     gg_.reset();   // the graphs, before what they point to
     ts_.reset();   // rank 1 (its worker joined first)
+    if (!cuts_.empty()) {   // a layer split: every side's resources and its KV rows live on its own card
+        for (size_t s = 0; s < sides_.size(); ++s) {
+            GlSide & S = sides_[s];
+            if (!S.st) continue;   // the home side's are the members, freed below
+            G9_CK(hipSetDevice(sdev_[s]));
+            if (S.blas) (void) rocblas_destroy_handle((rocblas_handle) S.blas);
+            S.gemm.reset();
+            if (S.pin_ev) (void) hipEventDestroy(S.pin_ev);
+            if (S.pin) (void) hipHostFree(S.pin);
+            if (S.st) (void) hipStreamDestroy(S.st);
+            for (auto & b : S.reg) b.release();
+        }
+        for (size_t il = 0; il < kc_.size(); ++il) {
+            G9_CK(hipSetDevice(owner((int) il)));
+            kc_[il].release(); vc_[il].release();
+        }
+        for (int s = 0; s < nside(); ++s) {
+            G9_CK(hipSetDevice(sdev_[s]));
+            if (ev_out_[s]) (void) hipEventDestroy(ev_out_[s]);
+            if (ev_in_[s]) (void) hipEventDestroy(ev_in_[s]);
+        }
+        if (xfer_) (void) hipHostFree(xfer_);
+        G9_CK(hipSetDevice(dev_));
+    }
     if (blas_) (void) rocblas_destroy_handle((rocblas_handle) blas_);
     gemm_.reset();
     if (pin_) (void) hipHostFree(pin_);
@@ -1343,6 +1532,49 @@ void Glimmer::set_graphs(bool on) {
 
 void Glimmer::ts_sum(float * x, size_t n) {
     if (comm_) comm_->sum(rank_, x, n, st_);
+}
+
+// ------------------------------------------------------------------ layer split plumbing
+
+// make side s current: exchange the active side's resources (stream, GEMM, rocBLAS handle, pinned input rows and every
+// reg_ buffer) with side s's, and its device
+void Glimmer::go_side(int s) {
+    if (s == side_) return;
+    GlSide & out = sides_[side_], &in = sides_[s];
+    out.st = st_; out.gemm = std::move(gemm_); out.blas = blas_;
+    std::swap(pin_, out.pin); std::swap(pin_ev_, out.pin_ev);
+    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], out.reg[i]);
+    st_ = in.st; in.st = nullptr;
+    gemm_ = std::move(in.gemm);
+    blas_ = in.blas; in.blas = nullptr;   // taken, not copied: one owner, so ~Glimmer frees each once
+    std::swap(pin_, in.pin); std::swap(pin_ev_, in.pin_ev);
+    for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], in.reg[i]);
+    side_ = s;
+    if (comms_all_) comm_ = comms_all_->at(s).get();
+    G9_CK(hipSetDevice(sdev_[s]));
+}
+
+void Glimmer::sync_sides() {
+    for (int s = 0; s < nside(); ++s) {
+        if (s == side_) G9_CK(hipStreamSynchronize(st_));
+        else G9_CK(hipStreamSynchronize(sides_[s].st));
+    }
+}
+
+// the rows of b (the residual stream) to the next side's b through pinned host memory; that side becomes current
+void Glimmer::hop(DevBuf & b, size_t bytes) {
+    const int next = side_ + 1;
+    if (next >= nside()) throw std::runtime_error("glimmer: hop past the last side (" + std::to_string(nside()) + ")");
+    // the last hop's upload from xfer_ (the hop before this one in program order: from side_ - 1, or the last side for
+    // side 0, whose own ev_in_ is never recorded) must have read xfer_ before this download overwrites it
+    G9_CK(hipStreamWaitEvent(st_, ev_in_[side_ ? side_ : nside() - 1], 0));
+    G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipEventRecord(ev_out_[side_], st_));
+    go_side(next);
+    G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
+    if (b.n < bytes) throw std::runtime_error("glimmer: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
+    G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
+    G9_CK(hipEventRecord(ev_in_[side_], st_));
 }
 
 void Glimmer::ts_sum_h(const void * x_in, float * out, size_t n) {
@@ -1499,8 +1731,8 @@ void Glimmer::tap(int il, int nt) {
 
 // ------------------------------------------------------------------ the pass
 
-const DevMat & Glimmer::M(int il, const char * n) const { return w_.mat("blk." + std::to_string(il) + "." + n); }
-const float * Glimmer::V(int il, const char * n) const { return w_.vec("blk." + std::to_string(il) + "." + n); }
+const DevMat & Glimmer::M(int il, const char * n) const { return Wof(il).mat("blk." + std::to_string(il) + "." + n); }
+const float * Glimmer::V(int il, const char * n) const { return Wof(il).vec("blk." + std::to_string(il) + "." + n); }
 
 void Glimmer::embed_host(const int32_t * toks, int n, float * out) const {
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], out + (size_t) i * c0_.n_embd);
@@ -1706,6 +1938,9 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
     const bool swa = c.is_swa[il];
     const float * inv_freq = rope_inv_.as<float>() + (swa ? HD / 2 : 0);
     const bool last = il + 1 == c.n_layer;
+    // a layer split's cut: the next layer is another card's, so its attn_norm is a separate launch after the hop (pass()):
+    // this layer's post_ffw norm runs as mix MODE 2 (v and xo only), the next layer's attn_norm as MODE 3 on its card
+    const bool cut_after = !cuts_.empty() && !last && side_of_layer(il + 1) != side_of_layer(il);
     tap(il, nt);
     const DevMat & Wq = M(il, "attn_q.weight"), & Wk = M(il, "attn_k.weight"), & Wv = M(il, "attn_v.weight"), & Wg = M(il, "attn_gate.weight");
     const DevMat & Wo = M(il, "attn_output.weight");
@@ -1747,6 +1982,15 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
                 k_gl_silu_mul_h<<<dim3((F + 255) / 256, nt), 256, 0, st_>>>(fg_.as<__half>(), fu_.as<__half>(), F);
             gemm_->run_h(Wfd, fu_.p, fg_.p, nt);
         }
+        if (cut_after) {
+            if (comm_) {
+                ts_sum_h(fg_.p, t_.as<float>(), (size_t) nt * E);
+                launch_mix<2, false, false, false>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
+                    xres_[cur_ ^ 1].as<float>(), nullptr, 0.0f, nullptr, nullptr, st_);
+            } else
+                launch_mix<2, true, false, false>(nt, E, xres_[cur_].as<float>(), fg_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
+                    xres_[cur_ ^ 1].as<float>(), nullptr, 0.0f, nullptr, nullptr, st_);
+        } else {
         const float * wn_next = last ? w_.vec("output_norm.weight") : V(il + 1, "attn_norm.weight");
         if (comm_) {
             const bool fused = last
@@ -1770,6 +2014,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
             else
                 launch_mix<1, true, true, false>(nt, E, xres_[cur_].as<float>(), fg_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
                     xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, nullptr, st_);
+        }
         }
         cur_ ^= 1;
         return;
@@ -1891,7 +2136,11 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
             }
         }
     }
-    {
+    if (cut_after) {
+        if (comm_) ts_sum(t_.as<float>(), (size_t) nt * E);
+        launch_mix<2, false, false, false>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
+            xres_[cur_ ^ 1].as<float>(), nullptr, 0.0f, nullptr, nullptr, st_);
+    } else {
         const float * wn_next = last ? w_.vec("output_norm.weight") : V(il + 1, "attn_norm.weight");
         const bool w4f16 = gl_w4_use_f16();
         const bool fused = comm_ && (
@@ -1980,6 +2229,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     // direct w4y packing: every producer writes k_gl_w4's records directly (skips q8_1 and all 208 k_gl_w4y launches/pass)
     // note: lm == 1 with nt > 1 (short prefill < pf_min_) only computes logits for row nt - 1, so keep q8_ on the last layer there
     const bool w4y_direct = !gemm && all_w4_ && w4min_ > 0 && nt >= w4min_ && nt <= GLW4_NT && !(lm == 1 && nt > 1);
+    if (!cuts_.empty()) go_side(0);   // the pass starts at side 0 (between calls the home side is current)
     if (gemm) gemm_->begin();
     swa_ring(p0, nt);
     const bool gr = graph_begin(nt, lm, host, gemm, w4y_direct);   // its kernels take their positions and counts from g_gl_step
@@ -1994,7 +2244,27 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     else
         launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
             V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, w4y_direct ? w4y_.as<uint32_t>() : nullptr);
-    auto layers = [&] { for (int il = 0; il < c.n_layer; ++il) layer(il, nt, p0, gemm, pf_f16, w4y_direct); };
+    auto layers = [&] {
+        for (int il = 0; il < c.n_layer; ++il) {
+            if (!cuts_.empty() && side_of_layer(il) != side_) {   // a cut: the residual to the next side's card
+                hop(xres_[cur_], (size_t) nt * c.n_embd * 4);
+                if (gemm) gemm_->begin();
+            }
+            if (!cuts_.empty() && il > 0 && side_of_layer(il) != side_of_layer(il - 1)) {
+                // the cut layer's attn_norm: xi is already the residual, nothing written back (mix MODE 3)
+                if (pf_f16)
+                    launch_mix<3, false, true, false>(nt, c.n_embd, xres_[cur_].as<float>(), nullptr, nullptr, 0.0f, nullptr,
+                        V(il, "attn_norm.weight"), c.eps, xn_.p, nullptr, st_);
+                else if (gemm)
+                    launch_mix<3, false, false, false>(nt, c.n_embd, xres_[cur_].as<float>(), nullptr, nullptr, 0.0f, nullptr,
+                        V(il, "attn_norm.weight"), c.eps, xn_.p, nullptr, st_);
+                else
+                    launch_mix<3, false, false, true>(nt, c.n_embd, xres_[cur_].as<float>(), nullptr, nullptr, 0.0f, nullptr,
+                        V(il, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, w4y_direct ? w4y_.as<uint32_t>() : nullptr);
+            }
+            layer(il, nt, p0, gemm, pf_f16, w4y_direct);
+        }
+    };
     auto taps = [&] {
         if (!tap_on_ || taps_.empty() || (rank_ != 0 && !tap_both_)) return;
         tap_n_ = nt; tap_p0_ = p0;
