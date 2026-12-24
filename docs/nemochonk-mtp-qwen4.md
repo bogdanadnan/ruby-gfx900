@@ -157,7 +157,7 @@ at that row.
 | 1 = N3 + the rerun removed | **done**: `prefill(..., state_defer)`, `NmSlot::gsv`, `k_nm_gdp_p2<...,WST=false>`, `k_nm_conv_p(..., wst)`, `k_nm_conv_commit`, `Nemochonk::commit(a)`, the server cycle | `commit` **0.3 ms** a cycle; decode **19.3 – 23.1 tok/s** (was 11.5 – 13.2); the state after a deferred 4-token chunk + `commit(a)` **byte-identical** to a plain chunk of a tokens for a = 1..4 (`g9-mtptest`, `G9_MTP_DEFER_TEST=1`) |
 | 2a = N2 (the verify as the decode pass) | **done**, and **verified end to end**: a 200-token greedy reply with `--mtp 3` is byte-identical to `--mtp 0`'s: `forward_n` + the VRAM snapshot + `ksav` + `commit(a)` (decode branch) + `logits_rows` / `h_n(i)` / `logits_n(i)` / `mtp_h_from_xf(i)` + `nm_no_head_`, the server's cycle | **42.8 tok/s** (was 23.1); verify 4 columns **46.1 ms** (= 4 decodes: 45.8), rows **5.3 ms**, commit **0.4 – 1.2 ms** a cycle; the rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4 (`G9_FWDN_TEST=1`) |
 | 2b = N1 (nt columns in the decode kernels) | **done**: `pass_n(toks, nt)` / `pass_impl` with `nm_nt_`, the column counts inside `k_nm_gdp_mix`, `k_nm_ffn`, the attention / indexer / head kernels and `mv`, `sum_nt` / `sum_hc_nt`, graphs keyed on nt; `G9_NM_NT=0` falls back to the per-column pass | verify 4 columns **27.6 ms** (was 46.1), rows 5.3, commit 0.6 - 0.8; rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4, and the pass **deterministic** over 3000 repeats (`G9_FWDN_TEST=1 G9_FWDN_FLAKY=3000`); server: verify+rows **28.4 ms** (enq 21.8), **78.3 tok/s** decode against 70.0 - 70.4 with `--mtp 0` |
-| 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft 6.9 -> ~3.4 ms a cycle (pairs); the draft's KV rows from the trunk's h |
+| 3 = N4 | **done**: `mtp(hsrc, hrow, toks, n, pos0, want_logits, embd)` (the draft layer at nt = n on the verify's own layer path), `mtp_prime` a chunk of pairs, the server's consumed pairs (`pt[]`, `np`, `G9_MTP_PAIRS=0` the chained steps) | prompt priming a chunk: a 1696-token prompt **410 tok/s** prefill (was ~307 at 0.82 ms a token: the priming was 1.4 s of its 5.5 s); the draft **6.9 -> 6.6 - 7.4 ms** a cycle (pairs **2.5 ms** for 1-4 columns, the two chained `mtp_step`s **4.2 ms** — the pairs replace one 2.1 ms step, so the draft phase is a wash at K = 3); replies byte-identical to `--mtp 0`, **1.35 - 1.87** drafts accepted a cycle (unchanged) |
 | 4 = N5 tail | | |
 
 The server's cycle with 2b (K = 3, `G9_MTP_TRACE=1`, 5-board split): draft 6.9 ms (3 steps), verify + rows
@@ -169,6 +169,11 @@ token), and a 150-token greedy reply with `--mtp 3` is byte-identical to `--mtp 
 arithmetic, column by column). What is left of the cycle is the draft (6.9 ms = 3 chained `mtp_step`s, N4's pairs
 take it to ~3.4 ms and 3.4 #2's `mtp_ranks` spawns) and the rows (5.3 ms, 4.3 #8): with both the cycle is ~29 ms
 -> ~95 tok/s.
+
+**N4 measured it, and the draft number was wrong** (section 4, N4 as built): a pair *column* is 0.6 ms, but a
+*step* is still 2.1 ms and 2 of the 3 drafts are still steps that chain off the draft's own h — so the draft phase
+stays at 6.6 - 7.4 ms and the cycle at 76.5 / 73.5 / 63.9 tok/s (unchanged). What N4 did buy: the prompt priming a
+chunk (a 1696-token prompt 307 -> 410 tok/s prefill) and the draft's KV rows from the trunk's h.
 
 The decode's own split (G9_NM_PROF, 5 boards, graphs off so launch costs are in it: 16.4 ms a token): **mixer 7.05,
 ffn 6.14, read 2.57**, write 0.43, init 0.17, head 0.04. So N1's two targets are `k_nm_gdp_mix` (32 layers) and
@@ -236,6 +241,14 @@ wish list; what the verify actually needed was less, because a column must be de
 - measured: 4 columns **27.6 ms** (a=2..4; 31 on the first call) against 4 decodes 44.5 ms = 1.6x; the verify's rows
   (5.3 ms) and the commit (0.6 - 0.8 ms) are unchanged. Per-column cost is 6.9 ms against 11.1 for a decode: the
   weight traffic is shared, the grid barriers (6 a layer in the MoE, 3 in the mixer) and the exchanges are not.
+- **where the 27.6 ms is (G9_NM_PROF on the server, graphs off so launch cost is in it; `nmprof`: verify pass =
+  read 2.79, mixer 10.48, write 0.42, ffn 14.50, init 0.22)** against decode's 16.4 ms (read 2.57, mixer 7.05,
+  write 0.43, ffn 6.14): **mixer 1.49x, ffn 2.36x, read 1.09x**. The routed experts must be read 4x (each column
+  its own 10 of 512 experts: E[shared] = 1 - (1 - 1/512)^40 ~ 7 %, i.e. ~1.5 of 40 - **sharing the MXFP4 expert
+  weights across columns is not worth building**). What is left above the bandwidth bound is the MoE's non-expert
+  part (its shared phases + the 8 grid barriers a layer, ~4 ms) and the mixer's serial column loop (its
+  recurrence/conv/norm, 4x in 12 of 56 blocks, ~3 ms) - the next N1-lever if the verify is the bottleneck again
+  (after N4 / the draft-side flags).
 
 Two bugs the bit-identity test caught (both would have been invisible in a timing benchmark):
 
@@ -339,6 +352,38 @@ replaces `mtp_step`'s one-pair shape (keep `mtp_step` as the `n = 1` path inside
 - `mtp_vocab` / `mtp_nlog()` / `mtp_topk` (done) place the draft's head at 1.13 ms for 32768 ids (from 2.12); for
   the pairs the same row view applies to the last row.
 
+**N4 as built** (`Nemochonk::mtp`, the server's pairs):
+
+1. `const float * Nemochonk::mtp(int hsrc, int hrow, const int32_t * toks, int n, int pos0, bool want_logits,
+   const float * embd)` — the draft layer (`il = c_.n_layer`) at `nt = n`: one `mtp_ranks` spawn, the step written
+   once (`v.pos = pos0`, `v.bar`, `v.xseq` of the pass's own block, `v.seq` a rank), `n` rows of `nextn.enorm` /
+   `hnorm` (`k_nm_norm` grid (1, n)), `eh_ = [e_i ; hh_i]` a column (2 D2D copies a column), `eh_proj` at nt, the
+   layer's attention (`run_attn`), `res_ = x_ + out_`, the norms, the MoE (`run_moe`) and, for the last row,
+   `nextn.shared_head_norm` + the lm head (`mtp.head.weight` view, 1 row). `hsrc` -1: the trunk's `xf_` rows
+   (`hrow + i`, the verify's h rows), 0: `ht_`, 1: the draft's own `h_`, 2+: `hr_ + i*E`. `embd` avoids the embed
+   read (`mtp_prime` passes the chunk's embeddings).
+2. The draft layer's MoE is the **fused** kernel: `mffn_ok(il)` no longer returns false for `il >= n_layer` and
+   `run_moe_fused` sets `nohc` for it — no hyper-connection read / write (`k_nm_ffn` phase 0 skipped, phase 7 adds
+   the update into `A.out_res` = the residual `res_` the server's callback puts in the `thread_local
+   nm_ffn_res`). It is one buffer **a rank thread** (`mtp_ranks` runs rank 0 on the caller's thread and rank 1 on a
+   spawned one): a plain member was shared and rank 1 read it after rank 0 had cleared it ("the draft layer's fused
+   MoE needs a residual buffer"). `mtp_step` goes through the same path (its unfused `ou2_` adds stay for `!fused`).
+3. `mtp_prime(toks, P, pos0)`: `mtp(..., n = min(NM_MTP_K, P - i), pos0 + i, false)` a chunk — the prompt's draft
+   KV rows in chunks of up to 8 columns. **A 1696-token prompt: 4.13 s, 410 tok/s prefill** (was ~307: the 0.82 ms
+   a token priming was 1.4 s of it), and a 512-token chunk's priming is ~2 ms.
+4. The server's pairs: `pt[NM_MTP_K + 1]` / `np` = the last cycle's **committed** tokens (its accepted drafts and the
+   bonus) with the verify's h rows 0 .. np-1: `m.mtp(-1, 0, pt, np, n0 + 1, true)` — pair i = (h(n0 + i), the token
+   at n0 + i + 1) — then `d[0]` from the logits it left, `d[1..]` chained (`mtp_step`); `np = 0` after a plain
+   `decode` (its pass rewrites `xf_`), `G9_MTP_PAIRS=0` restores the chained steps alone. `nm_seq_alloc` reserves
+   the draft layer's own exchange numbers (`5 * (n_layer + 1)`).
+5. Measured (K = 3, `G9_MTP_TRACE=1`, 5 boards): the draft **6.6 - 7.4 ms** a cycle = `pairs(n)` **2.5 ms** for
+   n = 1 .. 4 (0.6 ms a column) + **4.2 ms** for the two chained `mtp_step`s (2.1 ms each). The pairs therefore
+   replace one 2.1 ms step with 2.5 ms — the draft phase is unchanged, and the pair's win is the priming and the
+   draft's KV rows (the trunk's h instead of the draft's own). Acceptance **1.35 - 1.87** a cycle, replies
+   byte-identical to `--mtp 0`. **Flagged**: the draft phase is now 2 chained steps of 2.1 ms for ~0.6 ms of work
+   each — the per-step cost is launches + the `mtp_ranks` spawn + the syncs (the 4.3 #2 item), not the arithmetic;
+   `G9_NM_MTP_SYNC=1` showed embed 0.5, `eh_proj` 0.3, attn 0.3, residual 0.2, moe 0.4, h 0.1 ms a step.
+
 ### N5. The server cycle (NmEngine, g9-server.cpp)
 
     ph_, pt_: the pending pairs (device h rows, tokens)                        # Qwen4's S.ph / S.pt
@@ -369,7 +414,7 @@ the matvec path there, that is fine for a prompt tail).
 | 1 = N3 + N5's rerun removal | deferred GDP + `commit(a)`; the verify stays a prefill chunk for now | the rerun (60 – 93 ms, 60 % of cycles) -> ~1 ms; a cycle ~129 -> ~84 ms, i.e. ~1.5x the present rate (~18 – 20 tok/s) |
 | 2a (done) = N2 | `forward_n`/`logits_n`/`logits_rows`/`commit(a)`; the verify is decode's own kernels | the verify 105 -> 51.4 ms for 4 rows (46.1 the columns = 4 decodes, 5.3 the rows); a cycle ~84 -> ~61 ms; **42.8 tok/s** |
 | 2b (done) = N1 | nt columns *inside* the decode kernels; the per-column tables; graphs keyed on nt | the verify 46.1 -> **27.6 ms** for 4 columns (not the ~15 ms estimated: the column loops amortise the weight loads, not the grid barriers and the exchanges, and the MoE phases run the decode's 6 barriers a layer once for nt columns); a cycle ~53 -> **35.7 ms** = **78.3 tok/s** (plain decode 70) |
-| 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft 6.9 -> ~3.4 ms a cycle (pairs); the draft's KV rows from the trunk's h |
+| 3 (done) = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | the priming a chunk: a 1696-token prompt **410 tok/s** prefill (was ~307, 419 -> ~2 ms a 512-chunk); the draft **6.6 - 7.4 ms** (pairs 2.5 for 1-4 columns + 2 steps 4.2) — **not** the ~3.4 estimated, the 2 chained steps stay; the draft's KV rows from the trunk's h; 76.5 / 73.5 / 63.9 tok/s (unchanged) |
 | 4 = N5 tail + the flags | the server at the settle shape, the gap rule; the rows' copy (4.3 #8), `mtp_ranks`' spawns (4.3 #2) | a cycle ~23 ms (verify 15 + draft pairs 3.4 + commit 1 + accept 2.4): at today's acceptance ~65 - 70 tok/s, i.e. parity with the 67.4 baseline; Qwen4's rate (2.42 tokens a cycle) would put it well above |
 
 Step 1 and 2 are independent; step 2 is the bulk of the work (about 20 kernels and the per-column tables).
@@ -513,6 +558,9 @@ allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
 - **The graph keys and the host counters.** `NmGraphs` advances `bar_next_`/`seq` from what the capture advanced;
   at nt columns the advance differs per nt (more sums a layer), so the recorded deltas are per key. The exchange
   sequence bases are handed out by `nm_seq_alloc` before both ranks enqueue — both ranks must take the same key.
+- **One `pass` = one rank a thread, and the callback's state must be a thread's.** `mtp_ranks` runs rank 0 on the
+  caller's thread and rank 1 on a worker: anything the callback sets and reads across its own calls (the draft's
+  residual `nm_ffn_res`) is `thread_local`. A member was read as null -> a throw on rank 1.
 - **Two ranks, one thread each.** `pass_rank` runs rank 0 on the caller's thread and rank 1 on a worker, per side;
   the column tables (`NmStepD`, the per-column selections) live on the card: the worker must write its own copy.
 - **`k_nm_read`'s h rows and the pairs.** The pairs of a chunk need the h rows of the *previous* chunk's last token
@@ -552,4 +600,5 @@ In place since step 2a:
 | `G9_FWDN_TEST=1` (g9-mtptest) | the N1/N2 check: P decodes as the reference (rows + the state after each a), then `forward_n(P)`'s rows and its columns' state, then `commit(a)`'s state for a = 1..P, byte for byte, with the per-region breakdown and the timings |
 | `G9_NM_COMMIT_TRACE=1` | prints every re-run launch of `commit(a)` (slot, layer, column, the saved row's address, `bar_next_` / `bar_base_`) |
 | `nm_bar_err()` (API) | the fused kernels' barrier error flags: a timed-out grid barrier leaves one set; 0 is the only good value |
-| `G9_MTP_TRACE=1` (server) | `draft / verify+rows (enq) / accept / commit` ms a cycle |
+| `G9_MTP_TRACE=1` (server) | `draft (pairs n ms, steps ms) / verify+rows (enq) / accept / commit` ms a cycle |
+| `G9_MTP_PAIRS=0` (server) | the chained `mtp_step`s only (the A/B of the consumed pairs) |

@@ -810,7 +810,7 @@ logit is at most `log(0.005) = -5.30` under the largest, the request reads the 6
 and takes the whole row only when all 64 sit inside that window (`G9_NO_TOPK=1` forces the row): **66 tok/s**, and
 three seeded replies came out byte-identical with the row path.
 
-## 8. Handoff: NemoChonk MTP, state and how to pick it up (2026-12-24, updated after 2b)
+## 8. Handoff: NemoChonk MTP, state and how to pick it up (2026-12-24, updated after N4)
 
 Where: rig `bogdanadnan@192.168.1.247`, repo `~/ruby-gfx900`, branch `feat/layersplit-nway`; the tree carried 2b
 (N1) until it was committed (`nemochonk/mtp: nt columns inside the decode kernels`).
@@ -835,7 +835,8 @@ boards. The 6-board split still loads (`:8,14,20,26,32`); a *rebalanced* one die
 | `0946e0d` | **4.3 #8**: `logits_rows_topk` (device top-K a row), the server takes it for a top-K sampler |
 | `9ab8158` | docs only |
 | — | `G9_NM_PROF`'s event pool made per card (it could not run on a multi-card split before) |
-| (this commit) | **2b = N1**: `pass_n(toks, nt)` / `nm_nt_`, the column counts inside `k_nm_gdp_mix<NT>`, `k_nm_ffn<NT>`, the attention / indexer / head kernels, `mv` / `mv_q8_pair` / `mv_q8_quad`, `sum_nt` / `sum_hc_nt`, the `[nt][capacity]` buffers, graphs keyed on nt; `G9_NM_NT=0` = the per-column pass; `mv()` keeps decode's split-K a column (the indexer's small-N key projection); `g9-mtptest` gains `G9_FWDN_FLAKY`, `G9_FWDN_STRESS`, `G9_FWDN_CHAIN`, `G9_FWDN_WARM` |
+| `e9544a7`, `879f324` | **2b = N1**: `pass_n(toks, nt)` / `nm_nt_`, the column counts inside `k_nm_gdp_mix<NT>`, `k_nm_ffn<NT>`, the attention / indexer / head kernels, `mv` / `mv_q8_pair` / `mv_q8_quad`, `sum_nt` / `sum_hc_nt`, the `[nt][capacity]` buffers, graphs keyed on nt; `G9_NM_NT=0` = the per-column pass; `mv()` keeps decode's split-K a column (the indexer's small-N key projection); `g9-mtptest` gains `G9_FWDN_FLAKY`, `G9_FWDN_STRESS`, `G9_FWDN_CHAIN`, `G9_FWDN_WARM` |
+| (this commit) | **N4**: `Nemochonk::mtp(hsrc, hrow, toks, n, pos0, want_logits, embd)` (the draft layer at nt = n, the fused MoE with `nohc` and a `thread_local` residual), `mtp_prime` a chunk of pairs, the server's consumed pairs (`pt[]`/`np`, `G9_MTP_PAIRS=0` back to the chained steps), the trace's `pairs n ms / steps ms` |
 
 Tests that pass, and how: `G9_FWDN_TEST=1 g9-mtptest ...` — `forward_n`'s rows and the state after `commit(a)` are
 **byte-identical to decode** for a = 1..4 (0 of 1,048,576 floats, 0 of 31.6 M state bytes) with `nt` = 4 columns
@@ -852,11 +853,16 @@ reply (3 prompts) with `--mtp 3` is **byte-identical** to `--mtp 0`'s.
 | plain decode (`--mtp 0`) | 14.2 a token | **67.3 - 70.4** |
 | MTP cycle before 2b (K = 3, 1.65 accepted → 2.65 tokens) | 52.8: draft 6.8, verify+rows 45.4 (4 columns = 4 decodes), accept 0.0, commit 0.4 | 50.1 |
 | **MTP cycle now** (K = 3, 1.74 - 1.84 accepted → 2.74 - 2.84 tokens) | **35.7: draft 6.9, verify+rows 28.5 (the 4 columns 27.6, rows 5.3), accept 0.0, commit 0.3** | **76.4 - 78.2** |
+| N4 in the tree: the same cycle with the pairs | the draft **6.6 - 7.4** = `pairs(n)` 2.5 for n = 1..4 + 2 chained steps 4.2; verify+rows 29.2 | 76.5 / 73.5 / 63.9 (unchanged) |
 
-The MTP now **beats plain decode** by ~10 %. What is left of the cycle is the draft (6.9 ms = 3 chained `mtp_step`s
-plus 4.3 #2's `mtp_ranks` spawns — N4's pairs take it to ~3.4 ms) and the verify's rows (5.3 ms, 4.3 #8): both
-together ~29 ms -> ~95 tok/s. The 4 verify columns cost 6.9 ms a column (against 11.1 for a decode): the weight
-traffic is shared, the grid barriers (6 a layer in the MoE, 3 in the mixer) and the exchanges are not.
+The MTP now **beats plain decode** by ~10 %. What is left of the cycle is the draft (6.6 - 7.4 ms: the pairs are
+0.6 ms a column but the 2 extra drafts are still 2.1 ms `mtp_step`s, so **N4's pairs bought the prompt priming, not
+the draft phase**) and the verify's rows (5.3 ms, 4.3 #8): both together ~29 ms -> ~95 tok/s. The 4 verify columns
+cost 6.9 ms a column (against 11.1 for a decode): the weight traffic is shared, the grid barriers (6 a layer in the
+MoE, 3 in the mixer) and the exchanges are not.
+
+Prompt prefill with MTP on (the draft priming a chunk, N4): a 1696-token prompt **410 tok/s** (4.13 s), against
+~307 tok/s while the priming was 0.82 ms a token.
 
 ### What is left, in order (details in `docs/nemochonk-mtp-qwen4.md` §4-§5)
 
@@ -877,9 +883,10 @@ traffic is shared, the grid barriers (6 a layer in the MoE, 3 in the mixer) and 
      decode (that is exactly what broke `G9_MTP_DEFER_TEST` for a = 1, 2 — 4.3 #9).
    - graphs: `nm_graph_key` mixes nt, and `NmGraphs`' `bar_d`/`seq_d` must be per key (a pass alternates the head and
      no-head graphs).
-2. **N4: the draft head over n pairs** — `mtp(pairs)`: the draft layer at n columns (today 6.8 ms a cycle for 3
-   steps), prompt priming a chunk at a time (419 -> ~2 ms a 512-token prompt), the consumed pairs from the trunk's
-   `h_n(i)`.
+2. **N4: the draft head over n pairs — DONE** (the priming a chunk: a 1696-token prompt 307 -> 410 tok/s
+   prefill; the pairs 2.5 ms for 1-4 columns; the consumed pairs keep the draft's KV rows on the trunk's h; the
+   draft phase itself stayed at 6.6 - 7.4 ms because 2 of the 3 drafts are still chained `mtp_step`s of 2.1 ms for
+   ~0.6 ms of work — see `docs/nemochonk-mtp-qwen4.md` N4 "as built").
 3. **N5 tail + the flags**: the cycle's settle shape and the gap rule; 4.3 #2 (`mtp_ranks` spawns a thread 4 times a
    cycle, ~3 ms); 4.3 #4 (the snapshot buffers are live again: 360 MB over 12 cards).
 4. **N6 removals**: the chunk-defer path (G20's `prefill(..., defer_state)`, `NmSlot::gsv`,
@@ -931,4 +938,6 @@ off); **(b)** the state must be advanced by the same *kernels* as decode — `k_
 `k_nm_gdp_mix`'s lane order, so the decode-path commit must not reuse it; **(c)** the fp16 pair-sum crossing is
 decided per `N * P`: at nt columns decide it per row `N`; **(d)** `pass`/`mtp_ranks` run rank 1 on a worker
 thread with its own thread-local live state, and `nm_live(si)` must be called in it before any slot buffer is
-touched.
+touched; **(h)** the same goes for anything a `pass`/`mtp_ranks` callback sets and reads across its own calls: the
+draft layer's MoE residual `nm_ffn_res` was a member and rank 1 read it after rank 0 had cleared it (a throw, not a
+bad number) -> `thread_local`.

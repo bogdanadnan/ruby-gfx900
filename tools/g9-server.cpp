@@ -2182,6 +2182,12 @@ static int32_t nm_draft_top(Nemochonk & m, int32_t tok, int pos, int hsrc) {
     if (m.mtp_vocab() > 0) m.mtp_topk(1, &id, &val); else m.topk_to_host(1, &id, &val);
     return id < 0 ? tok : id;
 }
+// the draft's top-1 of the logits a mtp(pairs, want_logits) call left in logits_
+static int32_t nm_draft_top_now(Nemochonk & m, int32_t tok) {
+    int32_t id = -1; float val = 0;
+    if (m.mtp_vocab() > 0) m.mtp_topk(1, &id, &val); else m.topk_to_host(1, &id, &val);
+    return id < 0 ? tok : id;
+}
 
 class NmEngine : public GenEngine {
 public:
@@ -2355,6 +2361,12 @@ public:
                 return true;
             };
             const bool mtp = mtp_d_ > 0 && m.mtp_on();
+            // N4: the pairs the last cycle committed - (the verify's h rows 0 .. np-1, the tokens at n0+1 .. n0+np):
+            // one mtp(pairs) call re-runs the draft layer over them with the trunk's h (its own rows were the draft's)
+            // and leaves the next cycle's first draft in logits_. G9_MTP_PAIRS=0: the chained single steps
+            static const bool pairs_on = !getenv("G9_MTP_PAIRS") || atoi(getenv("G9_MTP_PAIRS")) != 0;
+            int32_t pt[NM_MTP_K + 1];
+            int np = 0;
             long cyc = 0, nacc = 0;
             // y: the token the logits in logits_ (position n_past - 1) sampled, emitted, not yet fed
             int32_t y = sample_now();
@@ -2375,7 +2387,8 @@ public:
                 int K = mtp_d_;
                 if (n0 + K + 2 >= n_ctx_) K = n_ctx_ - n0 - 3;
                 if (K < 1 || out.n_gen + 1 >= max_new) {
-                    m.decode(y);
+                    m.decode(y);   // its pass rewrites xf_: the pending pairs are gone
+                    np = 0;
                     cur_.push_back(y);
                     fetch();
                     y = sample_now();
@@ -2385,9 +2398,20 @@ public:
                 const bool mtr = getenv("G9_MTP_TRACE") != nullptr;
                 const auto c0 = clk::now();
                 int32_t d[NM_MTP_K];
-                d[0] = nm_draft_top(m, y, n0, 0);
+                int npd = 0;
+                double tr_p = 0, tr_s = 0;
+                if (pairs_on && np > 0 && np <= NM_MTP_K) {
+                    // pair i = (the verify's h row i = h(n0 + i), pt[i] = the token at n0 + i + 1)
+                    const auto p0 = clk::now();
+                    m.mtp(-1, 0, pt, np, n0 + 1, true);
+                    npd = np;
+                    d[0] = nm_draft_top_now(m, y);
+                    tr_p = std::chrono::duration<double, std::milli>(clk::now() - p0).count();
+                } else d[0] = nm_draft_top(m, y, n0, 0);
+                const auto p1 = clk::now();
                 for (int k = 1; k < K; ++k) d[k] = nm_draft_top(m, d[k - 1], n0 + k, 1);
                 const auto c1 = clk::now();
+                tr_s = std::chrono::duration<double, std::milli>(c1 - p1).count();
                 int32_t vt[NM_MTP_K + 1];
                 vt[0] = y;
                 for (int k = 0; k < K; ++k) vt[k + 1] = d[k];
@@ -2409,10 +2433,16 @@ public:
                 // the accepted prefix: back to the snapshot, its j + 1 tokens' recurrent layers re-run
                 m.commit(j + 1);
                 m.mtp_h_from_xf(j);   // the accepted prefix's last h row is the next cycle's first draft input
+                if (pairs_on) {   // N4: the consumed pairs for the next cycle (the tokens at n0+1 .. n0+j+1)
+                    for (int k = 0; k < j; ++k) pt[k] = d[k];
+                    pt[j] = bonus;
+                    np = j + 1;
+                }
                 if (mtr) {
                     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d j %d: draft %.1f, verify+rows %.1f (enq %.1f), accept %.1f, commit %.1f"
-                            " ms\n", cyc, n0, K, j, ms(c0, c1), ms(c2, c4), ms(c2, c3), ms(c4, c5), ms(c5, clk::now()));
+                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d np %d j %d: draft %.1f (pairs %d %.1f, steps %.1f), verify+rows %.1f (enq %.1f),"
+                            " accept %.1f, commit %.1f ms\n", cyc, n0, K, np, j, ms(c0, c1), npd, tr_p, tr_s, ms(c2, c4), ms(c2, c3), ms(c4, c5),
+                            ms(c5, clk::now()));
                 }
                 cur_.resize((size_t) n0);
                 cur_.push_back(y);

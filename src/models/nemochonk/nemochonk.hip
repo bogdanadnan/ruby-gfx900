@@ -2288,6 +2288,8 @@ struct NmFfnArgs {
     unsigned * bar;
     unsigned long long * ts;                  // G16 (G9_NM_FTS): per-phase wall clocks, 16 a block, null: off
     int dbg;                                  // nm_dbg hands the phase dumps a copy (the buffers are reused)
+    int nohc;                                 // N4: the draft layer (no streams): phase 0 skipped, phase 7 adds to out_res
+    float * out_res;                          // [nt][E]: the residual the update is added into (nohc)
     int nt;                                   // N1: columns of the pass (1: decode)
     int aqs, shqs, lat8s;                     // N1: a column's q8_1 blocks (aq8_ / bq8_, shq = mid8_, lat8_)
     int gs, ls, dns, idss, wtss, ous, xbs;    // N1: a column's floats (glat, lat, dn, ids, wts, ou2, xb/gate_x)
@@ -2555,7 +2557,7 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
 #define NM_TS(ph) do { if (A.ts && threadIdx.x == 0) A.ts[(size_t) b * 28 + (ph)] = wall_clock64(); } while (0)
     NM_TS(0);
     // ---- phase 0: the two hyper-connection reads (blocks 0 and 1)
-    if (b == 0) {   // only the ffn_norm read: A.xb/A.bq8 are the MoE's pre-write read (layer() takes it before the mixer)
+    if (b == 0 && !A.nohc) {   // only the ffn_norm read: A.xb/A.bq8 are the MoE's pre-write read (layer() takes it before the mixer)
         __shared__ float sh[8];
         const float * r = A.hc_ffn, * w = A.ffn_norm;
         const int n = A.E, n4 = n >> 2;
@@ -2820,8 +2822,11 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
                 }
             } else if (wave == 0) {
                 const int j = rg * 64 + lane;
-                for (int c = 0; c < nt; ++c)
-                    nm_hc_write_c(A, c, j, dst[c * 64 + lane] + A.ou[(size_t) c * A.ous + A.E + j]);
+                for (int c = 0; c < nt; ++c) {
+                    const float u = dst[c * 64 + lane] + A.ou[(size_t) c * A.ous + A.E + j];
+                    if (A.nohc) A.out_res[(size_t) c * A.E + j] += u;
+                    else nm_hc_write_c(A, c, j, u);
+                }
             }
             __syncthreads();
         }
@@ -2849,8 +2854,11 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             for (int rg = b; rg < lrg; rg += G) {
                 if (wave == 0) {
                     const int j = rg * 64 + lane;
-                    for (int c = 0; c < nt; ++c)
-                        nm_hc_write_c(A, c, j, (dst[c * 64 + lane] + A.ou[(size_t) c * A.ous + A.E + j]) + other[(size_t) c * A.E + j]);
+                    for (int c = 0; c < nt; ++c) {
+                        const float u = (dst[c * 64 + lane] + A.ou[(size_t) c * A.ous + A.E + j]) + other[(size_t) c * A.E + j];
+                        if (A.nohc) A.out_res[(size_t) c * A.E + j] += u;
+                        else nm_hc_write_c(A, c, j, u);
+                    }
                 }
             }
         }
@@ -3496,10 +3504,10 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             if (paired_) sl = [&](const TensorInfo & t) { return nm_tslice(c_, t); };
             mtp_w_[(size_t) r].load(mf, nemochonk_is_mat, [&](const TensorInfo & t) { return t.name.rfind(pre, 0) != 0; }, true, sl, r);
             NmMtp & B = mtp_b_[si];
-            B.e_.alloc((size_t) E_ * 4); B.hh_.alloc((size_t) E_ * 4);
-            B.eh_.alloc((size_t) 2 * E_ * 4); B.eh8_.alloc(q8_bytes((int64_t) 2 * E_));
-            B.x_.alloc((size_t) E_ * 4); B.res_.alloc((size_t) E_ * 4);
-            B.h_.alloc((size_t) E_ * 4); B.h8_.alloc(q8_bytes(E_));
+            B.e_.alloc((size_t) NM_MTP_K * E_ * 4); B.hh_.alloc((size_t) NM_MTP_K * E_ * 4);   // N4: n pairs rows
+            B.eh_.alloc((size_t) NM_MTP_K * 2 * E_ * 4); B.eh8_.alloc((size_t) NM_MTP_K * q8_bytes((int64_t) 2 * E_));
+            B.x_.alloc((size_t) NM_MTP_K * E_ * 4); B.res_.alloc((size_t) NM_MTP_K * E_ * 4);
+            B.h_.alloc((size_t) E_ * 4); B.h8_.alloc(q8_bytes(E_));   // the last pair's row only (mtp_h, the head)
             B.ht_.alloc((size_t) E_ * 4); B.ht8_.alloc(q8_bytes(E_));
             B.hq_.alloc((size_t) NM_MTP_K * q8_bytes(E_)); B.vd_.alloc((size_t) NM_MTP_K * (size_t) (c_.n_vocab / NG_) * 4);
             G9_CK(hipHostMalloc((void **) &B.vh_, (size_t) NM_MTP_K * (size_t) (c_.n_vocab / NG_) * 4, hipHostMallocDefault));
@@ -4022,7 +4030,7 @@ bool Nemochonk::run_ffn(int il) {
 
 // the fused MoE block applies to this layer: every FFN matrix in the v4 layout with the shapes the kernel expects
 bool Nemochonk::mffn_ok(int il) const {
-    if (il >= c_.n_layer) return false;   // the MTP draft layer has no hyper-connection streams for k_nm_ffn to read / write
+    // the MTP draft layer (il == c_.n_layer) takes it too: no hyper-connection (run_moe_fused sets nohc)
     if (nm_no_mv()) return false;
     static const bool nofuse = getenv("G9_NM_NOFUSE") != nullptr;
     if (nofuse || ffn_g_ < 2) return false;
@@ -4045,6 +4053,9 @@ bool Nemochonk::mffn_ok(int il) const {
     }
     return true;
 }
+
+// N4: the draft layer's residual the fused MoE adds its update into. One rank a thread: thread_local.
+static thread_local float * nm_ffn_res = nullptr;
 
 bool Nemochonk::run_moe_fused(int il) {
     const int E = E_, L = c_.moe_latent, NE = c_.n_expert, NZ = c_.n_expert_used;
@@ -4069,12 +4080,20 @@ bool Nemochonk::run_moe_fused(int il) {
         m.d = W.d; m.nsb = (int) W.L.nsb_full; m.rem = W.L.rem; m.Wt = W.L.W_tail; m.rg = W.L.rg_bytes; m.mat = W.L.mat_bytes;
     };
     set(A.shu, Su); set(A.shd, Sd); set(A.gate, Wg); set(A.ld, Ld); set(A.lu, Lu); set(A.xu, Wu); set(A.xd, Wd);
-    A.hc_ffn = V(il, "hc_ffn_read.weight"); A.ffn_norm = V(il, "ffn_norm.weight");
-    A.hc_moe = V(il, "hc_moe_read.weight"); A.pre_norm = V(il, "ffn_pre_exp_norm.weight");
+    const bool nohc = il >= c_.n_layer;   // N4: the draft layer has no hyper-connection streams
+    if (!nohc) {
+        A.hc_ffn = V(il, "hc_ffn_read.weight"); A.ffn_norm = V(il, "ffn_norm.weight");
+        A.hc_moe = V(il, "hc_moe_read.weight"); A.pre_norm = V(il, "ffn_pre_exp_norm.weight");
+        A.mix = V(il, "hc_ffn_mix.weight"); A.wr = V(il, "hc_ffn_write.weight");
+        A.streams = LV().streams_.as<float>();
+    }
+    A.nohc = nohc ? 1 : 0;
+    if (nohc) {
+        if (!nm_ffn_res) throw std::runtime_error("nemochonk: the draft layer's fused MoE needs a residual buffer");
+        A.out_res = nm_ffn_res;
+    }
     A.gate_x = LV().xb_.as<float>() + (int64_t) LV().rank_ * A.K1;
     A.bias = V(il, "exp_probs_b.bias"); A.rnorm = V(il, "ffn_routed_norm.weight");
-    A.mix = V(il, "hc_ffn_mix.weight"); A.wr = V(il, "hc_ffn_write.weight");
-    A.streams = LV().streams_.as<float>();
     A.xa = LV().xa_.as<float>(); A.xb = LV().xb_.as<float>(); A.aq8 = (nm_q8_1 *) LV().aq8_.p; A.bq8 = (nm_q8_1 *) LV().bq8_.p;
     A.shq = (nm_q8_1 *) LV().mid8_.p; A.lat8 = (nm_q8_1 *) LV().lat8_.p; A.hq = (nm_q8_1 *) LV().up10_8_.p;
     A.glat = LV().glat_.as<float>(); A.dn = LV().dn10_.as<float>(); A.lat = LV().lat_.as<float>(); A.ou = LV().ou2_.as<float>();
@@ -4370,7 +4389,7 @@ void Nemochonk::nm_seq_alloc() {
     for (auto & c : comms_) { c->seq_base[0] = c->seq[0]; c->seq_base[1] = c->seq[1]; }
     for (int s = 0; s < nside_; ++s) {
         NmComm * C = slots_[slot_of(s, 0)].comm;
-        xbase_[s] = C ? C->xseq_next(5u * (unsigned) c_.n_layer) : 0u;
+        xbase_[s] = C ? C->xseq_next(5u * (unsigned) (c_.n_layer + 1)) : 0u;   // + the draft layer (N4)
     }
 }
 
@@ -4662,6 +4681,8 @@ const float * Nemochonk::mtp_step(int32_t token, int pos, int hsrc, bool head) {
         {   // the draft's position for the KV store, the attention and the indexer (they read the step off the card)
             NmStepD v{};
             v.pos = pos;
+            v.bar = (int) bar_base_[si];
+            v.xseq = (int) xbase_[home_side()];
             NmComm * C = S().comm;
             v.seq = C ? (int) C->seq_base[r] : 0;
             k_nm_step<<<1, 1, 0, LV().st_>>>(v);
@@ -4714,11 +4735,15 @@ const float * Nemochonk::mtp_step(int32_t token, int pos, int hsrc, bool head) {
         nm_dbg("mtp_res", il, B.res_.as<float>(), E);
         nm_dbg("mtp_routed", il, LV().xb_.as<float>(), E);
         phk("residual");
-        run_moe(il);    // -> LV().ou2_: the routed and the shared expert's outputs
-        nm_dbg("mtp_moe", il, LV().ou2_.as<float>(), 2 * E);
+        nm_ffn_res = B.res_.as<float>();   // the fused draft MoE adds the routed + shared update here
+        const bool fused = run_moe(il);    // -> LV().ou2_ (unfused): the routed and the shared expert's outputs
+        nm_ffn_res = nullptr;
+        if (!fused) {
+            nm_dbg("mtp_moe", il, LV().ou2_.as<float>(), 2 * E);
+            k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>(), LV().ou2_.as<float>(), E);
+            k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>(), LV().ou2_.as<float>() + E, E);
+        }
         phk("moe");
-        k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>(), LV().ou2_.as<float>(), E);
-        k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>(), LV().ou2_.as<float>() + E, E);
         k_nm_norm<<<1, 256, 0, LV().st_>>>(B.res_.as<float>(), V(il, "nextn.shared_head_norm.weight"), B.h_.as<float>(),
                                           (nm_q8_1 *) B.h8_.p, E, c_.eps);
         nm_dbg("mtp_h", il, B.h_.as<float>(), E);
@@ -4742,6 +4767,98 @@ const float * Nemochonk::mtp_step(int32_t token, int pos, int hsrc, bool head) {
         fprintf(stderr, "nm mtp step pos %d tok %d hsrc %d: pair sums %u %u, bar %u\n", pos, token, hsrc,
                 comms_.empty() ? 0u : comms_[home_side()]->seq[0], comms_.empty() ? 0u : comms_[home_side()]->seq[1],
                 bar_next_[slot_of(home_side(), 0)]);
+    return mtp_b_[slot_of(home_side(), 0)].h_.as<float>();
+}
+
+// N4: the draft layer over n pairs (n columns of the draft layer in one pass, the verify's kernels at nt = n). Pair i
+// pairs the h of position pos0 + i - 1 with the token at pos0 + i; the draft layer's KV rows for the n positions are
+// written first (as the verify's are), so later pairs' attention sees the earlier ones.
+const float * Nemochonk::mtp(int hsrc, int hrow, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd) {
+    if (!mtp_on_) throw std::runtime_error("nemochonk: no MTP head loaded");
+    if (n < 1 || n > NM_MTP_K) throw std::runtime_error("nemochonk: mtp pairs 1 .. " + std::to_string(NM_MTP_K));
+    if (pos0 < 0 || pos0 + n > o_.n_ctx + 1) throw std::runtime_error("nemochonk: draft position " + std::to_string(pos0) + " is outside the context");
+    const int il = c_.n_layer, E = E_;
+    if (n > 1 && !mffn_ok(il)) {   // the draft layer's MoE is the fused kernel at nt (its unfused path is one column)
+        for (int i = 0; i < n; ++i)
+            mtp(i == 0 ? hsrc : 1, hrow + i, toks + i, 1, pos0 + i, want_logits && i == n - 1, embd ? embd + (size_t) i * E : nullptr);
+        return mtp_b_[slot_of(home_side(), 0)].h_.as<float>();
+    }
+    const int ontsv = nm_nt_;
+    nm_nt_ = n;
+    nm_dbg_cur = pos0;
+    mtp_dpos_ = pos0;
+    nm_seq_alloc();
+    mtp_ranks([&](int r) {
+        const int si = slot_of(home_side(), r);
+        nm_live(si);
+        NmMtp & B = mtp_b_[si];
+        const float * h_in = hsrc == 0 ? B.ht_.as<float>() : hsrc == 1 ? B.h_.as<float>() : hsrc >= 2 ? B.hr_.as<float>() + (size_t) (hsrc - 2) * E
+                                                                                       : LV().xf_.as<float>() + (size_t) hrow * E;
+        {   // the draft's positions: the attention / KV store / indexer read the step, the fused MoE its barrier base
+            // and its exchange sequence (5 numbers a layer: the draft layer is layer n_layer)
+            NmStepD v{};
+            v.pos = pos0;
+            v.bar = (int) bar_base_[si];
+            v.xseq = (int) xbase_[home_side()];
+            NmComm * C = S().comm;
+            v.seq = C ? (int) C->seq_base[r] : 0;
+            k_nm_step<<<1, 1, 0, LV().st_>>>(v);
+        }
+        const float * esrc = nullptr;
+        if (embd) esrc = embd;
+        else {   // the n tokens' embeddings, one copy
+            G9_CK(hipEventSynchronize(LV().pin_ev_));   // the pinned stage: the trunk's last pass may still be reading it
+            for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], LV().pin_ + (size_t) i * E);
+            G9_CK(hipMemcpyAsync(LV().embd_d_.p, LV().pin_, (size_t) n * E * 4, hipMemcpyHostToDevice, LV().st_));
+            G9_CK(hipEventRecord(LV().pin_ev_, LV().st_));
+            esrc = LV().embd_d_.as<float>();
+        }
+        k_nm_norm<<<dim3(1, (unsigned) n), 256, 0, LV().st_>>>(esrc, V(il, "nextn.enorm.weight"), B.e_.as<float>(), nullptr, E, c_.eps);
+        k_nm_norm<<<dim3(1, (unsigned) n), 256, 0, LV().st_>>>(h_in, V(il, "nextn.hnorm.weight"), B.hh_.as<float>(), nullptr, E, c_.eps);
+        for (int i = 0; i < n; ++i) {   // the concatenation a pair: [e_i ; hh_i] (eh_ is [n][2E])
+            uint8_t * eh = (uint8_t *) B.eh_.p;
+            const uint8_t * ep = (const uint8_t *) B.e_.p, * hp = (const uint8_t *) B.hh_.p;
+            G9_CK(hipMemcpyAsync(eh + (size_t) i * 2 * E * 4, ep + (size_t) i * E * 4, (size_t) E * 4, hipMemcpyDeviceToDevice, LV().st_));
+            G9_CK(hipMemcpyAsync(eh + (size_t) (2 * i + 1) * E * 4, hp + (size_t) i * E * 4, (size_t) E * 4, hipMemcpyDeviceToDevice, LV().st_));
+        }
+        quantize_q8_1(B.eh_.as<float>(), B.eh8_.p, (int64_t) 2 * E, n, LV().st_);
+        mv(il, "nextn.eh_proj.weight", B.eh_.as<float>(), B.eh8_.p, B.x_.as<float>());   // mirrored: no pair sum
+        k_nm_norm<<<dim3(1, (unsigned) n), 256, 0, LV().st_>>>(B.x_.as<float>(), V(il, "attn_norm.weight"), LV().xa_.as<float>(),
+                                                              (nm_q8_1 *) LV().aq8_.p, E, c_.eps);
+        run_attn(il);   // -> LV().out_ (the attention's output; the draft layer has no hyper-connection write)
+        G9_CK(hipMemcpyAsync(B.res_.p, B.x_.p, (size_t) n * E * 4, hipMemcpyDeviceToDevice, LV().st_));
+        k_nm_add<<<(n * E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>(), LV().out_.as<float>(), (int64_t) n * E);
+        k_nm_norm<<<dim3(1, (unsigned) n), 256, 0, LV().st_>>>(B.res_.as<float>(), V(il, "ffn_norm.weight"), LV().xa_.as<float>(),
+                                                              (nm_q8_1 *) LV().aq8_.p, E, c_.eps);
+        k_nm_norm<<<dim3(1, (unsigned) n), 256, 0, LV().st_>>>(B.x_.as<float>(), V(il, "ffn_pre_exp_norm.weight"), LV().xb_.as<float>(),
+                                                              (nm_q8_1 *) LV().bq8_.p, E, c_.eps);
+        nm_ffn_res = B.res_.as<float>();   // the fused draft MoE adds the routed + shared update here
+        const bool fused = run_moe(il);
+        nm_ffn_res = nullptr;
+        if (!fused) {   // the unfused MoE: its two halves of ou2_, a column at a time
+            for (int i = 0; i < n; ++i) {
+                k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>() + (size_t) i * E, LV().ou2_.as<float>() + (size_t) i * 2 * E,
+                                                                E);
+                k_nm_add<<<(E + 255) / 256, 256, 0, LV().st_>>>(B.res_.as<float>() + (size_t) i * E,
+                                                                LV().ou2_.as<float>() + (size_t) i * 2 * E + E, E);
+            }
+        }
+        k_nm_norm<<<1, 256, 0, LV().st_>>>(B.res_.as<float>() + (size_t) (n - 1) * E, V(il, "nextn.shared_head_norm.weight"), B.h_.as<float>(),
+                                          (nm_q8_1 *) B.h8_.p, E, c_.eps);
+        if (want_logits) {   // the trunk's output matrix: this rank's half of the vocabulary (set_mtp_vocab: its first ids)
+            const int hn = c_.n_vocab / NG_, rows = mtp_vocab_ > 0 ? std::min(hn, std::max(0, mtp_vocab_ - r * hn)) : hn;
+            if (rows > 0) {
+                const DevMat & W = mtp_vocab_ > 0 ? slots_[si].w.mat("mtp.head.weight") : lm();
+                if (!nm_no_mv()) {
+                    if (W.quant()) mv_q8(W, 0, B.h8_.p, E / QK8, LV().logits_.as<float>(), W.L.N, 1, LV().st_);
+                    else mv_f32(W, 0, B.h_.as<float>(), E, LV().logits_.as<float>(), W.L.N, 1, LV().st_);
+                }
+            }
+        }
+    });
+    mtp_dpos_ = -1;
+    nm_nt_ = ontsv;
+    for (auto & c : comms_) c->check();
     return mtp_b_[slot_of(home_side(), 0)].h_.as<float>();
 }
 
@@ -4811,7 +4928,8 @@ void Nemochonk::mtp_prime(const int32_t * toks, int P, int pos0) {
     if (pos0 > 0) mtp_step(toks[0], pos0, 0, false);
     mtp_read_h(P);   // this chunk's h rows (hr_) and its last h into ht_
     if (getenv("G9_NM_MTP_TRACE")) fprintf(stderr, "nm mtp prime: h rows read (P %d)\n", P);
-    for (int i = 1; i < P; ++i) mtp_step(toks[i], pos0 + i, 2 + i - 1, false);
+    // N4: the rest of the chunk as pairs, NM_MTP_K at a time (pair at pos0 + i: h row i - 1, token i)
+    for (int i = 1; i < P; i += NM_MTP_K) mtp(2 + i - 1, 0, toks + i, std::min(NM_MTP_K, P - i), pos0 + i, false);
     mtp_n_ = pos0 + P;
 }
 

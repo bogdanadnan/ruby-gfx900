@@ -187,6 +187,11 @@ public:
     // hsrc: 0 the trunk's h at the last position (mtp_h_now), 1 the draft's own h (mtp_h), 2 + i row i of
     // mtp_chunk_h()'s h rows
     const float * mtp_step(int32_t token, int pos, int hsrc = 1, bool head = true);
+    // N4: the draft layer over n pairs (1 .. NM_MTP_K): pair i = (the h of position pos0 + i - 1, the token at pos0 + i),
+    // n columns of the draft layer in one pass (its own KV rows at pos0 .. pos0 + n - 1, its MoE over the columns).
+    // hsrc: 0 mtp_h_now, 1 mtp_h, 2 + i row i of hr_ (a chunk's rows), -1 xf_ rows from hrow (the verify's h_n rows).
+    // want_logits: the last pair's logits into logits_ (mtp_topk); mtp_h(): the last pair's h.
+    const float * mtp(int hsrc, int hrow, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd = nullptr);
     const float * mtp_h() const;              // the draft's h after the last step (the home side's rank 0 card)
     // the last prefill chunk's h rows (the trunk's head read over its streams), n rows: the MTP verify keeps them, so the
     // first draft step after a partial accept starts from the accepted row's h (hsrc 2 + i)
