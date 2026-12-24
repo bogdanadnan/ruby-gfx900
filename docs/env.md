@@ -126,6 +126,7 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K 
 | `G9_GEMM_SYNC` | unset | Turns off the dequant / GEMM two-stream pipeline (serialises them). | A/B. | debug |
 | `G9_GEMM_PROF` | unset | Prints a prefill time split (dequant vs GEMM); serialises like `G9_GEMM_SYNC`. | Profiling. | debug |
 | `G9_DQ_UNTILED` | unset | The untiled dequant kernel for every type (Q3_K always uses it). | A/B, correctness. | debug |
+| `G9_DQ_CACHE_MB` | 15 % of the card | G18: the fp16 weights of a prefill group kept across chunks (a `Gemm` instance holds up to this much, per card). `0`: off (nothing kept). | A/B; **lower it when the card is small**: NemoChonk on the 8 GB dies of the 5-board split at `--ctx 65536` loads with `G9_DQ_CACHE_MB=512` (VRAM 5.5 GB) and runs out of VRAM with the 1.2 GB default (slots of the MoE prefill groups grow on top of it). `--ctx 8192` and below fit with the default. | tuning |
 | `G9_GDN_PF_OLD` | unset | Prefill: the old GDN recurrence kernel. | A/B. | debug |
 | `G9_GEMM_F16` | 4096 on gfx900, else 0 | Prefill matmuls with K up to this value compute in fp16 (two products a lane and clock), not fp32. `1`: every K. `0`: off. Other rounding: Qwen3.8-27B UD-Q6_K pp2048 157.5 -> 227 tok/s, KLD against decode 0.00082 -> 0.00088. | A/B, or the older rounding. | default |
 | `G9_GEMM_KC` | 1024 on gfx900, else 0 | A matmul with a longer K than `G9_GEMM_F16` runs as fp16 pieces of this many k, their outputs added in fp32. `0`: one fp32 matmul. | A/B only. | default |
