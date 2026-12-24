@@ -46,6 +46,11 @@ struct NmSlot {
     // raw rows [P][D] (the conv window), the decays [P][H] and the betas [P][SR*H]. commit(a) advances the state by
     // the accepted prefix's tokens from them, so the verify chunk writes no state and no rerun is needed
     std::vector<DevBuf> gsv;
+    // N1 (the decode-path verify): what commit(a) re-runs the recurrent layers from, a layer: per column the input xa
+    // and the pre-conv packed qkv row (the mixer's inputs, written by the mixer itself); the state the columns start
+    // from is the VRAM snapshot's (ssn/csn)
+    std::vector<DevBuf> ksav;
+    std::vector<DevBuf> ssn, csn;               // the verify's snapshot of ssm / convs (state_save_vram)
     std::vector<DevBuf> idxk;                   // per attention layer: the indexer keys, [kvr][idx_dim] f16
     std::vector<DevBuf> rt;                     // per layer: this rank's router rows as v4 BF16 (G4; G9_NM_RB16=0: none)
     DevBuf tsb;                                 // G16 (G9_NM_FTS): k_nm_ffn's per-phase wall clocks, 64 x 16 a layer
@@ -147,8 +152,20 @@ public:
     // the accepted prefix of the last chunk (state_defer): the GDP state advances by a tokens, the conv window takes
     // their rows, n_past_ becomes the chunk's first position + a
     void commit(int a);
+    void state_save_vram();
+    void state_restore_vram();
+    // N1: the verify as the decode pass, one column a token (1 .. NM_MTP_K): the columns are decode's own kernels, so
+    // their rows and their state are decode's; the state the columns start from is snapshotted in VRAM (ssn/csn) and
+    // commit(a) restores it and re-runs the accepted prefix's recurrent layers from the mixer's saved rows (ksav). The
+    // columns' logits and output-normed h rows stay in logits_ / xf_ (logits_n(i), h_n(i))
+    void forward_n(const int32_t * toks, int n);
+    const float * h_n(int i) const;         // the n columns' output-normed h rows (the home side's rank 0 card)
+    const float * logits_n(int i) const;    // its logit rows (this rank's half of the vocabulary)
+    const float * logits_rows(int k);       // the k rows whole on the host (lrows_, as mtp_rows)
+    void mtp_h_from_xf(int i);              // h_n(i) into ht_: the next cycle's first draft input
     // G22 diagnosis: the pair sums' cycles (kernels, the spins' wait, the kernels' own)
-    void nm_sum_stats(unsigned long long * out) const;   // out[3]: kernels, wait cycles, kernel cycles (then zeroed)
+    void nm_sum_stats(unsigned long long * out) const;   // out[4]: kernels, wait cycles, to-after-wait, whole kernel
+    int nm_bar_err();                        // the fused kernels' barrier error flags summed (a timed-out barrier leaves one)
     void logits_to_host(float * out) const;  // n_vocab floats, synchronous
     // the recurrent state of a sequence (the GDP layers' ssm and conv state, every card a region on its own stream):
     // the checkpoint of a prefix. The KV and the indexer keys are positional rows, restored by re-reading the prefix.
@@ -286,6 +303,13 @@ private:
     std::vector<NmMtp> mtp_b_;
     bool mtp_on_ = false;
     bool pf_defer_ = false;                 // this chunk defers the recurrent state (commit(a) after it)
+    // N1 (the decode-path verify): forward_n runs the decode pass once a column, the mixer saves that column's inputs
+    // for commit's re-run (nm_defer_), the head's rows stay for the logits matvec (nm_no_head_), nm_col_ is the column
+    // (the card reads it off g_nm_step: a recorded graph freezes host-side values)
+    bool nm_defer_ = false, nm_no_head_ = false;
+    int nm_col_ = 0;
+    int nm_vbase_ = -1;                     // forward_n's first position (commit(a) restores the state and re-runs from here)
+    void gdp_mix_run(int il, const float * xa, float * qkv);
     bool pf_step_ = false;                  // G21: the chunk's kernels read the position off g_nm_step (a recorded graph)
     bool pf_graph_side(int P) const;        // this chunk's side body is a recorded graph (G21)
     uint64_t nm_pf_graph_key(int si, int r, int P) const;

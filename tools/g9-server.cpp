@@ -2211,8 +2211,8 @@ public:
         // are the same tokens' rows: they are re-read from there.
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), ckpt_vram_per_slot(1), ckpt_host_bytes());
         if (mtp_d_ > 0 && m_->mtp_on()) {
-            // the verify's chunk defers the recurrent state (prefill's state_defer) and commit(a) advances it by the
-            // accepted prefix: no snapshot and no rerun
+            // the verify is the decode pass a column (forward_n, decode's own numbers), its state snapshot in VRAM:
+            // commit(a) restores it and re-runs the accepted prefix's recurrent layers
             if (draft_vocab > 0) m_->set_mtp_vocab(draft_vocab);   // --draft-vocab: the draft head scores the first N ids
         } else mtp_d_ = 0;
         warmup();
@@ -2380,10 +2380,10 @@ public:
                 int32_t vt[NM_MTP_K + 1];
                 vt[0] = y;
                 for (int k = 0; k < K; ++k) vt[k + 1] = d[k];
-                const auto c2 = clk::now();   // no snapshot: the chunk defers the recurrent state, commit(j + 1) advances it
-                m.prefill(vt, K + 1, nullptr, false, false, true);
+                const auto c2 = clk::now();   // N1: the verify as the decode pass (a column a token)
+                m.forward_n(vt, K + 1);
                 const auto c3 = clk::now();
-                const float * rows = m.mtp_rows(K + 1);   // its wait covers the chunk's GPU time (prefill is async)
+                const float * rows = m.logits_rows(K + 1);   // its wait covers the verify's GPU time
                 const auto c4 = clk::now();
                 int j = 0;
                 int32_t bonus = -1;
@@ -2393,9 +2393,9 @@ public:
                 }
                 if (j == K) bonus = draw_row(rows + (size_t) K * V);
                 const auto c5 = clk::now();
-                // the accepted prefix: the GDP state advances by its j + 1 tokens (no snapshot, no rerun)
+                // the accepted prefix: back to the snapshot, its j + 1 tokens' recurrent layers re-run
                 m.commit(j + 1);
-                if (j < K) m.mtp_h_row(j);   // row j's h is the next cycle's first draft input (mtp_rows read the rows)
+                m.mtp_h_from_xf(j);   // the accepted prefix's last h row is the next cycle's first draft input
                 if (mtr) {
                     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
                     fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d j %d: draft %.1f, verify+rows %.1f (enq %.1f), accept %.1f, commit %.1f"

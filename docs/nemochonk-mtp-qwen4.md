@@ -155,12 +155,14 @@ at that row.
 |---|---|---|
 | 0 | done | `state_save_vram` (0.06 ms), `set_mtp_vocab` / `mtp_topk`, `pf_head_` |
 | 1 = N3 + the rerun removed | **done**: `prefill(..., state_defer)`, `NmSlot::gsv`, `k_nm_gdp_p2<...,WST=false>`, `k_nm_conv_p(..., wst)`, `k_nm_conv_commit`, `Nemochonk::commit(a)`, the server cycle | `commit` **0.3 ms** a cycle; decode **19.3 – 23.1 tok/s** (was 11.5 – 13.2); the state after a deferred 4-token chunk + `commit(a)` **byte-identical** to a plain chunk of a tokens for a = 1..4 (`g9-mtptest`, `G9_MTP_DEFER_TEST=1`) |
-| 2 = N1 + N2 | **in progress**: G21 (the verify chunk's side bodies as recorded graphs) is in; the multi-column decode kernels (N1) are not | graphs: record 1.4 – 6.4 ms a side, replay 0.0 – 0.1 ms of host; worth ~5 ms only — the chunk is **not** launch-bound: **the pair sums are 68 ms of its 105 ms** (see 4.1) |
+| 2a = N2 (the verify as the decode pass) | **done**: `forward_n` + the VRAM snapshot + `ksav` + `commit(a)` (decode branch) + `logits_rows` / `h_n(i)` / `logits_n(i)` / `mtp_h_from_xf(i)` + `nm_no_head_`, the server's cycle | **42.8 tok/s** (was 23.1); verify 4 columns **46.1 ms** (= 4 decodes: 45.8), rows **5.3 ms**, commit **0.4 – 1.2 ms** a cycle; the rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4 (`G9_FWDN_TEST=1`) |
+| 2b = N1 (nt columns in the decode kernels) | **not started**: `forward_n` runs the whole pass once a column, so the verify is nt decodes | the amortisation is still open: the verify 46 ms -> the ~15 ms of step 2's estimate |
 | 3 = N4 | | |
 | 4 = N5 tail | | |
 
-The server's cycle now: draft 6.9 ms, verify + rows ~112 ms (59.5 ms of host enqueue, the rest the wait inside
-`mtp_rows`: `prefill` is async, so `G9_MTP_TRACE`'s "verify" is only the enqueue), accept 1.9, commit 0.3.
+The server's cycle now (K = 3, `G9_MTP_TRACE=1`): draft 6.9 ms (3 steps), verify + rows 51.4 ms (the enqueue 42.0: the
+4 columns 46 ms + the rows 5.3 ms), accept 2.4, commit 0.6 — **1.66 / 1.35 drafts accepted a cycle**, ~61 ms a
+cycle, i.e. 2.5 tokens a cycle at 42.8 tok/s. The rows' 5.3 ms for 2 MB is the first thing to fix (4.3 #8).
 
 ## 4. The changes
 
@@ -214,6 +216,23 @@ side (one H2D copy of nt x E), runs `nm_step_write` with `pos = n_past_`, then p
   and, for the prompt, the prefill chunk's h rows).
 - The verify's numerics become decode's: greedy MTP text equals plain decode, which we do not have today
   (`--check-pf` 0.0016 – 0.0039 KLD against decode 0.000874; the MTP reply drifts past ~50 tokens).
+
+**As built (step 2a, `G9_FWDN_TEST=1` passes for a = 1..4).** The verify is the decode pass run once a column, so
+its rows and its state are decode's *by construction* (no new kernels, no per-column tables yet):
+
+- `forward_n(toks, n)`: `state_save_vram()` (the snapshot the commit comes back to), then for each column
+  `n_past_ = base + i; nm_col_ = i; pass(toks[i])`, then per rank one `k_nm_read` of the column's output-normed h
+  row into `xf_` row `i` (`h_n(i)`), then one n-column `mv_q8` of the vocabulary (`logits_n(i)`, the head itself
+  skipped in the pass by `nm_no_head_`). `n_past_` is not advanced: `commit(a)` sets it.
+- the state advances over the columns as decode's would; `run_gdp` hands the mixer `A.ksv = ksav[il] + col * (E + D)`
+  and the mixer saves the column's `xa` and pre-conv qkv row for the re-run (`col` from `g_nm_step`, section 6).
+- `commit(a)`: `state_restore_vram()`, then an a-column re-run of the recurrent layers' mixers (`gdp_mix_run`, no
+  `nm_seq_alloc` needed: the barrier targets stay relative to the last pass's base), `n_past_ = base + a`.
+  Measured 0.4 / 0.6 / 0.9 / 1.2 ms for a = 1..4.
+- `logits_rows(k)` (the pinned rows), `mtp_h_from_xf(j)` (the accepted row's h into `ht_`), the server cycle switched
+  to `forward_n` + `logits_rows` + `accept` + `commit(j + 1)` + `mtp_h_from_xf(j)`.
+- Cost of not having N1 yet: the verify is n decode passes (46.1 ms at n = 4, i.e. 11.5 ms a column, the decode's
+  own rate) instead of the amortised ~15 ms the column-count kernels would give. 2b is the whole of that gap.
 
 ### N3. The deferred GDP state and `commit(a)`
 
@@ -370,12 +389,37 @@ own look. Worth doing: it moves both the MTP verify and plain decode.
    `k_nm_idx_score1<true>` / `k_nm_idx_topk<true>` / `k_nm_attn_sel_ds/dm` per row with a step write a row (N2's
    plan), or the N1 kernels which are column-major already.
 
+9. **The chunk-defer path is now dead weight** (step 1's `prefill(..., defer_state)` + `NmSlot::gsv` +
+   `k_nm_gdp_p2<..., WST=false>` + `commit`'s chunk branch): the server's verify is `forward_n`, so only
+   `G9_MTP_DEFER_TEST` exercises it. It is N6's to remove. Its recurrence is `k_nm_gdp_p2`'s (DPP sums, not the decode
+   mixer's lane order), so it is bit-identical to a plain chunk of the same tokens and not to `a` decodes — which was
+   the point when the verify was a chunk, and is why the decode-path commit must not reuse it.
+   `G9_MTP_DEFER_TEST` now passes for a = 3, 4 and **fails for a = 1, 2** (116 of 128 state regions, max |d| 0.31):
+   the test compares a deferred `P = 4` chunk's `commit(a)` with a plain chunk of `a` tokens, and since G22 the pair
+   sums cross in fp16 only above 2048 floats a rank (`N * P`; the GDP output's `N = 768`: a = 1, 2 are 768 / 1536 →
+   fp32, a = 3, 4 → fp16). Not a regression of the code, a broken premise of the test — and both sides of it are
+   chunk-path numbers, none is decode's.
+
+8. **The verify's logit rows cost 5.3 ms** for 1 MB a rank (`logits_rows`: two `hipMemcpyAsync` into
+   `hipHostMalloc`'d `B.vh_`, a sync, then a host merge) — 380 MB/s, and 10 % of the cycle at K = 3. With greedy
+   sampling the accept needs one id a row: a device top-K a row (as `mtp_topk`, the home side's two halves merged)
+   or one 4-row contiguous copy into a single pinned stage would take it to ~0.2 ms. Temperature sampling needs the
+   row's distribution, so the cheap shape is a per-row device top-64 (the server's own `topk_rows` already reads
+   such a shape) and the row copy only on the sampling path.
+
 ## 6. Risks and gotchas
 
 - **Bit-identity is the point, and it is per kernel.** Qwen4's decode_batch comment says it plainly: the
   multi-column kernels must give each column the same sums as one column (the lane order and the reduction tree of
   `k_nm_gdp_p2`/`k_nm_attn`/the fused experts at nt > 1 against nt = 1). Validate with a KLD/`--check-n`-style
   comparison of MTP-off decode against the verify's rows at a fixed prompt before trusting the greedy text.
+- **A recorded graph freezes everything the host passes it, including the *node kinds*.** The verify's per-column
+  rows (`ksav`) were first written by three `hipMemcpyAsync` D2D calls inside `run_gdp`. They are captured as copy
+  nodes of the decode graph, so their destination (`ksav + nm_col_ * per`) is frozen at capture: every replay wrote
+  column 0's row. The symptom was exactly confusing: `commit(1)` bit-identical, `commit(4)` 29 M bytes off. The
+  column has to be a *card* value: `NmStepD` gained `col` (written by `nm_step_write` a column) and the mixer saves
+  the row itself (`NmGdpArgs::ksv`, the base pointer is the same for every column, so it can be a kernel argument).
+  The same rule applies to anything else per-column inside a side body: the selections, the per-column tables.
 - **The graph keys and the host counters.** `NmGraphs` advances `bar_next_`/`seq` from what the capture advanced;
   at nt columns the advance differs per nt (more sums a layer), so the recorded deltas are per key. The exchange
   sequence bases are handed out by `nm_seq_alloc` before both ranks enqueue — both ranks must take the same key.
@@ -410,3 +454,12 @@ Qwen4's switches, mapped to ours:
 Benches to extend in `tools/g9-mtptest.cpp` (it has the `G9_MTP_BENCH` block today): `forward_n` against n = 1..8
 and against `decode()` (bit-identity hash of the rows), `commit(a)` against a rerun's state (byte compare of
 `state_regions`), the pair `mtp` at n = 1, 4, 32, 512 (ms a pair), `mtp_rows` removed.
+
+In place since step 2a:
+
+| knob | what it does |
+|---|---|
+| `G9_FWDN_TEST=1` (g9-mtptest) | the N1/N2 check: P decodes as the reference (rows + the state after each a), then `forward_n(P)`'s rows and its columns' state, then `commit(a)`'s state for a = 1..P, byte for byte, with the per-region breakdown and the timings |
+| `G9_NM_COMMIT_TRACE=1` | prints every re-run launch of `commit(a)` (slot, layer, column, the saved row's address, `bar_next_` / `bar_base_`) |
+| `nm_bar_err()` (API) | the fused kernels' barrier error flags: a timed-out grid barrier leaves one set; 0 is the only good value |
+| `G9_MTP_TRACE=1` (server) | `draft / verify+rows (enq) / accept / commit` ms a cycle |
