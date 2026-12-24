@@ -162,6 +162,9 @@ public:
     const float * h_n(int i) const;         // the n columns' output-normed h rows (the home side's rank 0 card)
     const float * logits_n(int i) const;    // its logit rows (this rank's half of the vocabulary)
     const float * logits_rows(int k);       // the k rows whole on the host (lrows_, as mtp_rows)
+    // the k rows as their K largest each, merged over the pair's halves (a row's candidates, as topk_to_host's): what a
+    // top-K sampler needs, instead of the whole rows (1 MB a rank)
+    void logits_rows_topk(int k, int K, int32_t * ids, float * vals);
     void mtp_h_from_xf(int i);              // h_n(i) into ht_: the next cycle's first draft input
     // G22 diagnosis: the pair sums' cycles (kernels, the spins' wait, the kernels' own)
     void nm_sum_stats(unsigned long long * out) const;   // out[4]: kernels, wait cycles, to-after-wait, whole kernel

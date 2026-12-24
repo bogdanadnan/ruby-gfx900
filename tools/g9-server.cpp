@@ -2316,6 +2316,17 @@ public:
                 smp.accept(t);
                 return t;
             };
+            // the same draw from a row the device already reduced to the sampler's top-K (a top-K sampler needs no
+            // more of a verify row than it needs of decode's: the whole row is 1 MB a rank)
+            const int vK = tkK;
+            std::vector<int32_t> vki;
+            std::vector<float> vkv;
+            if (vK > 0) { vki.resize((size_t) (NM_MTP_K + 1) * vK); vkv.resize((size_t) (NM_MTP_K + 1) * vK); }
+            auto draw_rowk = [&](int j) -> int32_t {
+                const int32_t t = smp.sample_topk(&vki[(size_t) j * vK], &vkv[(size_t) j * vK], vK);
+                smp.accept(t);
+                return t;
+            };
             auto sample_now = [&]() -> int32_t {
                 int32_t t = whole ? smp.sample(lg.data()) : smp.sample_topk(tki, tkv, peek ? 64 : tkK);
                 if (!smp.allowed(t)) {   // the grammar refuses it: the pick among the tokens it allows
@@ -2383,15 +2394,17 @@ public:
                 const auto c2 = clk::now();   // N1: the verify as the decode pass (a column a token)
                 m.forward_n(vt, K + 1);
                 const auto c3 = clk::now();
-                const float * rows = m.logits_rows(K + 1);   // its wait covers the verify's GPU time
+                const float * rows = nullptr;
+                if (vK > 0) m.logits_rows_topk(K + 1, vK, vki.data(), vkv.data());   // its wait is the verify's GPU time
+                else rows = m.logits_rows(K + 1);
                 const auto c4 = clk::now();
                 int j = 0;
                 int32_t bonus = -1;
                 for (; j < K; ++j) {
-                    const int32_t t = draw_row(rows + (size_t) j * V);
+                    const int32_t t = vK > 0 ? draw_rowk(j) : draw_row(rows + (size_t) j * V);
                     if (t != d[j]) { bonus = t; break; }
                 }
-                if (j == K) bonus = draw_row(rows + (size_t) K * V);
+                if (j == K) bonus = vK > 0 ? draw_rowk(K) : draw_row(rows + (size_t) K * V);
                 const auto c5 = clk::now();
                 // the accepted prefix: back to the snapshot, its j + 1 tokens' recurrent layers re-run
                 m.commit(j + 1);

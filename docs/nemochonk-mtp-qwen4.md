@@ -160,9 +160,14 @@ at that row.
 | 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft 6.9 -> ~3.4 ms a cycle (pairs); the draft's KV rows from the trunk's h |
 | 4 = N5 tail | | |
 
-The server's cycle now (K = 3, `G9_MTP_TRACE=1`): draft 6.9 ms (3 steps), verify + rows 51.4 ms (the enqueue 42.0: the
-4 columns 46 ms + the rows 5.3 ms), accept 2.4, commit 0.6 — **1.66 / 1.35 drafts accepted a cycle**, ~61 ms a
-cycle, i.e. 2.5 tokens a cycle at 42.8 tok/s. The rows' 5.3 ms for 2 MB is the first thing to fix (4.3 #8).
+The server's cycle now (K = 3, `G9_MTP_TRACE=1`, 5-board split): draft 6.8 ms (3 steps), verify + rows 45.4 ms (the
+enqueue 41.2: the 4 columns 46 ms), accept 0.0 (the top-K rows, 4.3 #8), commit 0.4 — **1.65 drafts accepted a
+cycle**, ~52.8 ms a cycle, i.e. 2.65 tokens a cycle at **50.1 tok/s**.
+
+**And that is still a loss against plain decode**: `--mtp 0` on the same 5-board split serves **70.4 tok/s**
+(14.2 ms a token), so the MTP has to reach a cycle of <= 37 ms to pay off, i.e. the 4 verify columns from 46 ms to
+<= 27 ms. 2b (N1) is the only lever: at ~15 ms the cycle becomes ~22 ms -> ~120 tok/s. Until then the server is
+better off with `--mtp 0`.
 
 ## 4. The changes
 
@@ -410,12 +415,11 @@ allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
    verify's columns are covered past 2048 as decode is. Open check: the verify was never exercised past 2048 —
    run `G9_FWDN_TEST` at a position >= 2048.
 
-8. **The verify's logit rows cost 5.3 ms** for 1 MB a rank (`logits_rows`: two `hipMemcpyAsync` into
-   `hipHostMalloc`'d `B.vh_`, a sync, then a host merge) — 380 MB/s, and 10 % of the cycle at K = 3. With greedy
-   sampling the accept needs one id a row: a device top-K a row (as `mtp_topk`, the home side's two halves merged)
-   or one 4-row contiguous copy into a single pinned stage would take it to ~0.2 ms. Temperature sampling needs the
-   row's distribution, so the cheap shape is a per-row device top-64 (the server's own `topk_rows` already reads
-   such a shape) and the row copy only on the sampling path.
+8. **The verify's logit rows** — **done**: `logits_rows_topk(k, K, ids, vals)` runs the device top-K of each row
+   (`k_nm_topk<4>` twice a row a rank, as `mtp_topk`), both halves merged on the host, and the server's cycle uses it
+   whenever the sampler is a top-K one (`tkK = smp.topk_needed()`: greedy -> 1, top_k <= 64 -> top_k; the whole rows
+   stay for a grammar, logprobs or a wide sampler), as the Qwen35 path does with `topk_rows`. Cycle: verify+rows
+   51.4 -> 45.4 ms, accept 2.4 -> 0.0, 44.0 -> **50.1 tok/s**.
 9. **The chunk-defer path is now dead weight** (step 1's `prefill(..., defer_state)` + `NmSlot::gsv` +
    `k_nm_gdp_p2<..., WST=false>` + `commit`'s chunk branch): the server's verify is `forward_n`, so only
    `G9_MTP_DEFER_TEST` exercises it. It is N6's to remove. Its recurrence is `k_nm_gdp_p2`'s (DPP sums, not the decode

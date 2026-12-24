@@ -1312,6 +1312,8 @@ static const char * const nm_tag_name[NM_NTAG] = {"read", "hop", "mixer", "write
     "pf.convk", "pf.l2n", "pf.ab", "pf.gate", "pf.idx"};
 struct NmProf {
     std::vector<hipEvent_t> ev;   // pool, created once
+    std::vector<std::vector<hipEvent_t>> pool;   // the same, a list a card (HIP events belong to the device that made them)
+    int cnt[64] = {0};            // marks this pass, a card
     std::vector<int> tag, dev;
     std::vector<char> skip;       // a device's first mark in a chunk: its delta reaches into the last chunk (a side does
                                   // not run every pass, so the previous mark on a card is a pass old)
@@ -1329,14 +1331,23 @@ static void nm_prof_mark(int t, hipStream_t s) {
     NmProf & P = nm_prof();
     int d = 0;
     G9_CK(hipGetDevice(&d));
+    if ((int) P.pool.size() <= d) P.pool.resize((size_t) d + 1);
+    {
+        std::vector<hipEvent_t> & v = P.pool[d];
+        if (P.cnt[d] == (int) v.size()) {
+            hipEvent_t e;
+            G9_CK(hipEventCreateWithFlags(&e, hipEventDefault));
+            v.push_back(e);
+        }
+    }
+    const hipEvent_t e = P.pool[d][P.cnt[d]++];
     if (P.used == (int) P.ev.size()) {
-        hipEvent_t e;
-        G9_CK(hipEventCreateWithFlags(&e, hipEventDefault));
         P.ev.push_back(e);
         P.dev.push_back(d);
         P.tag.push_back(0);
         P.skip.push_back(0);
     }
+    P.ev[P.used] = e;
     P.dev[P.used] = d;
     P.tag[P.used] = t;
     P.skip[P.used] = 0;
@@ -1362,6 +1373,7 @@ static void nm_prof_pass_done(hipStream_t s) {
         last[d] = i;
     }
     P.used = 0;
+    for (int i = 0; i < 64; ++i) P.cnt[i] = 0;
     ++P.epoch;
     ++P.tokens;
     if (nm_worker) return;   // only rank 0's thread reports
@@ -1393,6 +1405,7 @@ static void nm_prof_pf_done(int P) {
         last[d] = i;
     }
     Pr.used = 0;
+    for (int i = 0; i < 64; ++i) Pr.cnt[i] = 0;
     ++Pr.epoch;
     if (nm_worker) { for (int i = 0; i < NM_NTAG; ++i) Pr.acc[i] = 0; return; }   // only rank 0's thread reports
     double tot = 0;
@@ -4525,6 +4538,50 @@ const float * Nemochonk::logits_rows(int k) {
     }
     nm_live(slot_of(home_side(), 0));
     return lrows_;
+}
+
+void Nemochonk::logits_rows_topk(int k, int K, int32_t * ids, float * vals) {
+    if (!mtp_on_) throw std::runtime_error("nemochonk: no MTP head loaded");
+    if (k < 1 || k > NM_MTP_K) throw std::runtime_error("nemochonk: logits_rows_topk 1 .. " + std::to_string(NM_MTP_K));
+    if (K < 1 || K > 64) throw std::runtime_error("nemochonk: top-k 1..64");
+    if (NG_ > 8) throw std::runtime_error("nemochonk: top-k rows need at most 8 cards a side");
+    const int hn = c_.n_vocab / NG_, nbr = (hn + 4095) / 4096, m = nbr * K;
+    if ((int64_t) (nbr + 1) * 64 < m + K) throw std::runtime_error("nemochonk: top-k scratch too small");
+    std::vector<float> rv((size_t) NG_ * (size_t) k * (size_t) K);
+    std::vector<int32_t> ri((size_t) NG_ * (size_t) k * (size_t) K);
+    for (int r = 0; r < NG_; ++r) {   // both halves' top-Ks enqueued, one wait
+        const NmLive & v = live_[slot_of(home_side(), r)];
+        G9_CK(hipSetDevice(v.dev_));
+        float * cv = v.tkv_.as<float>(); int * ci = v.tki_.as<int>();
+        float * fv = cv + m; int * fi = ci + m;
+        for (int j = 0; j < k; ++j) {
+            const float * row = v.logits_.as<float>() + (size_t) j * hn;
+            k_nm_topk<4><<<dim3(nbr, 1), 1024, 0, v.st_>>>(row, nullptr, hn, K, cv, ci, m);
+            k_nm_topk<4><<<dim3(1, 1), 1024, 0, v.st_>>>(cv, ci, m, K, fv, fi, K);
+            G9_CK(hipMemcpyAsync(&rv[(size_t) (r * k + j) * K], fv, (size_t) K * 4, hipMemcpyDeviceToHost, v.st_));
+            G9_CK(hipMemcpyAsync(&ri[(size_t) (r * k + j) * K], fi, (size_t) K * 4, hipMemcpyDeviceToHost, v.st_));
+        }
+    }
+    for (int r = 0; r < NG_; ++r) G9_CK(hipStreamSynchronize(live_[slot_of(home_side(), r)].st_));
+    for (int j = 0; j < k; ++j) {   // the halves merged: the largest K by value, the lower id on ties (as mtp_topk)
+        int pos[8] = {0};
+        for (int t = 0; t < K; ++t) {
+            int best = -1;
+            for (int r = 0; r < NG_; ++r) {
+                const size_t idx = (size_t) (r * k + j) * K + pos[r];
+                if (pos[r] >= K || ri[idx] < 0) continue;
+                if (best < 0) { best = r; continue; }
+                const size_t bi = (size_t) (best * k + j) * K + pos[best];
+                if (rv[idx] > rv[bi] || (rv[idx] == rv[bi] && r * hn + ri[idx] < best * hn + ri[bi])) best = r;
+            }
+            if (best < 0) { ids[(size_t) j * K + t] = -1; vals[(size_t) j * K + t] = -INFINITY; continue; }
+            const size_t idx = (size_t) (best * k + j) * K + pos[best];
+            ids[(size_t) j * K + t] = best * hn + ri[idx];
+            vals[(size_t) j * K + t] = rv[idx];
+            ++pos[best];
+        }
+    }
+    nm_live(slot_of(home_side(), 0));
 }
 
 // h_n(i) into ht_: the next cycle's first draft input (the trunk's h at the last accepted token)
