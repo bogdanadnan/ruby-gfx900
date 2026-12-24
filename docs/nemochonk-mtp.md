@@ -5,6 +5,9 @@ The head file `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (3.53 GB) carries o
 (`token_embd.weight`, `output.weight`) is byte-identical to the trunk's (`sha256` verified), so only the block
 is loaded (~0.88 GB a rank on the home side pair).
 
+The plan to bring this in line with Qwen4's MTP (multi-column verify, deferred state, batched draft pairs) is
+`docs/nemochonk-mtp-qwen4.md`.
+
 `--mtp D` (or `--mtp auto`, depth 3) on g9-server runs it; `--mtp-file F` picks the head file explicitly
 (else the `mtp-*.gguf` next to the model), `G9_MTP_OFF=1` keeps the head loaded but off, `G9_MTP_DEPTH=D`
 overrides the depth. MTP off is the default and the release path.
@@ -34,17 +37,23 @@ by 3e-2).
 output matrix (no dequantised copy of the vocabulary matrix, which would be 805 MB a card and does not fit next
 to the draft layer's weights — that is why `G9_KLD`'s `all_logits` head is not used here).
 
-`state_save/state_restore` snapshot the recurrent state (30 MB, the GDP layers' ssm and conv, pinned host RAM,
-~8 ms each at the time of writing) because the recurrence cannot be rewound.
+The verify chunk runs with `prefill(..., state_defer = true)`: the GDP layers write **no** state and save the first
+`NM_MTP_K` tokens' inputs (`NmSlot::gsv`: the post-conv packed rows, the raw rows for the conv window, the decays
+and the betas). `commit(a)` then advances the state by the accepted prefix's `a` tokens — `k_nm_gdp_p2` /
+`k_nm_gdp_p` over the saved rows from the untouched state plus `k_nm_conv_commit` for the window — 0.3 ms a cycle,
+so there is no snapshot and no rerun (measured: the state after a deferred 4-token chunk + `commit(a)` is
+byte-identical to a plain chunk of `a` tokens, `g9-mtptest` `G9_MTP_DEFER_TEST=1`). `state_save/state_restore`
+(30 MB, pinned host RAM, ~8 ms) remain for checkpoints and prefix reuse.
 
 ## The cycle (g9-server, NmEngine::generate)
 
     y = the sampler's draw from the current logits (position n_past - 1)
     d[0] = draft(y, n_past, h = the trunk's h at n_past - 1)
     d[k] = draft(d[k-1], n_past + k, h = the draft's own)          K- 1 more
-    state_save; prefill([y, d...], K + 1, no head); rows = mtp_rows(K + 1)
+    prefill([y, d...], K + 1, no head, state_defer); rows = mtp_rows(K + 1)
     j = how many drafts hold: draw from row i; the first row whose draw is not d[i] ends it (that draw is the next token)
-    if j < K: state_restore; set_n_past(n0); prefill([y, d_0 .. d_{j-1}], j + 1)   the recurrence has no rewind
+    commit(j + 1)                  the GDP state advances by the accepted prefix (no state_restore, no rerun)
+    if j < K: mtp_chunk_h(j + 1)   row j's h is the next cycle's first draft input
     emit d[0..j-1] and the row-j draw; the next cycle starts from row j
     cur_ keeps the tokens the state holds, so prefix reuse and the checkpoints stay exact
 
@@ -60,15 +69,15 @@ rows its own steps write.
 
 | | |
 |---|---|
-| acceptance | 1.4 – 2.3 of 3 drafts a cycle (counting prompts: 1.6 – 2.25) |
-| g9-server decode | **11.5 – 13.2 tok/s with MTP**, 67.4 – 67.7 tok/s without |
-| draft step | 1.02 ms (no head), 2.10 ms (with the head) |
-| verify chunk (4 tokens) | 58.7 ms |
+| acceptance | 1.35 – 1.84 of 3 drafts a cycle |
+| g9-server decode | **19.3 – 23.1 tok/s with MTP** (commit path, draft vocab 32768), 67.4 – 67.7 tok/s without |
+| draft: 3 steps | 6.9 ms a cycle (2.3 ms a step in the server; the bench says 1.13 ms with the head) |
+| verify chunk (4 tokens) | ~104 ms (59.5 ms of it is the host's enqueue; the rest waits in `mtp_rows`) |
 | mtp_rows(4) | 8.4 ms; mtp_rows(1) 3.9 ms; mtp_rows(8) 15.6 ms |
-| state_save / restore | 8.3 ms / 8.0 ms |
-| rerun of the accepted prefix | ~60 ms (a chunk again) |
+| commit(j + 1) | **0.3 ms** (was: state_restore + a ~60 – 93 ms rerun chunk) |
 
-**MTP is slower than plain decode on this rig and this model.** The blockers, in order:
+**MTP is still slower than plain decode on this rig and this model** (19 – 23 against 67), by the verify's chunk
+path now that the rerun is gone. The blockers, in order:
 
 1. The **small-chunk `prefill` path is launch-bound**: `G9_NM_NOMV=1` (every matvec skipped) still says
    P=1 83.5 ms, P=4 86.5 ms, P=8 90.1 ms, while `decode()`'s own non-matvec time is 5.7 ms a token. The chunk
@@ -112,7 +121,7 @@ What would make it pay, in cost order:
 | `G9_NM_MTP_TRACE=1` | the draft step's pair sum counts and boot bar, the priming chunk |
 | `G9_NM_MTP_SYNC=1` | a sync a draft phase (debug) |
 | `G9_NM_MTP_DUMP=dir` | the draft's KV rows and the chunk's h rows on disk |
-| `g9-mtptest MODEL MTPFILE toks --ctx N [--steps K]` | the draft layer's top-8 logits a step, and `G9_MTP_BENCH=1`: the chunk path against P, decode, the draft step, `mtp_rows`, `state_save` |
+| `g9-mtptest MODEL MTPFILE toks --ctx N [--steps K]` | the draft layer's top-8 logits a step, `G9_MTP_BENCH=1`: the chunk path against P, decode, the draft step, `mtp_rows`, `state_save`, and `G9_MTP_DEFER_TEST=1`: a deferred chunk + `commit(a)` against a plain chunk of a tokens (the state byte compare) |
 
 ## Known issue
 

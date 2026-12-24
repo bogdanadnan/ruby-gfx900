@@ -1,0 +1,366 @@
+# NemoChonk MTP: the Qwen4 design, and the changes it asks of us
+
+`docs/nemochonk-mtp.md` is the MTP head as it stands (the draft layer, the verify cycle, the numbers) and it is
+slower than plain decode on this rig: 11.5 – 13.2 tok/s against 67.4 – 67.7. This file is the plan to fix that by
+bringing NemoChonk's MTP in line with Qwen4's, which is faster than decode on its own model (177.8 against 124.1
+tok/s, `docs/mtp-head.md`). Read it with the Qwen4 sources open:
+`src/models/qwen4-35b-a3b/{qwen4_host.inc,qwen4_batch.inc,qwen4_graph.inc,qwen4_dec.inc}` and
+`src/models/qwen3.8-27b/qwen35.hip` (`layer_gdn_n`, `k_gdn_commit`, `commit`, `commit_col`).
+
+## 1. Why our MTP loses (measured, 12x V340, G9_SPLIT "0,1;2,3;4,5;6,7;8,9;10,11:8,14,20,26,32", ctx 64K)
+
+| a cycle (K = 3) | ms |
+|---|---|
+| draft steps | 6.3 |
+| snapshot (pinned host, both cards) | 8.3 (now **0.06** in VRAM) |
+| verify chunk, 4 tokens (a `prefill` chunk) | 58.7 |
+| `mtp_rows(4)` (the head for the 4 rows) | 8.4 |
+| accept | 2.4 |
+| rerun of the accepted prefix, 60 % of the cycles | 60 – 93 |
+| **decode, one token** | **15 – 16** |
+
+Three things are wrong with the shape of it, not the arithmetic (the head matches a numpy reference):
+
+1. **The verify runs the prefill chunk path.** `Nemochonk::prefill` for n <= 8 is launch-bound: 1500 kernels a chunk,
+   ~56 us a launch, no recorded graph. `G9_NM_NOMV=1` (every matvec skipped) still says P=1 83.5 ms, P=4 86.5 ms
+   against `decode()`'s 5.7 ms — the decode path replays a `DGraphs` capture per side, the chunk path does not. The
+   matvec work of a 4-token chunk is 18.5 ms of its 105 ms.
+2. **A rejected draft costs a rerun.** The GDP recurrence cannot be rewound, so `state_save` → rerun the accepted
+   prefix through `prefill` → a second chunk, the same cost as the verify. `state_save_vram`/`state_restore_vram`
+   made the snapshot free (0.06 ms) but the rerun is still a whole chunk.
+3. **The draft's pairs are per token.** `mtp_prime` runs one `mtp_step` a position for the prompt: 0.82 ms a token,
+   419 ms for a 512-token prompt, i.e. 40 % on top of a 1023 ms prefill. And the rows the draft holds for the
+   *generated* tokens are the ones its own chained steps wrote (draft h), not the trunk's h: `prefill(..., false)`
+   writes no draft rows, so only `mtp_step` ever writes them, from (previous draft's h, draft token).
+
+Qwen4 has none of these: the verify is the decode pass with C columns, the recurrent state is committed after the
+accept (no snapshot, no rerun), and the draft runs n pairs at a time, both for the prompt's chunks and for the
+pairs a cycle consumed.
+
+## 2. Qwen4's MTP, in detail
+
+### 2.1 The three engine primitives (qwen35.h, qwen35.hip, qwen4_host.inc)
+
+    mtp(h, toks, n, pos0, want_logits, embd)   n pairs (the draft's h rows, tokens) in one pass: n columns
+    forward_n(toks, n)                          n tokens (1 .. NMAX = 24) at n_past .. n_past + n - 1, WITHOUT
+                                                committing the recurrent state; logits_n(i) and h_n(i) per token
+    commit(a) / commit_col(slot, col, a)        advance every recurrent layer's state by the first a tokens
+
+Caller = the server, the cycle in `g9-server.cpp` (`mtp_cycle`, `settle`):
+
+    np = S.pt.size();  m.mtp(S.ph, S.pt.data(), np, n_past - np + 1, want_logits)     # the consumed pairs
+    d[0] = top-1 of that; d[k] = m.mtp(m.mtp_h(), &d[k-1], 1, n_past + k, true)       # chained, one pair each
+    m.forward_n([y, d...], D + 1)                                                     # the verify
+    settle(): per row i: topk_rows(logits_n(i)) -> the sampler's own draw -> accept;  m.commit(a + 1)
+    S.ph = m.h_n(0);  S.pt = d[0 .. a-1] + nxt                                         # what the next cycle's pairs are
+
+- `forward_n` leaves the state alone: `layer_gdn_n` (qwen35.hip:3793) runs the GDN head with the state in registers
+  and **never writes S**; it saves each token's normalised k, v and (g, beta) (`qkvs_`/`gsv_`), and the conv window
+  is read from the pin half and not written either.
+- `commit(a)` (qwen35.hip:4365) runs `k_gdn_commit<128>` (qwen35.hip:1237, `GdnCommitL` one row a recurrent layer)
+  once, grid (ssm_v_heads, n_recr): it re-runs the recurrence for a tokens from the pre-chunk state with the saved
+  k / v / g / beta, and shifts the conv window by the a saved raw qkv rows (`Lr.qkv[tk*qst + ch]`). One launch a
+  card, no rewind: the pre-chunk state was never touched.
+- `logits_n(i)` = `logits_ + i * n_vocab` and `h_n(i)` = `hbuf_ + i * h_width()`: the pass writes all n rows of
+  both. The head is part of the pass (`mv(q4_lm(f_), xn_, E, logits_, nt)`), so a verify row is the arithmetic of a
+  decode row: greedy MTP text is decode's text (`g9-gen --check-n`).
+
+### 2.2 One kernel set for decode and verify (qwen4_batch.inc, qwen35.hip)
+
+Every matvec and every fused kernel takes a column count; `nt = 1` is decode, `nt = C` is the verify, and a column
+gets the sums it would have alone ("the multi-column kernels give each column the same sums as one column"):
+
+| unit | decode / verify kernel | columns come from |
+|---|---|---|
+| dense matvec | `mv()`: `mv_cols_` (NMAX 24) columns of matvecs, past that `mnb_` columns of rocBLAS GEMM | `Cols cols(mv_cols_, BMAX)` scope |
+| hc mixers | `hc_pre` / `hc_post`, `HcCols` (G9_HC_C default 2): `k_q4_hcdown` / `k_q4_hcup` C > 1 | `hcc_` |
+| GDN head | `k_gdn_head_n<128,BF>`: grid (H, nt); `k_gdn_head_b` for B slots (a `GdnBTab`: per column conv window + state); `k_gdn_pf_pre3` / `k_gdn_pf_scan_c` / `k_gdn_pf_post` for a chunk (G9_GDN_COLS) | n columns |
+| GDN commit | `k_gdn_commit<128>` over `GdnCommitL[]` | a (the accepted count) |
+| attention | `k_attn_prep_b` / `k_attn_split_b<G>` / `k_attn_combine_b` on an `AttnBTab` (per column: K, V, pos, n_kv, CH, nch); QSA selection: `k_qsa_score_b`, `k_qsa_topk_b`, `k_attn_sel_b` on a `QsaBTab` | `AttnBCol c[24]` |
+| indexer cache | `k_idx_raw_b`, `k_idx_pool_b` (per column its pool position and block) | `IdxBTab` |
+| MoE | `q4_moe(il, nt)` in 3 launches (router+route, gate/up+SwiGLU, down+sum), shared expert over nt columns | nt |
+| lm head | `mv(q4_lm(f_), xn_, E, logits_, nt)` | nt |
+| pair sums | `rs_ksum(nt)`, `k_ts_sum` with nt rows | nt |
+
+Nothing in the pass is positional in a frozen way: the pass's first kernel writes a `Q4Step` on each card
+(`seq`, `seq2`, `seq3`, `gen`, `m9`, `kstep`, `past`, `row`, `pos`, `poff`, `conv`, `pcp`, `hcb`), and the kernels
+take `QInt<&Q4Step::field>` arguments that count from it (`DInt::rel(off)`), so the same recorded graph serves any
+position.
+
+### 2.3 The graphs (qwen4_graph.inc)
+
+- `q4g_begin(mode, n, row)` → `q4g_run(f)` → `q4g_end()`: the pass's kernels are captured on the card's own stream
+  and replayed. **mode 0 = decode, 1 = forward_n**; the key mixes `mode | n << 4 | var << 12`, `var` encoding the
+  grid bucket (dense: `nch / 16`, the key chunks; selection: the padded block count, a power of two; plus bits for
+  `k_idx_pool` and a planned host-KV ring). Grids are padded so a replay's shape is fixed (blocks past their end
+  just exit); the buffers are mixed into the key (another slot's state, or one made again, is another graph).
+- A key's first pass runs plainly (it makes buffers a graph may not hold), the second is captured, the rest replay;
+  `DGraphs::launch(key, st, f)` does it. The host's counters (TsComm's seq, `rs_gen_`, `kstep_`, `m9_.seq`) are
+  advanced after a replay from what the capture advanced (`Seg`), never by running f.
+- What it is worth for them (two MI25s): 9.07 -> 8.94 ms for one column, 10.51 -> 10.32 for two, under 1 % from 4
+  to 12 columns. **The win is not the graph, it is the fused multi-column kernels.** "An MTP head's draft step: 22
+  kernels, as a graph it took longer (211.3 -> 210.6 tok/s)" — they leave the draft step plain.
+
+### 2.4 The draft head: layer `c.n_layer`, n columns, pairs (q4_mtp, qwen4_host.inc:743)
+
+    x_ = eh_proj . [rms(e) enorm ; rms(h) hnorm]        one matvec over n columns (<= NMAX) or the GEMM (chunk)
+    hc_pre -> attn_mv9(il, n, pos0) -> qsa_index(il, n, pos0) -> layer_attn(il, pos4, n, pos0) -> hc_pre(ffn)
+      -> layer_moe(il, n) -> hc_post(n)
+    hl = hres + (n-1) * HW;  mtph_ = hl                   # the last pair's residual is the next mtp_h()
+    want_logits: hc_pre(nextn.hc_head_, hl, 1) -> the lm head on xn_ row 0, mtp_nlog_ ids
+
+The draft layer is the trunk's layer path with `il = c.n_layer`, i.e. **the same kernels as the verify, with n
+columns and a position base** (`q4_record_pool_positions(pos0, n)` for the pool rows). Two consequences:
+- the draft's KV and indexer rows for a chunk of pairs are written in one pass — `q4_prefill` calls
+  `pairs(hbuf_, P, toks + s, n_past_)`, so priming a 512-token prompt is one call a chunk (a GEMM), not a step a
+  token (a matvec); the same lambda does the small `forward_n` chunks: `pairs(h_n(0), k, toks + s, p0)`;
+- the draft's logits are read off a **row view of the lm matrix**: `mtp_vocab > 0` sets `Wr.L.N = min(mtp_vocab,
+  Wo.L.N)` (rounded to a row group) and `mtp_nlog_`; `mtp()`'s logits are then `mtp_nlog_` wide and `topk_rows(…,
+  mtp_nlog())` reads them. Their head file's default is 65536 (0.98 ms a draft step, `mv_cols_` matvecs).
+- `pairs()` shifts by one: pair i is (h of position p0 + i - 1, token at p0 + i); the h rows are kept one chunk
+  ahead (`hpend_`), so a chunk's pairs need no extra trunk pass.
+
+### 2.5 The server cycle (g9-server.cpp, Qwen35 path)
+
+    feed_pairs (S.hb -> the device, past 32 pairs on the prefill's GEMMs)
+    d[0] = top-1 of m.mtp(S.ph, S.pt, np, ...)              # np pairs: what the last cycle consumed
+    d[k] = top-1 of m.mtp(m.mtp_h(), &d[k-1], 1, ...)       # up to the depth (gap rule: AdaptiveStop)
+    m.forward_n([y, d...], D + 1)
+    settle(): topk_rows per row (K = topk_needed: 1 for greedy, the sampler's K for sampled),
+              the sampler's own draw per row, accept while it equals the draft, the first disagreeing row is nxt;
+              emit;  m.commit(a + 1);  S.ph = m.h_n(0);  S.pt = d[0..a-1] + nxt
+    a lookup run (a long n-gram match) runs the same verify with no heads drafted (S.keep_pairs)
+
+There is no snapshot and no rerun anywhere: the verify never wrote the state, `commit(a + 1)` writes the accepted
+prefix's. Sampled and greedy are both exact for the same reason ours are: the accept rule is the sampler's own draw
+at that row.
+
+## 3. NemoChonk today (the map)
+
+| what | where |
+|---|---|
+| the decode pass | `Nemochonk::pass` / `pass_rank` / `nm_run_side(s, r)` / `nm_side_kernels(s)`, one token a pass, a `DGraphs` graph per (slot, side) (`nm_graph_key`), the step `NmStepD{pos, bar, seq, xseq}` written by `k_nm_step` (`nm_step_write`) |
+| the layer | `layer(il)`: `read_hc` (hc_attn_read + attn_norm) -> `run_attn` / `run_gdp` -> `write_hc` -> `run_moe` (`run_moe_fused`: `k_nm_shexp`, `k_nm_experts`, grid barrier) -> `write_hc` |
+| the verify | `prefill(vt, K + 1, nullptr, false, false)`: the *prefill* chunk path (`pf_*` buffers, `layer_pf`, `pf_ng_ = 8` -> matvecs, the `Gemm::attn` batching, the hop through host RAM a side) |
+| the verify's rows | `mtp_rows(k)`: `mtp_chunk_h` (k_nm_read over the chunk's streams) + `mv_q8(lm(), nt = k)` + D2H, 3.8 / 8.3 / 15.6 ms for k 1 / 4 / 8 |
+| the state | `S().ssm[il]` (H x VG rows of DL) and `S().convs[il]` ([D][3]), written in place by `run_gdp` (`k_nm_gdp_mix` or `k_nm_gdp`) and by `run_gdp_pf` (`k_nm_gdp_p2`, `k_nm_gdp_p`, `k_nm_conv_p`) |
+| the draft | `mtp_step(token, pos, hsrc, head)`: `mtp_ranks` over the home-side pair, the layer `c_.n_layer` (`mtp_w_`, KV rows `T.kvk[n_layer]`, `mtp_dpos_`), the head over `lm()` or the `mtp.head.weight` row view (`set_mtp_vocab`), `mtp_topk` |
+| the pairs | `mtp_prime(toks, P, pos0)`: one `mtp_step` a position (prompt chunks); a cycle's drafts chained `mtp_step` by `mtp_step` from `mtp_h()` |
+| the cycle | `NmEngine::generate` (g9-server.cpp): draft K, `state_save_vram`, `prefill(vt, K+1, false, false)`, `mtp_rows(K+1)`, `draw_row` a row, `state_restore_vram` + `prefill(vt, j+1, false, false)` + `mtp_chunk_h(j+1)` when j < K |
+| already done (working tree) | `state_save_vram` / `state_restore_vram` (0.06 ms), `set_mtp_vocab` / `mtp_vocab` / `mtp_topk`, `prefill(..., head)` and `pf_head_` (no last-row logits) — `mtp_step` with a 32768 draft vocab is 1.13 ms (from 2.12) |
+
+## 3.1 Progress
+
+| step | state | measured |
+|---|---|---|
+| 0 | done | `state_save_vram` (0.06 ms), `set_mtp_vocab` / `mtp_topk`, `pf_head_` |
+| 1 = N3 + the rerun removed | **done**: `prefill(..., state_defer)`, `NmSlot::gsv`, `k_nm_gdp_p2<...,WST=false>`, `k_nm_conv_p(..., wst)`, `k_nm_conv_commit`, `Nemochonk::commit(a)`, the server cycle | `commit` **0.3 ms** a cycle; decode **19.3 – 23.1 tok/s** (was 11.5 – 13.2); the state after a deferred 4-token chunk + `commit(a)` **byte-identical** to a plain chunk of a tokens for a = 1..4 (`g9-mtptest`, `G9_MTP_DEFER_TEST=1`) |
+| 2 = N1 + N2 | next | the verify's ~104 ms |
+| 3 = N4 | | |
+| 4 = N5 tail | | |
+
+The server's cycle now: draft 6.9 ms, verify + rows ~112 ms (59.5 ms of host enqueue, the rest the wait inside
+`mtp_rows`: `prefill` is async, so `G9_MTP_TRACE`'s "verify" is only the enqueue), accept 1.9, commit 0.3.
+
+## 4. The changes
+
+### N1. Column counts in the decode kernels (the big item)
+
+`Nemochonk::pass(token)` -> `pass_n(const int32_t * toks, int nt)` (nt = 1 .. `NM_MTP_K` = 8, our NMAX). The
+decode kernels get nt and a per-column table. What each one needs:
+
+| kernel (file) | today | nt columns |
+|---|---|---|
+| `k_nm_init` (nemochonk.hip) | 1 block a stream row, 1 token | grid (rows, nt); the embedding rows nt apart |
+| `read_hc` (`k_nm_read` + norm + q8_1) | grid (1, 1) | grid (1, nt): `xa_`/`aq8_` nt rows; the MoE's read (`xb_`, `bq8_`) the same |
+| `mv_q8_quad` (gdp q,k,v,gate) | nt = 1 | the signature already takes `int nt = 1`; the four outputs nt rows apart |
+| `k_nm_gdp_mix` (conv, gates, recurrence, norm, q8 in one launch, grid barrier G) | one token; writes `S().ssm` and `S().convs` | **deferred** (N3): the recurrence holds S in registers over nt columns and writes nothing; saves the per-column k, v, g, beta and the raw qkv rows |
+| `k_nm_gdp` (the unfused recurrence) | grid H | `k_nm_gdp_p`/`k_nm_gdp_p2` (already the chunk recurrence, state in registers over P) with a save/deferred mode |
+| `k_nm_attn` (dense causal attention + KV store + the q8_1 of the output) | grid HQR_, `p = nm_step_1(g_nm_step.pos)` | two kernels: the KV store of all nt rows first (`k_nm_kv_store1` with a grid over nt, Qwen4's rule: every column's row written before any is read), then the attention with a column axis — `q + c * HQR_*HD`, `p + c`, keys 0 .. p + c, grid (HQR_, nt) or Qwen4's `AttnBTab` + `k_attn_split_b` shape if the key count is chunked |
+| `k_nm_kv_store1` | one row at `g_nm_step.pos` | grid nt: row `pos + c` |
+| `nm_idx_dec`: `k_nm_idx_kln1`, `k_nm_idx_qln`, `indexer.attn_k` / `attn_q_b` / `proj` matvecs | one token | grid nt for the two layer-norm kernels (rows `pos + c`); the matvecs nt |
+| `k_nm_idx_score1<true>` (n = pos + 1 keys; grid (n_ctx + 1)/256, fixed) | reads the step | a grid axis over c; column c has `pos + c + 1` keys — the score blocks of a shorter column exit (Qwen4 pads the grid to the pass's largest) or the kernel reads `n = pos + c + 1` from the step |
+| `k_nm_idx_topk<true>` | 1 block, 1024 | grid nt (a block a column), `ldsc`, the selection stride; the fixed grid `ITK_ + 1` covers every column |
+| `k_nm_attn_sel_ds` / `k_nm_attn_sel_dm` | grid (HQR_, NS) and HQR_ | grid (HQR_, NS, nt) and (HQR_, nt); per column the selection base and the key count |
+| `k_nm_shexp<Q8_0>` (shared expert, grid barrier) | reads `aq8_` (1 row), writes `mid8_`, `ou2_ + E` | grid barrier over nt columns: `aq8_` rows nt, `mid8_` nt rows, `ou2_` is `[nt][2][E]` |
+| `k_nm_route` | 1 block 32 threads, NE logits + the latent | grid nt; `moe_ids_`/`moe_w_` become `[nt][NZ]` |
+| `k_nm_experts<MXFP4>` (routed experts, grid barrier) | NZ experts of one token | per column its own NZ experts: the item list is nt * NZ, the group/sum per column (Qwen4 fuses the router into `k_q4_router` and the experts into `k_q4_gu` / `k_q4_down` with nt) |
+| matvecs via `mv()` / `mv_wo_hc` | nt = 1 | nt (mv_q8 already dispatches 2/3/4/8-column kernels when the type's scratch allows: `mv_v4_max`, `q8_nt_mask`) |
+| pair sums `S().comm->sum` | (NE + L) or 2E floats | nt rows: one exchange a layer with nt * count floats (Qwen4's `rs_ksum(nt)`, `k_ts_sum` with nt rows) |
+| `head()` | `k_nm_read` (1 row) + `mv_q8(lm(), nt = 1)` -> `logits_` | `k_nm_read` grid (1, nt) -> nt h rows (`h_n(i)`); `mv_q8(lm(), ..., nt)` -> nt logits rows (`logits_n(i)`) |
+
+Buffers to grow to nt rows: `xa_`, `xb_`, `aq8_`, `bq8_`, `qk_`, `kd_`, `vd_`, `ao_`, `ao8_`, `qkv_`, `galpha_`,
+`gbeta_`, `gg_`, `gdp_`, `gdp8_`, `mid_`, `mid8_`, `ou2_`, `lat_`, `lat8_`, `up10_`, `up10_8_`, `dn10_`, `glat_`,
+`moe_logits_`, `moe_ids_`, `moe_w_`, `idxk1_`, `idxqn_`, `idxqn8_`, `idxq_`, `idxw_`, `idxs_`, `idxsel_`, `idxpart_`,
+`xf_`, `xf8_`, `logits_` (nt x n_vocab / 2 rows a rank). Sizes at nt = 8 and E = 4096, ctx 64K: a few MB a card, the
+logits rows 8 x 131072 x 4 = 4 MB a rank. `NmStepD` gains the pass's first row and its column count (the position
+of column c is `pos + c`; the decode kernels keep reading `g_nm_step`).
+
+`nm_run_side(s, r, nt)` and `nm_graph_key`: the key mixes nt (as Qwen4's `mode | n << 4 | var << 12`) and the padded
+grid bucket (`idx_score1`: the largest column's key count, as `G.nblk`); the pair sums' sequence numbers are per
+column-count, so a graph's `bar_d` / `seq_d` / `xseq_d` are recorded per key (already how `NmGraphs` works: one
+`bar_d`, `seq_d` a graph — they become per key). `pass_n` writes the embedding rows of all nt tokens to the first
+side (one H2D copy of nt x E), runs `nm_step_write` with `pos = n_past_`, then per side `nm_run_side(s, r, nt)`.
+
+### N2. The verify = `forward_n` + `logits_n` + `commit`
+
+- `void Nemochonk::forward_n(const int32_t * toks, int n)` (n <= 8): `pass_n(toks, n)` without advancing
+  `n_past_`, state untouched (N3); it leaves n h rows and n logits rows on the home side's cards, read back by
+  `h_n(i)` and `logits_n(i)` (device pointers, as Qwen4's `hbuf_` / `logits_` rows).
+- `void Nemochonk::commit(int a)`: the GDP commit (N3), then `n_past_ += a`, `mtp_n_`/`mtp_dpos_` handling, the
+  draft's rows kept as they are.
+- Delete `mtp_rows`, `pf_head_`/`head` (the head skip), `mtp_chunk_h`, and the server's rerun path. `mtp_read_h`
+  stays only if the prompt's pairs keep using it (N4 replaces it: the pairs' h rows come from `forward_n`'s `h_n(i)`
+  and, for the prompt, the prefill chunk's h rows).
+- The verify's numerics become decode's: greedy MTP text equals plain decode, which we do not have today
+  (`--check-pf` 0.0016 – 0.0039 KLD against decode 0.000874; the MTP reply drifts past ~50 tokens).
+
+### N3. The deferred GDP state and `commit(a)`
+
+Qwen4's `layer_gdn_n` + `k_gdn_commit` cannot be copied piece for piece (their GDN head is a different kernel
+layout), but the contract carries over:
+
+1. The verify's GDP mixer (`k_nm_gdp_mix` / the unfused set) **writes no state**: `S().ssm[il]` and
+   `S().convs[il]` are read, not written. The recurrence runs over nt columns with the state in registers
+   (`k_nm_gdp_p2` already does this for a chunk: `float m[RPL]` over the chunk's tokens, the store at the end is
+   what comes out), and each column's per-step inputs are saved: `k` (normalised), `v`, `g` (the decay), `beta` and
+   the raw (pre-conv) qkv row for the conv window. Sizes: one `qkv` row a column (D floats) + g/beta, per layer:
+   <= 8 x (D + 4 H) x 4 bytes a layer, a few MB over 40 layers — a per-slot buffer a layer, `T.gsav[il]`, as
+   `T.ssn[il]` is today.
+2. `commit(a)` runs one kernel a card over the recurrent layers, `kNmGdpCommit<...>` on a table (state, conv, the
+   saved rows — Qwen4's `GdnCommitL`): for each layer, take the pre-chunk state, run the recurrence for `a`
+   columns from the saved k / v / g / beta (the same lane order and the same math as the mixer's recurrence, so the
+   state equals what `a` decodes would leave), write it; then shift the conv window by the `a` saved raw qkv rows
+   (the 4-tap window of `k_nm_conv`: read the state's window, shift in the rows, write).
+3. What is saved must be what the recurrence consumed: the post-`k_nm_gates` `gg_` (decay, `decay_min` applied) and
+   `gbeta_` (the sigmoid), and the post-conv, post-norm k / v rows — not the raw alpha / beta rows.
+4. `state_save_vram` / `state_restore_vram` stay for checkpoints and prefix reuse but leave the cycle. The
+   snapshot's write of `T.ssn/csn` stays useful if a cycle must be abandoned (an error path, `m.reset()`).
+
+Cost: the commit is a launch a card over the recurrent layers — 40 layers x 1 kernel + the state's read/write
+(30 MB) — ~0.5 – 1.5 ms, against 60 – 93 ms for the rerun.
+
+### N4. The draft head over n pairs
+
+`Nemochonk::mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd)`
+replaces `mtp_step`'s one-pair shape (keep `mtp_step` as the `n = 1` path inside it):
+
+- the draft layer is the verify's layer path at `il = c_.n_layer`: `eh_proj` over n columns (`mv_q8` for n <= 8, the
+  GEMM past that — Qwen4's `ehc = n <= NMAX ? mv_cols_ : mnb_`), its attention over n columns on its own KV rows at
+  `pos0 .. pos0 + n - 1` (the draft's `T.kvk[n_layer]`, `T.idxv[n_layer]`), its MoE over n columns, the residual's
+  last row = `mtp_h()`, and (want_logits) `shared_head_norm` + the lm head with the `mtp.vocab` row view for the
+  last pair (or all pairs: `mtp_nlog()` rows).
+- Priming: `mtp_prime(toks, P, pos0)` calls `mtp(h rows of the chunk, toks, P, pos0, false)` **once a chunk** —
+  the prompt goes from 0.82 ms a token to a chunk of columns (419 ms -> ~2 ms for 512 tokens, and the same for
+  every later `prefill` chunk).
+- The pairs of the *consumed* tokens: after `forward_n`, the slot keeps `(h_n(0..a), d[0..a-1], nxt)` and the next
+  cycle's first call is `mtp(ph, pt, np, n_past - np + 1, true)` — the verify pass's h rows with the consumed
+  tokens, i.e. the draft's KV rows for generated positions get the trunk's h (they hold the draft's own h today,
+  item 3 of section 1). The extra drafts still chain one pair at a time from `mtp_h()`.
+- `mtp_vocab` / `mtp_nlog()` / `mtp_topk` (done) place the draft's head at 1.13 ms for 32768 ids (from 2.12); for
+  the pairs the same row view applies to the last row.
+
+### N5. The server cycle (NmEngine, g9-server.cpp)
+
+    ph_, pt_: the pending pairs (device h rows, tokens)                        # Qwen4's S.ph / S.pt
+    np = pt_.size(); m.mtp(ph_, pt_.data(), np, n_past - np + 1, true)         # one call: the consumed pairs
+    d[0] = draft top-1 (mtp_vocab + mtp_topk, 0.06 ms); d[k] from m.mtp(m.mtp_h(), &d[k-1], 1, n_past + k, true)
+    m.forward_n([y, d...], K + 1)                                              # the verify, nt columns
+    per row i: topk_rows(logits_n(i), V, K + 1, K_s, ...) -> the sampler's own draw -> accept  (settle's shape)
+    m.commit(j + 1);  emit;  ph_ = m.h_n(0) (j + 1 rows); pt_ = d[0..j-1] + bonus
+    no state_save_vram / state_restore_vram, no rerun, no mtp_rows, no fetch() after the cycle
+
+The accept rule stays ours (the sampler's own draw per row, `draw_row`/`sample_now`), and `cur_` stays the tokens
+the state holds. `--mtp D`, `G9_MTP_DEPTH`, `G9_MTP_TRACE` keep their meaning; add the gap rule (draft k + 1 only
+while draft k's top-1 leads its top-2 by >= G, Qwen4's AdaptiveStop / our head files' `ruby.mtp.gap`) if the
+accept-per-draft telemetry says it pays.
+
+### N6. What goes away
+
+`mtp_rows`, `lrows_`, `pf_head_`, the `head` flag's verify use (`prefill(..., head=false)` may stay for callers),
+`mtp_chunk_h`, `mtp_read_h` (the pairs read the h rows off `h_n(i)`), the server's `snap_` field (already gone) and
+the rerun branch, `pf_ng_ = 8` for the verify (the chunk path is back to prompt chunks only — `n <= 8` still takes
+the matvec path there, that is fine for a prompt tail).
+
+## 5. Order of work, and what each step is worth
+
+| step | change | expected |
+|---|---|---|
+| 0 (done) | `state_save_vram`, `set_mtp_vocab`/`mtp_topk`, `pf_head_` | snapshot 8.3 -> 0.06 ms; draft step 2.12 -> 1.13 ms at 32768 |
+| 1 = N3 + N5's rerun removal | deferred GDP + `commit(a)`; the verify stays a prefill chunk for now | the rerun (60 – 93 ms, 60 % of cycles) -> ~1 ms; a cycle ~129 -> ~84 ms, i.e. ~1.5x the present rate (~18 – 20 tok/s) |
+| 2 = N1 + N2 | nt columns in the decode kernels; `forward_n`/`logits_n`; graphs keyed on nt | the verify 58.7 -> ~15 ms (decode 12.55 + per-column work: 8 experts a token, no share; the head's nt path, below); greedy text = decode's |
+| 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft's KV rows from the trunk's h |
+| 4 = N5 tail | the server at the settle shape, the gap rule | a cycle ~23 ms (verify 15 + draft pairs 3.4 + commit 1 + accept 2.4): at today's acceptance ~65 – 70 tok/s, i.e. parity with the 67.4 baseline; Qwen4's rate (2.42 tokens a cycle) would put it well above |
+
+Step 1 and 2 are independent; step 2 is the bulk of the work (about 20 kernels and the per-column tables).
+
+Two things to fix while at it:
+- **the head's nt path is not amortised**: `mtp_rows` costs 3.8 / 8.3 / 15.6 ms for k = 1 / 4 / 8 rows, i.e.
+  ~2x the weight traffic at nt = 4 (and ~2x at nt = 8) instead of the ~1x a column-count kernel should take.
+  `mv_q8`'s nt dispatch (`mv_q4kn` 2..8, `mv_wide_n`, the 2/3/4/8-column kernels gated by `q8_nt_mask`'s scratch
+  limit, `mv_v4_max`) is the first place to look: `G9_V4_SPILL_LOG=1` prints the type's mask; a 4-column launch
+  that reads the output matrix once would make the verify's head ~4 ms for 4 rows, as Qwen4's is
+  (`mv(q4_lm(f_), xn_, E, logits_, nt)` in the pass; 1.44 ms more for the second column).
+- **the pair sums at nt columns**: `S().comm->sum` is a (NE + L) / 2E exchange a layer; at nt columns it is nt times
+  the bytes. Qwen4's `rs_ksum(nt)` and `k_ts_sum` already take nt rows; ours must too, and the exchange sequence
+  per layer must be per column-count (a graph key).
+
+### 4.1 Flags found on the way (each is a small item, to follow while the big ones are done)
+
+1. **`mtp_rows` re-reads the h rows.** `mtp_rows(k)` starts with `mtp_chunk_h(k)` -> `mtp_read_h(k)`: a `k_nm_read`
+   over the chunk's streams (the same rows `head_pf` would have read). After the accept, `mtp_chunk_h(j + 1)` reads
+   them a **second** time only to copy row j into `ht_`. `hr_` already holds all K + 1 rows after the first read:
+   `ht_` should be a pointer into `hr_` (as Qwen4's `mtph_` is its last residual row) or a 16 KB device copy, and
+   the second read goes. Saves a kernel and a 4-row read a cycle.
+2. **`mtp_ranks` spawns a thread a call.** A cycle calls it 3 times for the draft, once for `commit`, and
+   `mtp_read_h` / `mtp_rows` loop the two ranks with a sync each. That is ~5 thread spawns a cycle: the draft is
+   6.9 ms in the server against 3 x 1.13 ms in the bench. A persistent rank-1 worker (a queue, as `Qwen35`'s
+   `ts_run`), or one sync a chain, is worth ~3 ms a cycle.
+3. **`mtp_rows` syncs per rank.** The rank loop syncs inside the loop; enqueue both ranks' head matvecs and copies
+   first, then one sync (the same trick that cut `state_save` 32 -> 8 ms).
+4. **The snapshot buffers are now dead weight.** `T.ssn` / `T.csn` (30 MB a card, 360 MB over the 12 cards) are
+   only used by `state_save_vram` / `state_restore_vram`, which the cycle no longer calls (checkpoints use
+   `state_regions`). Allocate them only when asked (a bench), or drop the pair.
+5. **The trace's split misleads.** `prefill` is async: `G9_MTP_TRACE`'s "verify" is 59.5 ms of host enqueue and the
+   GPU time lands in "rows" (53 ms). Either sync before the rows' timing or report verify + rows as one number.
+
+## 6. Risks and gotchas
+
+- **Bit-identity is the point, and it is per kernel.** Qwen4's decode_batch comment says it plainly: the
+  multi-column kernels must give each column the same sums as one column (the lane order and the reduction tree of
+  `k_nm_gdp_p2`/`k_nm_attn`/the fused experts at nt > 1 against nt = 1). Validate with a KLD/`--check-n`-style
+  comparison of MTP-off decode against the verify's rows at a fixed prompt before trusting the greedy text.
+- **The graph keys and the host counters.** `NmGraphs` advances `bar_next_`/`seq` from what the capture advanced;
+  at nt columns the advance differs per nt (more sums a layer), so the recorded deltas are per key. The exchange
+  sequence bases are handed out by `nm_seq_alloc` before both ranks enqueue — both ranks must take the same key.
+- **Two ranks, one thread each.** `pass_rank` runs rank 0 on the caller's thread and rank 1 on a worker, per side;
+  the column tables (`NmStepD`, the per-column selections) live on the card: the worker must write its own copy.
+- **`k_nm_read`'s h rows and the pairs.** The pairs of a chunk need the h rows of the *previous* chunk's last token
+  (the `hpend_` shift): `mtp_prime` in the prefill path takes them from `ht_` today; in the new `forward_n` shape
+  the rows are `h_n(i)` of the pass itself and the shift is the server's (`ph_`/`pt_` as Qwen4's `S.ph`/`S.pt`).
+- **The draft's weights are split on the home-side pair** (`mtp_w_`, one a rank: experts by rows, attn_output by
+  columns, eh_proj mirrored). The nt-column kernels must keep those splits (the draft layer's `M()/V()` already
+  do).
+- **The draft's MoE router at nt columns**: 8 experts a column of 512; the fused `k_nm_experts` grid barrier is
+  sized for NZ experts (`units = max(NZ*(FR/64), NZ*(L/64))`, at most one block a CU); at nt columns the grid is
+  nt * NZ units — watch `gmax` (48 – 64 blocks here) against the card's CU count: the barrier needs every block
+  resident. Qwen4 splits this into `k_q4_gu` / `k_q4_down` (no grid barrier).
+- **`reset()`/error paths** must clear the saved per-column rows and the pair buffer, as they clear the states.
+- **Do not put the draft step in a graph** (Qwen4 measured it slower: 211.3 -> 210.6 tok/s, 22 kernels); our draft
+  step is 0.82 ms plain.
+
+## 7. Knobs and instrumentation to carry over
+
+Qwen4's switches, mapped to ours:
+
+| Qwen4 | ours | what it does |
+|---|---|---|
+| `G9_MTP_BATCH` (`can_verify_batch`) | `G9_NM_COLS=0` | the verify falls back to the prefill chunk path (an A/B against the new `forward_n`) |
+| `G9_GDN_COLS`, `G9_GDN_COLS=0` | `G9_NM_STATE_DEFER=0` | the GDP mixer may write the state again (only legal with the snapshot + rerun back on) |
+| `G9_Q4_GRAPH` (`q4_graph_cols`) | `G9_NM_GRAPH` (exists), `G9_NM_GRAPH_COLS` | the most columns a graph serves; past it the pass runs plainly |
+| `G9_VERIFY_N` | `G9_MTP_DEPTH` / `--mtp D` (exists) | drafts a cycle (our NV) |
+| `G9_LOOKUP_FIRST` | none | we have no n-gram lookup path |
+
+Benches to extend in `tools/g9-mtptest.cpp` (it has the `G9_MTP_BENCH` block today): `forward_n` against n = 1..8
+and against `decode()` (bit-identity hash of the rows), `commit(a)` against a rerun's state (byte compare of
+`state_regions`), the pair `mtp` at n = 1, 4, 32, 512 (ms a pair), `mtp_rows` removed.

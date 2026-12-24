@@ -2179,7 +2179,7 @@ private:
 static int32_t nm_draft_top(Nemochonk & m, int32_t tok, int pos, int hsrc) {
     m.mtp_step(tok, pos, hsrc, true);
     int32_t id = -1; float val = 0;
-    m.topk_to_host(1, &id, &val);
+    if (m.mtp_vocab() > 0) m.mtp_topk(1, &id, &val); else m.topk_to_host(1, &id, &val);
     return id < 0 ? tok : id;
 }
 
@@ -2211,11 +2211,9 @@ public:
         // are the same tokens' rows: they are re-read from there.
         ck_ = std::make_unique<CheckpointStore>(m_->state_regions(), ckpt_vram_per_slot(1), ckpt_host_bytes());
         if (mtp_d_ > 0 && m_->mtp_on()) {
-            // the verify's snapshot of the recurrent state (in pinned host RAM): a cycle commits the drafted tokens' whole
-            // chunk at once, so a rejected draft needs the state of the accepted prefix back
-            snap_n_ = m_->state_bytes();
-            G9_CK(hipHostMalloc(&snap_, snap_n_, hipHostMallocDefault));
-            if (!snap_) mtp_d_ = 0;
+            // the verify's chunk defers the recurrent state (prefill's state_defer) and commit(a) advances it by the
+            // accepted prefix: no snapshot and no rerun
+            if (draft_vocab > 0) m_->set_mtp_vocab(draft_vocab);   // --draft-vocab: the draft head scores the first N ids
         } else mtp_d_ = 0;
         warmup();
     }
@@ -2382,9 +2380,8 @@ public:
                 int32_t vt[NM_MTP_K + 1];
                 vt[0] = y;
                 for (int k = 0; k < K; ++k) vt[k + 1] = d[k];
-                m.state_save(snap_);
-                const auto c2 = clk::now();
-                m.prefill(vt, K + 1, nullptr, false);
+                const auto c2 = clk::now();   // no snapshot: the chunk defers the recurrent state, commit(j + 1) advances it
+                m.prefill(vt, K + 1, nullptr, false, false, true);
                 const auto c3 = clk::now();
                 const float * rows = m.mtp_rows(K + 1);
                 const auto c4 = clk::now();
@@ -2396,15 +2393,13 @@ public:
                 }
                 if (j == K) bonus = draw_row(rows + (size_t) K * V);
                 const auto c5 = clk::now();
-                if (j < K) {   // the rejected drafts' state is undone and the accepted prefix fed again (the recurrence has no rewind)
-                    m.state_restore(snap_);
-                    m.set_n_past(n0);
-                    m.prefill(vt, j + 1, nullptr, false);
-                }
+                // the accepted prefix: the GDP state advances by its j + 1 tokens (no snapshot, no rerun)
+                m.commit(j + 1);
+                if (j < K) m.mtp_chunk_h(j + 1);   // its last h (row j) is the next cycle's first draft input (mtp_rows left row K)
                 if (mtr) {
                     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d j %d: draft %.1f, snap %.1f, verify %.1f, rows %.1f, accept %.1f,"
-                            " rerun %.1f ms\n", cyc, n0, K, j, ms(c0, c1), ms(c1, c2), ms(c2, c3), ms(c3, c4), ms(c4, c5), ms(c5, clk::now()));
+                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d j %d: draft %.1f, verify %.1f, rows %.1f, accept %.1f, commit %.1f"
+                            " ms\n", cyc, n0, K, j, ms(c0, c1), ms(c2, c3), ms(c3, c4), ms(c4, c5), ms(c5, clk::now()));
                 }
                 cur_.resize((size_t) n0);
                 cur_.push_back(y);
@@ -2413,8 +2408,7 @@ public:
                 if (go) go = emit(bonus);
                 ++cyc; nacc += j;
                 if (!go) break;
-                fetch();   // the chunk's last row (position n0 + j): the bonus was drawn from it
-                y = bonus;
+                y = bonus;   // its logits were the verify rows (n0 + j); decode() refreshes logits_ when it feeds it
             }
             if (cyc) fprintf(stderr, "g9-server: nemochonk MTP: %ld cycles, %.2f drafts accepted a cycle, %d drafts offered\n", cyc,
                              (double) nacc / cyc, mtp_d_);
@@ -2438,8 +2432,6 @@ private:
     std::vector<int32_t> cur_;   // the tokens the state holds
     int n_ctx_ = 0, dev_ = 0;
     int mtp_d_ = 0;              // the MTP depth (drafts a cycle); 0: off
-    void * snap_ = nullptr;      // pinned host memory: the recurrent state before a verify chunk
-    size_t snap_n_ = 0;
     std::mutex mu_;
 };
 

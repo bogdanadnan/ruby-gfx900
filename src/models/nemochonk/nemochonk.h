@@ -42,6 +42,11 @@ struct NmSlot {
     Weights w;
     std::vector<DevBuf> gv;                     // its GDP vectors: a layer's conv, alpha, beta, dt, a, norm (6 a layer)
     std::vector<DevBuf> kvk, kvv, ssm, convs;   // per layer of its side
+    std::vector<DevBuf> ssn, csn;               // the MTP verify's snapshot of ssm / convs (state_save_vram)
+    // G20 (the MTP verify): the deferred state's inputs, one a GDP layer: the chunk's post-conv packed rows [P][D], the
+    // raw rows [P][D] (the conv window), the decays [P][H] and the betas [P][SR*H]. commit(a) advances the state by
+    // the accepted prefix's tokens from them, so the verify chunk writes no state and no rerun is needed
+    std::vector<DevBuf> gsv;
     std::vector<DevBuf> idxk;                   // per attention layer: the indexer keys, [kvr][idx_dim] f16
     std::vector<DevBuf> rt;                     // per layer: this rank's router rows as v4 BF16 (G4; G9_NM_RB16=0: none)
     DevBuf tsb;                                 // G16 (G9_NM_FTS): k_nm_ffn's per-phase wall clocks, 64 x 16 a layer
@@ -132,7 +137,16 @@ public:
     // attention's causal rows, the route, the GDP recurrence). all_logits (optional): n rows of n_vocab floats on the
     // host. Returns the device logits of the last token (a pair splits the vocabulary: logits_to_host / topk_to_host
     // have the row).
-    const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr, bool mtp_prime = true);
+    // head false: no logits of the chunk's last token (the MTP verify reads them from mtp_rows; the draft's h rows are
+    // still kept, mtp_chunk_h)
+    // defer_state (the MTP verify): the recurrent state is NOT advanced by the chunk; commit(a) advances it by the first
+    // a of its tokens (the accepted prefix), from the inputs the chunk saved (gsv). No snapshot, no rerun: the state the
+    // chunk read is the state commit writes from
+    const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr, bool mtp_prime = true, bool head = true,
+                          bool defer_state = false);
+    // the accepted prefix of the last chunk (state_defer): the GDP state advances by a tokens, the conv window takes
+    // their rows, n_past_ becomes the chunk's first position + a
+    void commit(int a);
     void logits_to_host(float * out) const;  // n_vocab floats, synchronous
     // the recurrent state of a sequence (the GDP layers' ssm and conv state, every card a region on its own stream):
     // the checkpoint of a prefix. The KV and the indexer keys are positional rows, restored by re-reading the prefix.
@@ -165,6 +179,16 @@ public:
     size_t state_bytes();
     void state_save(void * host);             // host: a pinned buffer of state_bytes()
     void state_restore(const void * host);
+    // the same in VRAM (a card's own rows, a device copy on its stream: ~0.1 ms against 8 ms through host memory). The MTP
+    // verify's snapshot: ordered on the card's streams before the chunk's kernels and after the previous cycle's
+    void state_save_vram();
+    void state_restore_vram();
+    // the draft head's vocabulary (NemochonkOptions::mtp_path): 0 the whole vocabulary, else only the first n ids are scored
+    // (a row view of the output matrix, as Qwen4's mtp_vocab): the draft's head matvec is half of its step. mtp_topk is the
+    // draft's top-K over the scored ids (the trunk's topk_to_host reads the trunk's logits)
+    void set_mtp_vocab(int n);
+    void mtp_topk(int K, int32_t * ids, float * vals) const;
+    int mtp_vocab() const { return mtp_vocab_; }
 
 private:
     NmLive & LV() const;                      // this thread's live state: its rank's current slot
@@ -258,10 +282,13 @@ private:
     std::vector<Weights> mtp_w_;
     std::vector<NmMtp> mtp_b_;
     bool mtp_on_ = false;
+    bool pf_defer_ = false;                 // this chunk defers the recurrent state (commit(a) after it)
     int mtp_dpos_ = -1;
     int mtp_n_ = 0;                         // the draft's KV rows written (the prompt's positions)
     int pf_last_P_ = 0;                     // the last prefill chunk's tokens (its streams are in pf_[..].streams_)
     int pf_ng_ = 0;                         // the chunk GEMMs' column count (G1: the chunk width; 8: the matvec path)
+    int mtp_vocab_ = 0;                     // the draft head's scored ids (0: the whole vocabulary)
+    bool pf_head_ = true;                   // this chunk's last row: logits into logits_ (head_pf)
     int pf_ng(int P) const { return pf_ng_ > 0 ? pf_ng_ : std::max(P, pf_[slot_of(LV().side_, LV().rank_)].P); }
     int apos() const { return mtp_dpos_ >= 0 ? mtp_dpos_ : n_past_; }
     void mtp_ranks(const std::function<void(int)> & fn);     // one rank on this thread, rank 1 on a worker (as pass)
