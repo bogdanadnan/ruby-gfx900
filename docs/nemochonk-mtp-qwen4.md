@@ -367,27 +367,25 @@ own look. Worth doing: it moves both the MTP verify and plain decode.
 
 ### 4.3 Flags found on the way (each is a small item, to follow while the big ones are done)
 
-1. **`mtp_rows` re-reads the h rows.** `mtp_rows(k)` starts with `mtp_chunk_h(k)` -> `mtp_read_h(k)`: a `k_nm_read`
-   over the chunk's streams (the same rows `head_pf` would have read). After the accept, `mtp_chunk_h(j + 1)` reads
-   them a **second** time only to copy row j into `ht_`. `hr_` already holds all K + 1 rows after the first read:
-   `ht_` should be a pointer into `hr_` (as Qwen4's `mtph_` is its last residual row) or a 16 KB device copy, and
-   the second read goes. Saves a kernel and a 4-row read a cycle.
-2. **`mtp_ranks` spawns a thread a call.** A cycle calls it 3 times for the draft, once for `commit`, and
-   `mtp_read_h` / `mtp_rows` loop the two ranks with a sync each. That is ~5 thread spawns a cycle: the draft is
-   6.9 ms in the server against 3 x 1.13 ms in the bench. A persistent rank-1 worker (a queue, as `Qwen35`'s
-   `ts_run`), or one sync a chain, is worth ~3 ms a cycle.
-3. **`mtp_rows` syncs per rank.** The rank loop syncs inside the loop; enqueue both ranks' head matvecs and copies
-   first, then one sync (the same trick that cut `state_save` 32 -> 8 ms).
-4. **The snapshot buffers are now dead weight.** `T.ssn` / `T.csn` (30 MB a card, 360 MB over the 12 cards) are
-   only used by `state_save_vram` / `state_restore_vram`, which the cycle no longer calls (checkpoints use
-   `state_regions`). Allocate them only when asked (a bench), or drop the pair.
+1. **`mtp_rows` re-reads the h rows** — **moot after step 2a**: `forward_n` keeps the columns' h rows in `xf_`
+   (`h_n(i)`) and `mtp_h_from_xf(j)` copies one row into `ht_` (no `k_nm_read`, no second read). `mtp_rows` itself
+   is only the chunk path's now: N6 deletes it with the chunk-defer machinery.
+2. **`mtp_ranks` spawns a thread a call.** A cycle calls it 4 times now (3 draft steps + `commit`), so still ~4
+   spawns: the draft is 6.9 ms in the server against 3 x 1.13 ms in the bench, commit 0.6 ms against 1.2 ms there.
+   A persistent rank-1 worker (a queue, as `Qwen35`'s `ts_run`), or one sync a chain, is worth ~3 ms a cycle.
+3. **`mtp_rows` syncs per rank** — **moot after step 2a**: `logits_rows(k)` enqueues both ranks' copies, then
+   waits once (as `state_save` does).
+4. **The snapshot buffers are live again** (step 2a): `T.ssn` / `T.csn` (30 MB a card, 360 MB over the 12 cards)
+   are `forward_n`'s snapshot and `commit(a)`'s restore, every cycle. If VRAM gets tight (8.6 GB a card, 5.6 in use
+   now) they are the first thing to trade back.
 5. **The trace's split misled** — fixed: `G9_MTP_TRACE` now prints `verify+rows` and the enqueue in brackets.
 6. **`G9_NM_PF_GRAPH` (trace) / `G9_NM_PF_RANK` (a chunk's ms a rank) / `nm_sum_stats`** (the sums' cycles: kernels,
    wait, kernel windows) are in: the G21 / G22 diagnostics.
-7. **The verify chunk's graph covers the dense range only** (`pos + P <= idx_topk` = 2048): past it
-   `nm_idx_sel_pf`'s score/topk grids follow the position. The selection variant needs the decode's fixed-grid
-   `k_nm_idx_score1<true>` / `k_nm_idx_topk<true>` / `k_nm_attn_sel_ds/dm` per row with a step write a row (N2's
-   plan), or the N1 kernels which are column-major already.
+7. **The verify chunk's graph covered the dense range only** (`pos + P <= idx_topk` = 2048) — **moot after step
+   2a**: the verify is the decode pass, and decode's graphs already key on `idx_on_ && n_past_ >= ITK_` and run the
+   fixed-grid selection kernels (`k_nm_idx_score1<true>`, `k_nm_idx_topk<true>`, `k_nm_attn_sel_ds/dm`), so the
+   verify's columns are covered past 2048 as decode is. Open check: the verify was never exercised past 2048 —
+   run `G9_FWDN_TEST` at a position >= 2048.
 
 8. **The verify's logit rows cost 5.3 ms** for 1 MB a rank (`logits_rows`: two `hipMemcpyAsync` into
    `hipHostMalloc`'d `B.vh_`, a sync, then a host merge) — 380 MB/s, and 10 % of the cycle at K = 3. With greedy
