@@ -448,6 +448,33 @@ accept-per-draft telemetry says it pays.
    (as N4b did for `mtp`'s priming loop) left the chained steps at 4.3 - 5.4 ms for 2: the spawn is not the 2.1 ms,
    the step is (head 1.1 ms + layer ~0.6 ms + the top-2 read back).
 
+### What is left after N6b (the cycle at `--mtp 1`: 21 ms for 1.8 tokens = 82 - 85 tok/s)
+
+| part | ms | where the time goes |
+|---|---|---|
+| draft (one pair) | 2.3 - 2.6 | the draft layer at nt = 1 + its head over 32768 ids (~1 ms of it: `--draft-vocab`) |
+| verify + rows (2 columns) | 18.5 | **fixed 7.8** + **5.3 a column** (enq 13.5, the tail after the enqueue 5.0) |
+| commit | 0.1 | the mixer over the accepted columns |
+| accept | 0.0 | the device top-K rows |
+
+1. **The verify's marginal column: 5.3 ms, of which the MoE (`k_nm_ffn`) ~2.8 and the mixer
+   (`k_nm_gdp_mix`) ~1.1** (N1's 4-column profile: ffn 14.50 against decode's 6.14, mixer 10.48 against
+   7.05). A column's *new weights* are 10 experts of 512 — ~40 MB, 0.1 ms of bandwidth — so the cost is the fused
+   kernel's occupancy at nt columns (6 grid barriers a layer, the expert items of the nt columns in the same
+   blocks), not the traffic. Qwen4's number for the same step: 1 column 8.94 ms, 2 columns 10.32 (+1.4). **This is
+   the biggest single item left: ~4 ms of a 21 ms cycle (~20 %).**
+2. **The verify's fixed 7.8 ms** is decode's own cost (mixer 7.05, ffn 6.14 at nt = 1): N1's own headroom — the
+   28 MoE layers' 6 barriers and the 32 mixer layers' 3.
+3. **The draft head** at `--draft-vocab 32768`: ~1 ms of the 2.4 ms draft. Lower values trade acceptance for time
+   (8192 would be ~0.2 ms); worth a sweep at K = 1.
+4. **The trunk head at nt = 2**: `mv_q8` over 262 144 x 3072 (402 MB a card). Check that the 2-column kernel reads
+   the weights once (`G9_V4_SPILL_LOG`): the doc's mtp_rows numbers showed ~2x traffic at nt = 4.
+5. **The gap rule's default**: measured K = 1 best on the three short prompts (K = 2: 79.6 / 76.5 / 78.7); on
+   repetitive text (long generations) a second draft pays more often, which is what `G9_MTP_GAP` is for. Needs a
+   threshold sweep on a long reply before it becomes a default.
+6. **The 4.3 #2 spawns** were measured and are not the cost (one host thread left the chained steps at 4.3 - 5.4 ms
+   for 2): a draft step is its head plus the layer.
+
 ### N6. What goes away
 
 `mtp_rows`, `lrows_`, `pf_head_`, the `head` flag's verify use (`prefill(..., head=false)` may stay for callers),
