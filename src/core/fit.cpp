@@ -4,6 +4,7 @@
 #include "mv.h"
 #include "tsplit_cut.h"
 #include <algorithm>
+#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -172,7 +173,37 @@ bool ckpt_split_host() {
 int fit_ckpt_vram(int n_slots) { return ckpt_split_host() ? 0 : ckpt_vram_per_slot(n_slots); }
 
 size_t fit_extra = 0;
+// FitCard::role is a const char *: the strings of a run's sides outlive the FitCards
+static const char * role_str(const std::string & t) {
+    static std::deque<std::string> pool;
+    for (const auto & x : pool) if (x == t) return x.c_str();
+    pool.push_back(t);
+    return pool.back().c_str();
+}
+
 // ---- the cards of a run (one card, or the two of a split) and what each holds
+
+// "d0,d1,..." -> ints (a split device list or cut list)
+static std::vector<int> split_ints(const std::string & s, const char * all, const char * what) {
+    std::vector<int> v;
+    size_t p = 0;
+    for (;;) {
+        const size_t q = s.find(',', p);
+        const std::string tok = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
+        if (tok.empty() || tok.find_first_not_of("0123456789") != std::string::npos)
+            throw std::runtime_error(std::string("G9_SPLIT=") + all + ": " + what + ": not a list of numbers");
+        v.push_back(std::stoi(tok));
+        if (q == std::string::npos) break;
+        p = q + 1;
+    }
+    return v;
+}
+static std::string join_ints(const std::vector<int> & v, const char * sep) {
+    std::string s;
+    for (size_t i = 0; i < v.size(); ++i) s += (i ? sep : "") + std::to_string(v[i]);
+    return s;
+}
+
 
 static const char * env_set(const char * name) { const char * e = getenv(name); return e && *e ? e : nullptr; }
 
@@ -234,42 +265,120 @@ FitCards fit_qwen_cards(const GGUFFile & f, const QwenConfig & c, bool load_mtp,
         if (a == b) r.c = {{a, "both ranks", both(p[0], p[1])}};
         else r.c = {{a, "rank 0, the head", p[0]}, {b, "rank 1", p[1]}};
     } else if (sp) {
-        // layer split: layers [0, K) on card far, the rest and the head on card home. Checkpoints are kept in host RAM
-        // (a VRAM copy would cross cards), so none in VRAM. No K: the K that fits the most context (ties: the most even weights).
-        int a = -1, b = -1, k = 0;
-        const int n = sscanf(sp, "%d,%d:%d", &a, &b, &k);
-        if (n < 2 || a == b || a < 0 || b < 0 || (n_dev > 0 && (a >= n_dev || b >= n_dev)))
-            throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": want far,home or far,home:K with two of the " +
-                                     (n_dev > 0 ? std::to_string(n_dev) + " " : "") + "visible cards");
-        // G9_SPLIT_DFLASH_CHECK (audit2-split finding 3, default 1): the DFlash2 drafter is refused on a layer split; say so
-        // here, before both cards load the model (2.1.2: the constructor refused it after the load)
+        // layer split: our N-way sides (G9_SPLIT=d0[,d1];e0[,e1][:K0,...]); the two-card far,home[:K] form is a side a
+        // card. Checkpoints are kept in host RAM (a VRAM copy would cross cards), so none in VRAM. No cuts: the cuts that
+        // balance the weights (and the KV rows of the context asked) are chosen and written back into G9_SPLIT.
         if (fit_extra > 0 && fit_sw("G9_SPLIT_DFLASH_CHECK", true))
             throw std::runtime_error("--dflash (the DFlash2 drafter) runs on one card or with the row split G9_RSPLIT, not with the layer split G9_SPLIT");
         r.kind = "layer split";
+        const char * colon = strchr(sp, ':');
+        const std::string ds = colon ? std::string(sp, (size_t) (colon - sp)) : std::string(sp);
+        std::vector<std::vector<int>> sides;
+        if (ds.find(';') == std::string::npos)   // d0,d1[,d2...]: a card a side
+            for (int v : split_ints(ds, sp, "cards")) sides.push_back({v});
+        else   // d0,d1;e0,e1:...: a pair a side (the hybrid)
+            for (size_t p0 = 0;;) {
+                const size_t q0 = ds.find(';', p0);
+                sides.push_back(split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
+                if (q0 == std::string::npos) break;
+                p0 = q0 + 1;
+            }
+        const size_t wside = sides[0].size();
+        if (wside < 1 || wside > 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a side is one card (d) or a pair (d0,d1)");
+        for (const auto & d : sides)
+            if (d.size() != wside) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": every side must have the same number of cards");
+        const int ns = (int) sides.size();
+        if (ns < 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": at least two sides: G9_SPLIT=d0,d1[,d2...]:K0,K1... or d0,d1;e0,e1:...");
+        {
+            std::vector<int> seen;
+            for (const auto & d : sides)
+                for (int v : d) {
+                    if (v < 0 || (n_dev > 0 && v >= n_dev))
+                        throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": no card " + std::to_string(v) + " (" + std::to_string(n_dev) + " visible)");
+                    for (int u : seen)
+                        if (u == v) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": card " + std::to_string(v) + " twice");
+                    seen.push_back(v);
+                }
+        }
+        const bool hybrid = wside == 2;   // row split inside a side
+        std::vector<int> cut = colon && colon[1] ? split_ints(std::string(colon + 1), sp, "cuts") : std::vector<int>{};
         const int k_lo = std::max(1, c.qwen4 ? c.ple_layer + 1 : 1), k_hi = c.n_layer - 1;
-        if (n >= 3 && (k < k_lo || k > k_hi))
-            throw std::runtime_error("G9_SPLIT=" + std::string(sp) + ": K must be " + std::to_string(k_lo) + " .. " + std::to_string(k_hi));
-        FitPlan ra, rb;   // the cards' room, read once
-        room(a, ra); room(b, rb);
-        auto plans = [&](int kk) {
+        // the row split's saving on a side: the tensors rs_slice cuts are half (fit_qwen_ctx's row-split branch deducts them)
+        auto rs_cut = [&](const TensorInfo & t, int lo, int hi, bool head) {
+            const int il = t.name.rfind("blk.", 0) == 0 ? std::stoi(t.name.substr(4)) : -1;
+            const bool trunk = il >= 0 && il < c.n_layer;
+            if (il >= 0 ? (il < lo || il >= hi) : !head) return false;
+            if (t.name == "output.weight") return true;
+            if (c.moe && trunk && t.name.find("_exps.weight") != std::string::npos) return true;
+            return c.moe && trunk && (t.name.find(".attn_output.weight") != std::string::npos || t.name.find(".ssm_out.weight") != std::string::npos);
+        };
+        QwenConfig cr = c;   // the hybrid: a rank holds half the attention and GDN heads (its own KV rows and state)
+        if (hybrid)
+            for (int * v : {&cr.n_head, &cr.n_head_kv, &cr.ssm_k_heads, &cr.ssm_v_heads, &cr.ssm_inner}) {
+                if (*v % 2) throw std::runtime_error("row split (G9_SPLIT pairs): an odd head count");
+                *v /= 2;
+            }
+        auto plans = [&](const std::vector<int> & cc) {
             FitCards x;
-            x.kind = r.kind; x.split_k = kk;
-            x.c = {{a, "far", fit_qwen_est(f, c, load_mtp, kv_q8, 0, mtp_path, 0, kk, false)},
-                   {b, "home", fit_qwen_est(f, c, load_mtp, kv_q8, 0, mtp_path, kk, c.n_layer, true)}};
-            x.c[0].p.free = ra.free; x.c[0].p.total = ra.total;
-            x.c[1].p.free = rb.free; x.c[1].p.total = rb.total;
+            x.kind = r.kind; x.split_k = cc.empty() ? 0 : cc[0];
+            for (int s = 0; s < ns; ++s) {
+                const int lo = s ? cc[s - 1] : 0, hi = s < ns - 1 ? cc[s] : c.n_layer;
+                const bool head = s == ns - 1;
+                FitPlan p = fit_qwen_est(f, hybrid ? cr : c, load_mtp, kv_q8, 0, mtp_path, lo, hi, head);
+                if (hybrid)
+                    for (const TensorInfo & t : f.tensors()) if (rs_cut(t, lo, hi, head)) p.weights -= mat_bytes(t) / 2;
+                const std::string role = std::string("side ") + std::to_string(s) + (head ? ", the head" : "") + " (layers " +
+                                         std::to_string(lo) + "-" + std::to_string(hi - 1) + ")";
+                x.c.push_back({sides[s][0], role_str(role), p});
+            }
             return x;
         };
-        if (n >= 3) return plans(k);
-        int best_ctx = -1;
-        double best_diff = 0;
-        for (int kk = k_lo; kk <= k_hi; ++kk) {
-            const FitCards x = plans(kk);
-            const int mx = x.max_ctx(n_slots);
-            const double diff = std::abs((double) x.c[0].p.weights - (double) x.c[1].p.weights);
-            if (mx > best_ctx || (mx == best_ctx && diff < best_diff)) { r = x; best_ctx = mx; best_diff = diff; }
+        if ((int) cut.size() != ns - 1) {
+            if (!cut.empty())
+                throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": " + std::to_string(ns) + " cards need " + std::to_string(ns - 1) + " cut(s)");
+            // no cuts given: the sides at equal cost, a layer's weights (the row split's halves deducted) plus its KV rows
+            // over the context the cards have room for: as fit_qwen_ctx's, from the cards' free memory
+            double kvw = 0;
+            {
+                FitPlan probe;
+                room(sides[0][0], probe);
+                kvw = probe.free > 0 ? (double) std::max(0, probe.max_ctx(n_slots)) : 0.0;
+            }
+            std::vector<double> cum(c.n_layer + 1, 0.0);
+            for (int il = 0; il < c.n_layer; ++il) {
+                const FitPlan p1 = fit_qwen_est(f, hybrid ? cr : c, load_mtp, kv_q8, 0, mtp_path, il, il + 1, false);
+                double w = (double) p1.weights;
+                if (hybrid)
+                    for (const TensorInfo & t : f.tensors()) if (rs_cut(t, il, il + 1, false)) w -= 0.5 * (double) mat_bytes(t);
+                cum[il + 1] = cum[il] + w + kvw * (double) p1.per_token;
+            }
+            const double total = cum[c.n_layer];
+            for (int s = 1; s < ns; ++s) {
+                int k = cut.empty() ? k_lo : cut.back() + 1;
+                while (k < k_hi && cum[k] * ns < total * s) ++k;
+                k = std::min(k, k_hi - (ns - 1 - s));
+                k = std::max(k, cut.empty() ? k_lo : cut.back() + 1);
+                cut.push_back(k);
+            }
+            std::string sd;
+            for (size_t i = 0; i < sides.size(); ++i) sd += (i ? ";" : "") + join_ints(sides[i], ",");
+            const std::string env = sd + ":" + join_ints(cut, ",");
+            setenv("G9_SPLIT", env.c_str(), 1);   // the Qwen35 constructor reads it
+            fprintf(stderr, "fit: layer split: cuts chosen (%s)\n", env.c_str());
+            r.k_chosen = true;
+        } else {
+            for (int i = 0; i < ns - 1; ++i)
+                if (cut[i] < k_lo || cut[i] > k_hi || (i && cut[i] <= cut[i - 1]))
+                    throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": the cuts must rise within " + std::to_string(k_lo) + " .. " + std::to_string(k_hi));
         }
-        r.k_chosen = true;
+        r = plans(cut);
+        for (FitCard & x : r.c) room(x.dev, x.p);
+        for (int s = 0; s < ns; ++s)   // the hybrid: the pair's other card holds its half too
+            if (hybrid && sides[s][1] != sides[s][0]) {
+                FitPlan o = r.c[s].p;
+                room(sides[s][1], o);
+                r.c[s].p.free = std::min(r.c[s].p.free, o.free); r.c[s].p.total = std::min(r.c[s].p.total, o.total);
+            }
         return r;
     } else {
         if (!rs) {
@@ -290,27 +399,6 @@ FitCards fit_qwen_cards(const GGUFFile & f, const QwenConfig & c, bool load_mtp,
     }
     for (FitCard & x : r.c) room(x.dev, x.p);
     return r;
-}
-
-// "d0,d1,..." -> ints (a split device list or cut list)
-static std::vector<int> split_ints(const std::string & s, const char * all, const char * what) {
-    std::vector<int> v;
-    size_t p = 0;
-    for (;;) {
-        const size_t q = s.find(',', p);
-        const std::string tok = s.substr(p, q == std::string::npos ? std::string::npos : q - p);
-        if (tok.empty() || tok.find_first_not_of("0123456789") != std::string::npos)
-            throw std::runtime_error(std::string("G9_SPLIT=") + all + ": " + what + ": not a list of numbers");
-        v.push_back(std::stoi(tok));
-        if (q == std::string::npos) break;
-        p = q + 1;
-    }
-    return v;
-}
-static std::string join_ints(const std::vector<int> & v, const char * sep) {
-    std::string s;
-    for (size_t i = 0; i < v.size(); ++i) s += (i ? sep : "") + std::to_string(v[i]);
-    return s;
 }
 
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
@@ -374,13 +462,15 @@ int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool k
     std::vector<std::vector<int>> sides;
     {
         const std::string ds = colon ? std::string(sp, (size_t) (colon - sp)) : std::string(sp);
-        size_t p0 = 0;
-        for (;;) {
-            const size_t q0 = ds.find(';', p0);
-            sides.push_back(split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
-            if (q0 == std::string::npos) break;
-            p0 = q0 + 1;
-        }
+        if (ds.find(';') == std::string::npos)   // d0,d1[,d2...]: a card a side (the two-card far,home:K form too)
+            for (int v : split_ints(ds, sp, "cards")) sides.push_back({v});
+        else
+            for (size_t p0 = 0;;) {
+                const size_t q0 = ds.find(';', p0);
+                sides.push_back(split_ints(ds.substr(p0, q0 == std::string::npos ? std::string::npos : q0 - p0), sp, "cards"));
+                if (q0 == std::string::npos) break;
+                p0 = q0 + 1;
+            }
     }
     const size_t wside = sides[0].size();
     if (wside < 1 || wside > 2) throw std::runtime_error(std::string("G9_SPLIT=") + sp + ": a side is one card (d) or a pair (d0,d1)");
