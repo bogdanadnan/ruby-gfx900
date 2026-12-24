@@ -648,8 +648,8 @@ allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
     an attention layer on every side (e.g. `9,17,25,32` on 5 boards, or `7,13,19,25,31,36` on 6) has not been
     tried. Until then: 5 boards, `G9_SPLIT='0,1;2,3;4,5;6,7;8,9:8,16,24,32'`.
 
-11. **The verify's marginal column** (the cycle at `--mtp 1` is draft 2.4 + verify 18.8 + commit 0.1 = 21.3 ms for
-    1.8 tokens; 82 - 85 tok/s): **measured in-kernel** with `G9_NM_FTS=40 G9_NM_FTS_IL=8` (a MoE layer, nt = 2, both
+11. **The verify's marginal column** (the cycle at `--mtp 1` is draft 2.4 + verify 17.8 - 18.4 (N6c) + commit 0.1 =
+    21 ms for 1.8 tokens; 83 - 86 tok/s): **measured in-kernel** with `G9_NM_FTS=40 G9_NM_FTS_IL=8` (a MoE layer, nt = 2, both
     ranks of a side): **184 us a layer** = p0 6.8 (hc read) | p1 36.6 (shared up, router, latent down) | p2 21.9
     (route, shared down) | **p3 30.4 (experts up, barrier wait 11.7)** | **p4 41.3 (experts down)** | **p56 18.5
     (single block: weighted sum, exchange, norm)** | p7 11.6 (latent up) — 28 layers = 5.2 ms, and the rest of the
@@ -660,8 +660,8 @@ allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
     - The rest of the kernel is **not** bandwidth-bound: a decode token's traffic is ~1.6 - 2 GB over 14.2 ms =
       ~130 GB/s. So the fixed part (7.8 ms) and the mixer's marginal column (1.1) are latency / occupancy: the 28
       MoE layers' 6 grid barriers (~19 us of barrier wait a layer) and the 32 mixer layers' 3.
-    - **`p56` is one block for every column** (18.5 us = 10 % of the layer, 0.5 ms a pass): the cheap win left
-      (parallelise it across blocks per column) if the fused kernel is opened again.
+    - **`p56` was one block for every column** (18.5 us = 10 % of the layer): **fixed (N6c)** — a column a block
+      (blocks 0 .. nt-1), the exchange a column's own flag slot, the arithmetic unchanged.
     Qwen4's same step: 1 column 8.94 ms, 2 columns 10.32 (+1.4).
 12. **The verify's fixed 7.8 ms is decode's own cost** (mixer 7.05 + ffn 6.14 at nt = 1): the 28 MoE layers' 6 grid
     barriers a layer and the 32 mixer layers' 3 are what N1 amortised but never removed.
@@ -679,6 +679,19 @@ allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
 15. **The gap rule's default** (`G9_MTP_GAP`, unset = off): K = 1 wins on the three short prompts (K = 2: 79.6 /
     76.5 / 78.7), but on repetitive text a second draft is accepted more often. A threshold sweep on a long reply
     is what would make it a default.
+
+16. **`p56` parallelised (N6c, done)** — `k_nm_ffn`'s phase 5+6 (the experts' weighted sum, the latent's exchange with
+    the peer, the routed rmsnorm + q8_1) was one block for every column (18.5 us of a 184 us layer at nt = 2 = 10 %).
+    Now blocks 0 .. nt-1 take a column each: the column's latent goes in the kind-1 plane at `c * L`, its own flag slot
+    `nm_xfoff(1, sq + 1, c)`, and the sum / norm keep the thread mapping they had (j = tid + k*T). Bit-identical
+    (`G9_FWDN_TEST=1` PASS: rows 0 of 1 048 576, state 0 of 31.6 M). Worth: the 4-column verify 28.4 -> **27.3 - 27.6
+    ms**, the nt = 2 verify + rows 18.5 -> **17.8 - 18.4**, decode at `--mtp 1` **83.4 / 85.9 / 83.6** (was 82.3 /
+    84.8 / 82.5).
+17. **The depth again, on the N6b + N6c build** (flag 15): **K = 1 still wins everywhere measured** — `--mtp 1`
+    83.4 / 85.9 / 83.6 on the three short prompts and **63.1** on the 1705-token prompt + 200 tokens; `--mtp 2`
+    82.9 / 79.7 / 82.8 and **58.9**. K = 2 offers a second draft that is accepted 0.94 - 1.41 times a cycle but
+    costs a third verify column (~4.5 ms) plus a chained step (2.2 ms) for ~0.5 more tokens. The gap rule
+    (`G9_MTP_GAP`) stays the way to take a second draft only where it is certain.
 
 ## 6. Risks and gotchas
 

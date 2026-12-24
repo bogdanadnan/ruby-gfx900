@@ -2812,40 +2812,38 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
     NM_TS(9);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
     NM_TS(10);
-    // ---- phase 5+6 (block 0): the experts' weighted sum, the latent's exchange with the peer (one flag a rank: the
-    // whole latent in the block-0 plane) and the routed rmsnorm + q8_1.
-    if (b == 0) {
-        float * mine = A.two ? A.mine + nm_xoff(1, sq + 1, 0) : nullptr;
-        const float * other = A.two ? A.other + nm_xoff(1, sq + 1, 0) : nullptr;
+    // ---- phase 5+6 (blocks 0 .. nt-1, a column a block): the experts' weighted sum, the latent's exchange with the
+    // peer (a flag a block: the column's latent in the kind-1 plane at c * L) and the routed rmsnorm + q8_1. One block
+    // a column: with all of it in block 0 this was 18.5 us of a 184 us layer at nt = 2 (G9_NM_FTS). The arithmetic of a
+    // column is unchanged (the same thread mapping, the same sums).
+    if (b < nt) {
+        const int c = b;
+        float * latc = A.lat + (size_t) c * A.ls;
+        float * mine = A.two ? A.mine + nm_xoff(1, sq + 1, 0) + (size_t) c * A.L : nullptr;
+        const float * other = A.two ? A.other + nm_xoff(1, sq + 1, 0) + (size_t) c * A.L : nullptr;
         const int drg5 = A.L / 64, n5 = A.NZ * drg5, ntail5 = n5 % G;
-        for (int c = 0; c < nt; ++c) {
-            float * latc = A.lat + (size_t) c * A.ls;
-            if (ntail5) {   // phase 4's split tail: the second halves met in glat
-                for (int i = threadIdx.x; i < ntail5 * 64; i += T) {
-                    const int u = n5 - ntail5 + i / 64, z = u / drg5, rg = u % drg5, row = rg * 64 + (i % 64);
-                    if (row < A.L)
-                        A.dn[(size_t) (c * A.NZ + z) * A.L + row] += A.glat[(size_t) (c * ntail5 + i / 64) * 64 + (i % 64)];
-                }
-                __syncthreads();
+        if (ntail5) {   // phase 4's split tail: the second halves met in glat
+            for (int i = threadIdx.x; i < ntail5 * 64; i += T) {
+                const int u = n5 - ntail5 + i / 64, z = u / drg5, rg = u % drg5, row = rg * 64 + (i % 64);
+                if (row < A.L)
+                    A.dn[(size_t) (c * A.NZ + z) * A.L + row] += A.glat[(size_t) (c * ntail5 + i / 64) * 64 + (i % 64)];
             }
-            for (int j = threadIdx.x; j < A.L; j += T) {
-                float s = 0.0f;
-                for (int z = 0; z < A.NZ; ++z) s += A.wts[(size_t) c * A.wtss + z] * A.dn[(size_t) (c * A.NZ + z) * A.L + j];
-                latc[j] = s;
-            }
+            __syncthreads();
+        }
+        for (int j = threadIdx.x; j < A.L; j += T) {
+            float s = 0.0f;
+            for (int z = 0; z < A.NZ; ++z) s += A.wts[(size_t) c * A.wtss + z] * A.dn[(size_t) (c * A.NZ + z) * A.L + j];
+            latc[j] = s;
         }
         if (A.two) {
             __syncthreads();
-            nm_xchg_f4(mine, A.lat, (A.L * nt) / 4);
-        }
-        NM_TS(21);
-        if (A.two) {
+            nm_xchg_f4(mine, latc, A.L / 4);
             __threadfence_system();
             __syncthreads();
             if (threadIdx.x == 0) {
-                __hip_atomic_store(A.fm + nm_xfoff(1, sq + 1, 0), (int) (sq + 1), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(A.fm + nm_xfoff(1, sq + 1, c), (int) (sq + 1), __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                 if (!A.xns) {
-                    const int * fov = A.fo + nm_xfoff(1, sq + 1, 0);
+                    const int * fov = A.fo + nm_xfoff(1, sq + 1, c);
                     const unsigned long long t0 = wall_clock64();
                     while (__hip_atomic_load(fov, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - (int) (sq + 1) < 0) {
                         __builtin_amdgcn_s_sleep(2);
@@ -2855,30 +2853,26 @@ __global__ void __launch_bounds__(512) k_nm_ffn(const NmFfnArgs A) {
             }
             __syncthreads();
             __threadfence_system();
-            for (int i = threadIdx.x; i < (A.L * nt) / 4; i += T) {
+            for (int i = threadIdx.x; i < A.L / 4; i += T) {
                 const float4 o = ((const float4 *) other)[i];
-                float4 v = ((float4 *) A.lat)[i];
-                ((float4 *) A.lat)[i] = make_float4(v.x + o.x, v.y + o.y, v.z + o.z, v.w + o.w);
+                const float4 v = ((const float4 *) latc)[i];
+                ((float4 *) latc)[i] = make_float4(v.x + o.x, v.y + o.y, v.z + o.z, v.w + o.w);
             }
-            __syncthreads();   // the rmsnorm below reads A.lat as floats what this loop wrote as float4s
+            __syncthreads();   // the rmsnorm below reads latc as floats what this loop wrote as float4s
         }
-        NM_TS(22);
         __shared__ float sh[8];
-        for (int c = 0; c < nt; ++c) {
-            float * latc = A.lat + (size_t) c * A.ls;
-            nm_q8_1 * l8 = A.lat8 + (size_t) c * A.lat8s;
-            float ss = 0.0f;
-            for (int i = threadIdx.x; i < A.L; i += T) { const float v = latc[i]; ss += v * v; }
-            ss = nm_sum(ss, sh);
-            __syncthreads();
-            const float sc = rsqrtf(ss / A.L + A.eps);
-            for (int i = threadIdx.x; i < A.L; i += T) {
-                const float yi = latc[i] * sc * A.rnorm[i];
-                latc[i] = yi;
-                nm_q8_store(yi, i, l8);
-            }
-            __syncthreads();
+        nm_q8_1 * l8 = A.lat8 + (size_t) c * A.lat8s;
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < A.L; i += T) { const float v = latc[i]; ss += v * v; }
+        ss = nm_sum(ss, sh);
+        __syncthreads();
+        const float sc = rsqrtf(ss / A.L + A.eps);
+        for (int i = threadIdx.x; i < A.L; i += T) {
+            const float yi = latc[i] * sc * A.rnorm[i];
+            latc[i] = yi;
+            nm_q8_store(yi, i, l8);
         }
+        __syncthreads();
     }
     NM_TS(11);
     nm_grid_barrier(A.bar, tb, A.err, A.lim); tb += (unsigned) G;
