@@ -4529,7 +4529,15 @@ void Nemochonk::nm_run_side(int s, int r) {
     const unsigned bar0 = bar_next_[si];
     const uint32_t seq0 = C ? C->seq[r] : 0;
     const bool was = G.dg.has(key);
+    const auto tg0 = std::chrono::steady_clock::now();
     G.dg.launch(key, LV().st_, body);
+    if (const char * gt = getenv("G9_NM_GRAPH_TRACE")) {
+        static int n = 0;
+        if (n++ < 40 || getenv("G9_NM_GRAPH_TRACE")[0] == '2')
+            fprintf(stderr, "nm graph side %d rank %d nt %d nohead %d: %s %.2f ms (key %llx)\n", s, r, nm_nt_, (int) nm_no_head_,
+                    was ? "replay" : "record", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count(),
+                    (unsigned long long) key);
+    }
     if (!was) {   // recorded by this pass: what it advanced the host's counters by is the replay's advance (a key)
         G.bar_dk[key] = bar_next_[si] - bar0;
         G.seq_dk[key] = (C ? C->seq[r] : 0) - seq0;

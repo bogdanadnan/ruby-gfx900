@@ -648,17 +648,34 @@ allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
     an attention layer on every side (e.g. `9,17,25,32` on 5 boards, or `7,13,19,25,31,36` on 6) has not been
     tried. Until then: 5 boards, `G9_SPLIT='0,1;2,3;4,5;6,7;8,9:8,16,24,32'`.
 
-11. **The verify's marginal column is 5.3 ms** (the cycle at `--mtp 1` is draft 2.5 + verify 18.5 + commit 0.1 =
-    21 ms for 1.8 tokens): ~2.8 ms of it is `k_nm_ffn` and ~1.1 `k_nm_gdp_mix` (N1's 4-column profile: ffn 14.50
-    against decode's 6.14, mixer 10.48 against 7.05). A column's *new* weights are 10 of 512 experts, ~40 MB or
-    0.1 ms of bandwidth, so this is the fused kernels' occupancy / barrier cost at nt columns, not traffic. Qwen4's
-    same step: 1 column 8.94 ms, 2 columns 10.32 (+1.4). **The biggest item left, ~20 % of the cycle.**
+11. **The verify's marginal column** (the cycle at `--mtp 1` is draft 2.4 + verify 18.8 + commit 0.1 = 21.3 ms for
+    1.8 tokens; 82 - 85 tok/s): **measured in-kernel** with `G9_NM_FTS=40 G9_NM_FTS_IL=8` (a MoE layer, nt = 2, both
+    ranks of a side): **184 us a layer** = p0 6.8 (hc read) | p1 36.6 (shared up, router, latent down) | p2 21.9
+    (route, shared down) | **p3 30.4 (experts up, barrier wait 11.7)** | **p4 41.3 (experts down)** | **p56 18.5
+    (single block: weighted sum, exchange, norm)** | p7 11.6 (latent up) — 28 layers = 5.2 ms, and the rest of the
+    18.8 ms is the 32 mixers, the 8 attention layers and the head.
+    - The expert phases (72 us) are **traffic-bound**: 2 columns x 10 experts x 2 matrices x (768 x 4096) MXFP4 over
+      the pair's two ranks = ~35 MB a card a layer -> 245 GB/s (the card's peak is ~350 - 400). The marginal column's
+      expert cost is unavoidable except by sharing experts across columns (~7 % overlap -> dropped, section 3.1).
+    - The rest of the kernel is **not** bandwidth-bound: a decode token's traffic is ~1.6 - 2 GB over 14.2 ms =
+      ~130 GB/s. So the fixed part (7.8 ms) and the mixer's marginal column (1.1) are latency / occupancy: the 28
+      MoE layers' 6 grid barriers (~19 us of barrier wait a layer) and the 32 mixer layers' 3.
+    - **`p56` is one block for every column** (18.5 us = 10 % of the layer, 0.5 ms a pass): the cheap win left
+      (parallelise it across blocks per column) if the fused kernel is opened again.
+    Qwen4's same step: 1 column 8.94 ms, 2 columns 10.32 (+1.4).
 12. **The verify's fixed 7.8 ms is decode's own cost** (mixer 7.05 + ffn 6.14 at nt = 1): the 28 MoE layers' 6 grid
     barriers a layer and the 32 mixer layers' 3 are what N1 amortised but never removed.
-13. **The draft head's vocabulary** `--draft-vocab 32768` is ~1 ms of the 2.4 ms draft step (`mtp_topk` over the row
-    view of the output matrix). A sweep at 8192 / 16384 could give ~0.5 ms a cycle; it trades acceptance for time.
-14. **The trunk head at nt = 2**: `mv_q8` over 262 144 x 3072 (402 MB a card). Confirm the 2-column kernel reads the
-    weights once (`G9_V4_SPILL_LOG=1`): the old `mtp_rows` numbers showed ~2x the traffic at nt = 4.
+12b. **The verify's graphs do replay** (`G9_NM_GRAPH_TRACE=1`, new): each side's body is recorded once (~1 ms a
+    side) and replayed after; the 13.5 - 13.8 ms "enq" in `G9_MTP_TRACE` is not the host — it is the four per-side
+    `hipStreamSynchronize` of the hop in `pass_rank_n`, i.e. real GPU time, so the 18.8 ms is the GPU's own. The hop
+    itself (3E x n floats D2H + H2D a side, 147 KB at nt = 2) is ~0.7 ms of the pass and could be a device-to-device
+    copy where the cards can see each other (pairs can: `G9_RS_P2P`), if the pass is ever reworked.
+13. **The draft head's vocabulary — CLOSED by measurement**: `--draft-vocab 8192` against 32768 gives the same
+    draft (2.2 - 2.6 ms) and the same acceptance (0.74 a cycle on the 40-token prompt): decode 82.2 / 84.4 against
+    82.3 / 84.8. The draft step is its layer (eh_proj, attention, the fused MoE), not the head: 32768 ids of a
+    Q8_0 row view a rank is ~53 MB, ~0.2 ms.
+14. **The trunk head at nt = 2 — CLOSED**: `mv_q8` at nt = 2 takes `dispatch_q8<2>` (`q8_nt_mask` = 0x11E: 2, 3, 4
+    and 8 columns allowed), which reads the output matrix once for both columns.
 15. **The gap rule's default** (`G9_MTP_GAP`, unset = off): K = 1 wins on the three short prompts (K = 2: 79.6 /
     76.5 / 78.7), but on repetitive text a second draft is accepted more often. A threshold sweep on a long reply
     is what would make it a default.
