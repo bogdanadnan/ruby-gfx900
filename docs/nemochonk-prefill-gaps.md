@@ -855,6 +855,7 @@ reply (3 prompts) with `--mtp 3` is **byte-identical** to `--mtp 0`'s.
 | **MTP cycle now** (K = 3, 1.74 - 1.84 accepted → 2.74 - 2.84 tokens) | **35.7: draft 6.9, verify+rows 28.5 (the 4 columns 27.6, rows 5.3), accept 0.0, commit 0.3** | **76.4 - 78.2** |
 | N4 in the tree: the same cycle with the pairs | the draft **6.6 - 7.4** = `pairs(n)` 2.5 for n = 1..4 + 2 chained steps 4.2; verify+rows 29.2 | 76.5 / 73.5 / 63.9 (unchanged) |
 | + N4b/N4c (kv-only priming, 2 columns a block in the attention) | draft 7.0 - 7.5, verify+rows **30.6 at 5901 keys** (29.2 at 28 keys), commit 0.3 - 0.5; prompt 1705 tokens **3.08 s = 554 tok/s** (was 4.15), 5901 tokens **572 tok/s** | 75.7 / 73.1 / 63.2 short; **64.8** at 5900 keys |
+| + N5: **the depth** (`--mtp 1`): draft 2.6, verify+rows 18.9 (enq 13.8), commit 0.3 = 21.8 ms for 1.8 tokens | K = 1 **79.4 / 82.0 / 79.8** short, **62.9** at 1705 tokens (K = 3: 75.7 / 73.1 / 63.2 and 54 - 57) | **82.0** short, **62.9** long |
 
 The MTP now **beats plain decode** by ~10 %. What is left of the cycle is the draft (6.6 - 7.4 ms: the pairs are
 0.6 ms a column but the 2 extra drafts are still 2.1 ms `mtp_step`s, so **N4's pairs bought the prompt priming, not
@@ -891,8 +892,11 @@ embeddings are copied once, and the two ranks run on one host thread).
    attention traffic in half (two columns a block share the key / value rows: 30.6 ms at 5901 keys against 29.2 at
    28). What stayed: the draft phase 6.6 - 7.5 ms, because 2 of the 3 drafts are still chained `mtp_step`s of 2.1 ms
    for ~0.6 ms of work (4.3 #2) — see `docs/nemochonk-mtp-qwen4.md` N4 "as built".
-3. **N5 tail + the flags**: the cycle's settle shape and the gap rule; 4.3 #2 (`mtp_ranks` spawns a thread 4 times a
-   cycle, ~3 ms); 4.3 #4 (the snapshot buffers are live again: 360 MB over 12 cards).
+3. **N5: the depth (K) is the lever — DONE.** A verify column costs ~6 ms and the marginal draft is accepted ~0.6
+   times, so **`--mtp 1`** is the best depth: 79 - 82 tok/s on the short prompts (67 - 70 plain decode) and 62.9 at a
+   1705-token prompt (K = 3: 73 / 64 and 54 - 57). The gap rule is in (`G9_MTP_GAP=<logit lead>`). The `mtp_ranks`
+   spawns (4.3 #2) were measured and are *not* the cost: one host thread left the chained steps at 4.3 - 5.4 ms for
+   2 — a step is its head (1.1 ms) + the layer.
 4. **N6 removals**: the chunk-defer path (G20's `prefill(..., defer_state)`, `NmSlot::gsv`,
    `k_nm_gdp_p2<..., WST=false>`, `commit`'s chunk branch, the G21 prefill graphs `pf_step_`/`nm_pf_graph_key`/
    `pf_graph_side`, `G9_MTP_DEFER_TEST`), `mtp_rows`, `pf_head_`, `mtp_chunk_h`, `mtp_read_h`. `G9_MTP_DEFER_TEST`

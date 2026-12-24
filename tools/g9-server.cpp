@@ -2176,17 +2176,20 @@ private:
 // starts from reset() and re-reads its prompt.
 // the draft layer's top-1 (the highest logit, the lower id on ties): one step from the trunk's h (hsrc 0) or the
 // draft's own (hsrc 1). The draft is only ever a suggestion: the verify decides
-static int32_t nm_draft_top(Nemochonk & m, int32_t tok, int pos, int hsrc) {
+// gap: the top-1's lead over the top-2 (the gap rule's measure of how sure the draft is)
+static int32_t nm_draft_top(Nemochonk & m, int32_t tok, int pos, int hsrc, float * gap = nullptr) {
     m.mtp_step(tok, pos, hsrc, true);
-    int32_t id = -1; float val = 0;
-    if (m.mtp_vocab() > 0) m.mtp_topk(1, &id, &val); else m.topk_to_host(1, &id, &val);
-    return id < 0 ? tok : id;
+    int32_t id[2] = {-1, -1}; float val[2] = {0, 0};
+    if (m.mtp_vocab() > 0) m.mtp_topk(2, id, val); else m.topk_to_host(2, id, val);
+    if (gap) *gap = val[0] - val[1];
+    return id[0] < 0 ? tok : id[0];
 }
 // the draft's top-1 of the logits a mtp(pairs, want_logits) call left in logits_
-static int32_t nm_draft_top_now(Nemochonk & m, int32_t tok) {
-    int32_t id = -1; float val = 0;
-    if (m.mtp_vocab() > 0) m.mtp_topk(1, &id, &val); else m.topk_to_host(1, &id, &val);
-    return id < 0 ? tok : id;
+static int32_t nm_draft_top_now(Nemochonk & m, int32_t tok, float * gap = nullptr) {
+    int32_t id[2] = {-1, -1}; float val[2] = {0, 0};
+    if (m.mtp_vocab() > 0) m.mtp_topk(2, id, val); else m.topk_to_host(2, id, val);
+    if (gap) *gap = val[0] - val[1];
+    return id[0] < 0 ? tok : id[0];
 }
 
 class NmEngine : public GenEngine {
@@ -2365,6 +2368,9 @@ public:
             // one mtp(pairs) call re-runs the draft layer over them with the trunk's h (its own rows were the draft's)
             // and leaves the next cycle's first draft in logits_. G9_MTP_PAIRS=0: the chained single steps
             static const bool pairs_on = !getenv("G9_MTP_PAIRS") || atoi(getenv("G9_MTP_PAIRS")) != 0;
+            // the gap rule (Qwen4's AdaptiveStop): draft on while the last draft's top-1 leads its top-2 by >= gap_th
+            static const bool gap_on = getenv("G9_MTP_GAP") != nullptr;
+            static const float gap_th = gap_on ? (float) atof(getenv("G9_MTP_GAP")) : 0.0f;
             int32_t pt[NM_MTP_K + 1];
             int np = 0;
             long cyc = 0, nacc = 0;
@@ -2400,16 +2406,23 @@ public:
                 int32_t d[NM_MTP_K];
                 int npd = 0;
                 double tr_p = 0, tr_s = 0;
+                float gap = 1e30f;   // the last draft's top-1 lead over its top-2 (the gap rule)
                 if (pairs_on && np > 0 && np <= NM_MTP_K) {
                     // pair i = (the verify's h row i = h(n0 + i), pt[i] = the token at n0 + i + 1)
                     const auto p0 = clk::now();
                     m.mtp(-1, 0, pt, np, n0 + 1, true);
                     npd = np;
-                    d[0] = nm_draft_top_now(m, y);
+                    d[0] = nm_draft_top_now(m, y, &gap);
                     tr_p = std::chrono::duration<double, std::milli>(clk::now() - p0).count();
-                } else d[0] = nm_draft_top(m, y, n0, 0);
+                } else d[0] = nm_draft_top(m, y, n0, 0, &gap);
                 const auto p1 = clk::now();
-                for (int k = 1; k < K; ++k) d[k] = nm_draft_top(m, d[k - 1], n0 + k, 1);
+                int Kd = 1;   // the drafts made (K unless the gap rule stopped the chain)
+                for (int k = 1; k < K; ++k) {
+                    if (gap_on && gap < gap_th) break;
+                    d[k] = nm_draft_top(m, d[k - 1], n0 + k, 1, &gap);
+                    Kd = k + 1;
+                }
+                K = Kd;
                 const auto c1 = clk::now();
                 tr_s = std::chrono::duration<double, std::milli>(c1 - p1).count();
                 int32_t vt[NM_MTP_K + 1];

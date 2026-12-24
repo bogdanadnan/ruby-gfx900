@@ -159,7 +159,7 @@ at that row.
 | 2b = N1 (nt columns in the decode kernels) | **done**: `pass_n(toks, nt)` / `pass_impl` with `nm_nt_`, the column counts inside `k_nm_gdp_mix`, `k_nm_ffn`, the attention / indexer / head kernels and `mv`, `sum_nt` / `sum_hc_nt`, graphs keyed on nt; `G9_NM_NT=0` falls back to the per-column pass | verify 4 columns **27.6 ms** (was 46.1), rows 5.3, commit 0.6 - 0.8; rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4, and the pass **deterministic** over 3000 repeats (`G9_FWDN_TEST=1 G9_FWDN_FLAKY=3000`); server: verify+rows **28.4 ms** (enq 21.8), **78.3 tok/s** decode against 70.0 - 70.4 with `--mtp 0` |
 | 3 = N4 | **done**: `mtp(hsrc, hrow, toks, n, pos0, want_logits, embd)` (the draft layer at nt = n on the verify's own layer path), `mtp_prime` a chunk of pairs, the server's consumed pairs (`pt[]`, `np`, `G9_MTP_PAIRS=0` the chained steps) | prompt priming a chunk: a 1696-token prompt **410 tok/s** prefill (was ~307 at 0.82 ms a token: the priming was 1.4 s of its 5.5 s); the draft **6.9 -> 6.6 - 7.4 ms** a cycle (pairs **2.5 ms** for 1-4 columns, the two chained `mtp_step`s **4.2 ms** — the pairs replace one 2.1 ms step, so the draft phase is a wash at K = 3); replies byte-identical to `--mtp 0`, **1.35 - 1.87** drafts accepted a cycle (unchanged) |
 | 3b = N4b/N4c | **done**: kv-only priming (the draft's KV rows alone: no attention, no MoE), the chunk's embeddings hoisted, the two ranks one host thread; `k_nm_attn_ntc<2>` (two columns a block share their key / value rows) | priming **0.6 -> 0.05 ms a prompt token**: a 1705-token prompt 409 -> **554 tok/s** prefill (1705 tokens 4.15 -> 3.08 s; priming off 2.99 s), a 5901-token prompt **572 tok/s**; verify at 5901 keys **30.6 ms** (enq 23.0) against 29.2 at 28 keys — the KV no longer grows the verify (it was 33.7 at 1900 keys before); replies byte-identical to `--mtp 0`; `G9_FWDN_TEST=1` PASS |
-| 4 = N5 tail | | |
+| 4 = N5 | **the gap rule in** (`G9_MTP_GAP=<logit lead>`, `--mtp 3` stops the chain while the last draft's top-1 leads its top-2); **the depth is the finding**: the verify's column costs ~6 ms and the marginal draft buys ~0.5 tokens, so **K = 1 wins** | short prompts (108 / 150 / 40 tokens): K=1 **79.4 / 82.0 / 79.8**, K=2 79.6 / 76.5 / 78.7, K=3 75.7 / 73.1 / 63.2 (plain decode 67.3 - 70.4); 1705-token prompt + 200 tokens: K=1 **62.9** against 54 - 57 at K=3; replies byte-identical at every depth |
 
 The server's cycle with 2b (K = 3, `G9_MTP_TRACE=1`, 5-board split): draft 6.9 ms (3 steps), verify + rows
 **28.5 ms** (the enqueue 21.8: the 4 columns 27.6-30), accept 0.0 (the top-K rows, 4.3 #8), commit 0.3 — **1.83
@@ -421,6 +421,30 @@ The accept rule stays ours (the sampler's own draw per row, `draw_row`/`sample_n
 the state holds. `--mtp D`, `G9_MTP_DEPTH`, `G9_MTP_TRACE` keep their meaning; add the gap rule (draft k + 1 only
 while draft k's top-1 leads its top-2 by >= G, Qwen4's AdaptiveStop / our head files' `ruby.mtp.gap`) if the
 accept-per-draft telemetry says it pays.
+
+**N5 as built** (`g9-server.cpp`):
+
+1. **The depth is the lever, not the draft's overhead.** Measured on the same build (5 boards, `--draft-vocab 32768`,
+   `G9_MTP_TRACE=1`): a verify *column* costs ~6 ms (enq 21.8 for 4 columns, the rows 5.2 fixed), a draft step
+   2.1 - 2.3 ms (its head 1.1 of that), and the marginal draft is accepted ~0.6 times. So K = 3 spends 2 x 6 + 2 x
+   2.2 ms on ~1.2 tokens:
+
+   | depth | short prompts (108 / 150 / 40 tokens) | 1705-token prompt + 200 tokens |
+   |---|---|---|
+   | `--mtp 0` (plain decode) | 67.3 - 70.4 | — |
+   | `--mtp 1` | **79.4 / 82.0 / 79.8** | **62.9** |
+   | `--mtp 2` | 79.6 / 76.5 / 78.7 | — |
+   | `--mtp 3` | 75.7 / 73.1 / 63.2 | 54 - 57 |
+
+   A cycle at K = 1: draft 2.6, verify + rows 18.9 (enq 13.8), commit 0.3 = 21.8 ms for 1.8 tokens.
+2. **The gap rule** (Qwen4's AdaptiveStop): `nm_draft_top` / `nm_draft_top_now` read the top-2 (`mtp_topk(2, ...)`:
+   `mtp_topk` already took K up to 64, so the margin is free) and the cycle stops the chain while the last draft's
+   top-1 leads its top-2 by less than `G9_MTP_GAP` (unset: off). `--mtp 3 G9_MTP_GAP=1e9` reproduces `--mtp 1`
+   exactly (61 / 82 / 23 cycles, 0.77 / 0.80 / 0.74 accepted, 79.0 / 82.2 / 79.5 tok/s, the same replies), which is
+   the check of the path.
+3. **Not the fix, measured**: the `mtp_ranks` spawns (4.3 #2) — running the two ranks' bodies on one thread
+   (as N4b did for `mtp`'s priming loop) left the chained steps at 4.3 - 5.4 ms for 2: the spawn is not the 2.1 ms,
+   the step is (head 1.1 ms + layer ~0.6 ms + the top-2 read back).
 
 ### N6. What goes away
 
