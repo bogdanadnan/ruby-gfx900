@@ -648,6 +648,21 @@ allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
     an attention layer on every side (e.g. `9,17,25,32` on 5 boards, or `7,13,19,25,31,36` on 6) has not been
     tried. Until then: 5 boards, `G9_SPLIT='0,1;2,3;4,5;6,7;8,9:8,16,24,32'`.
 
+11. **The verify's marginal column is 5.3 ms** (the cycle at `--mtp 1` is draft 2.5 + verify 18.5 + commit 0.1 =
+    21 ms for 1.8 tokens): ~2.8 ms of it is `k_nm_ffn` and ~1.1 `k_nm_gdp_mix` (N1's 4-column profile: ffn 14.50
+    against decode's 6.14, mixer 10.48 against 7.05). A column's *new* weights are 10 of 512 experts, ~40 MB or
+    0.1 ms of bandwidth, so this is the fused kernels' occupancy / barrier cost at nt columns, not traffic. Qwen4's
+    same step: 1 column 8.94 ms, 2 columns 10.32 (+1.4). **The biggest item left, ~20 % of the cycle.**
+12. **The verify's fixed 7.8 ms is decode's own cost** (mixer 7.05 + ffn 6.14 at nt = 1): the 28 MoE layers' 6 grid
+    barriers a layer and the 32 mixer layers' 3 are what N1 amortised but never removed.
+13. **The draft head's vocabulary** `--draft-vocab 32768` is ~1 ms of the 2.4 ms draft step (`mtp_topk` over the row
+    view of the output matrix). A sweep at 8192 / 16384 could give ~0.5 ms a cycle; it trades acceptance for time.
+14. **The trunk head at nt = 2**: `mv_q8` over 262 144 x 3072 (402 MB a card). Confirm the 2-column kernel reads the
+    weights once (`G9_V4_SPILL_LOG=1`): the old `mtp_rows` numbers showed ~2x the traffic at nt = 4.
+15. **The gap rule's default** (`G9_MTP_GAP`, unset = off): K = 1 wins on the three short prompts (K = 2: 79.6 /
+    76.5 / 78.7), but on repetitive text a second draft is accepted more often. A threshold sweep on a long reply
+    is what would make it a default.
+
 ## 6. Risks and gotchas
 
 - **Bit-identity is the point, and it is per kernel.** Qwen4's decode_batch comment says it plainly: the
