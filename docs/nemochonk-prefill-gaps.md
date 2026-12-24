@@ -15,14 +15,6 @@ token's logits from the 1-column head — `G9_KLD_PF_BENCH=1 g9-kld MODEL base -
 of the same prefill with `all_logits` (511 vocab rows a chunk) — that head is 1.2 s of the harness's wall on this rig
 (G12: six cards' 0.85 GB/s host link), not prefill work.
 
-> **KLD numbers below are pre-`abc1e5a`.** Every KLD in this document (and in `nemochonk-hybrid.md`) was measured
-> with the MoE read (`hc_moe_read` + `ffn_pre_exp_norm`, which feeds the router and `ffn_latent_down`) taken from the
-> streams *after* the mixer's write. llama.cpp takes it at the top of the layer, before the write (its `shortcut`), so
-> the engine scored a slightly different vector at every MoE layer and picked different experts. After `abc1e5a`:
-> KLD 0.000874 +/- 0.000191 / top 99.61 % on `nemochonk.kldbase` (was 0.0999) and 0.004066 +/- 0.000450 / top 98.43 %
-> on a 512-token prose chunk whose base PPL is 10.72 (was 0.5612 / 70.2 %; llama's own batched-vs-decode spread there
-> is 0.0078 / 95.3 %). The speeds are unaffected.
-
 | 511 tokens, chunk 512, 6-pair hybrid | start of this round | G0–G12 (commit 617e4e2) | + G15 (fp16 MXFP4 experts) | + G16 (own fp16 GEMM) |
 |---|---|---|---|---|
 | prefill, real path (1-column head) | ~2.6 s = ~195 tok/s | 863 ms = 592 tok/s | 792 ms = 645 tok/s | **727–745 ms = 686–702 tok/s** |
@@ -817,3 +809,106 @@ With top_k off the sampler needs the whole row, 1 MB a token: ~57 tok/s. Since `
 logit is at most `log(0.005) = -5.30` under the largest, the request reads the 64 largest logits from the card instead
 and takes the whole row only when all 64 sit inside that window (`G9_NO_TOPK=1` forces the row): **66 tok/s**, and
 three seeded replies came out byte-identical with the row path.
+
+## 8. Handoff: NemoChonk MTP, state and how to pick it up (2026-12-24)
+
+Where: rig `bogdanadnan@192.168.1.247`, repo `~/ruby-gfx900`, branch `feat/layersplit-nway`, tree clean at `9ab8158`.
+Model: `~/llm_models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf` (53.38 GB, 40 layers: 8
+attention, 32 GDP, 28 MoE, 512 experts top-10, embd 3072, vocab 262144) + MTP head
+`~/llm_models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (blk.40, 3.53 GB).
+
+**Use the 5-board split**: `G9_SPLIT='0,1;2,3;4,5;6,7;8,9:8,16,24,32'` (layers 8 a board, a pair a board, the head and
+the draft layer on 8+9). 10 dies carry ~5.4 GB of weights each; cards 2,3 and 8,9 keep 0.4-0.5 GB free at ctx 64K
+(`--mtp 3 --draft-vocab 32768`), so ~200K ctx is this cut's ceiling. Boards 10,11 are the slow dual-die board (see
+4.2 in `nemochonk-mtp-qwen4.md`): they are parked, and the 5-board split measured 44.0 tok/s against 42.8 on 6
+boards. The 6-board split still loads (`:8,14,20,26,32`); a *rebalanced* one dies with
+`HSA_STATUS_ERROR_MEMORY_FAULT` (its first side had no attention layer — 4.3 #10, lower priority by decision).
+
+### What is done (all verified on the rig)
+
+| commit | what |
+|---|---|
+| `0fddee9` | G20: the verify chunk defers the recurrent state, `commit(a)` replays its prefix (now dead code) |
+| `57e063c` | the verify chunk's side bodies graphed (G21), the pair sums measured (68 ms of the chunk's 105) |
+| `b0390f7` | **2a = N2**: the verify is the decode pass (`forward_n`), the state snapshot in VRAM, `ksav` rows written by the mixer (column off the step), `commit(a)` = restore + re-run its prefix, `logits_rows`, `h_n`/`logits_n`/`mtp_h_from_xf`, `nm_no_head_`, the server cycle |
+| `0946e0d` | **4.3 #8**: `logits_rows_topk` (device top-K a row), the server takes it for a top-K sampler |
+| `9ab8158` | docs only |
+| — | `G9_NM_PROF`'s event pool made per card (it could not run on a multi-card split before) |
+
+Tests that pass, and how: `G9_FWDN_TEST=1 g9-mtptest ...` — `forward_n`'s rows and the state after `commit(a)` are
+**byte-identical to decode** for a = 1..4 (0 of 1,048,576 floats, 0 of 31.6 M state bytes); a 200-token greedy reply
+with `--mtp 3` is **byte-identical** to `--mtp 0`'s (the chunk verify drifted past ~50 tokens before).
+
+### The numbers to beat (5-board split, ctx 65536, `--mtp 3 --draft-vocab 32768`)
+
+| | ms | tok/s |
+|---|---|---|
+| plain decode (`--mtp 0`) | 14.2 a token | **70.0 - 70.4** |
+| MTP cycle (K = 3, 1.65 drafts accepted → 2.65 tokens) | 52.8 total: draft 6.8, verify+rows 45.4 (the 4 columns 46 = 4 decodes), accept 0.0, commit 0.4 | **50.1** |
+
+So the MTP is a **loss** today: the cycle has to get to <= 37 ms to pay off, i.e. the 4 verify columns from 46 ms to
+<= 27 ms. Decode's own phase split (`G9_NM_PROF=1 --mtp 0`, graphs off, 16.4 ms a token): **mixer 7.05, ffn 6.14,
+read 2.57**, write 0.43, init 0.17, head 0.04.
+
+### What is left, in order (details in `docs/nemochonk-mtp-qwen4.md` §4-§5)
+
+1. **2b = N1: `nt` columns inside the decode kernels** — the only lever for the verify (46 -> ~15 ms, a cycle ~22 ms,
+   ~120 tok/s). Two kernels carry almost all of it:
+   - `k_nm_gdp_mix` (32 layers; 7.05 ms): every phase loops over the columns inside the same grid-barrier skeleton;
+     the recurrence keeps `m[NC]` in registers across the columns (the `k_nm_gdp_p2` shape, but with the *mixer's*
+     lane order so a column stays bit-identical); `ksav` rows per column; the commit's re-run becomes the same kernel
+     with `nt = a` reading from `ksav`.
+   - `k_nm_ffn` (28 layers; 6.14 ms): 8 phases, 6 grid barriers, per-block exchanges (`nm_xchg`, slots
+     `NMX_NB x NMX_CAP` x kind x seq&1). At nt the router, the latent and the expert item lists are per column and
+     the exchange needs a per-unit slot (sequence numbers reserved per unit, not 5 a layer).
+   - plumbing: buffers to `NM_MTP_K` rows (`sz[]` in the constructor + `nm_live_regs`), `mv`/`mv_wo_hc`/`mv_q8_pair`
+     at nt, `k_nm_read`/`k_nm_write`/`mv_q8`/`mv_q8_quad` already take nt, the attention (`k_nm_attn` grid
+     `(HQR_, nt)` + a separate KV-store launch so column c+1 sees column c's row), the indexer, and the pair sums:
+     `sum(r, x, N*nt)`: the fp16 crossing decision must stay per row (N), not per launch, or a column stops matching
+     decode (that is exactly what broke `G9_MTP_DEFER_TEST` for a = 1, 2 — 4.3 #9).
+   - graphs: `nm_graph_key` mixes nt, and `NmGraphs`' `bar_d`/`seq_d` must be per key (a pass alternates the head and
+     no-head graphs).
+2. **N4: the draft head over n pairs** — `mtp(pairs)`: the draft layer at n columns (today 6.8 ms a cycle for 3
+   steps), prompt priming a chunk at a time (419 -> ~2 ms a 512-token prompt), the consumed pairs from the trunk's
+   `h_n(i)`.
+3. **N5 tail + the flags**: the cycle's settle shape and the gap rule; 4.3 #2 (`mtp_ranks` spawns a thread 4 times a
+   cycle, ~3 ms); 4.3 #4 (the snapshot buffers are live again: 360 MB over 12 cards).
+4. **N6 removals**: the chunk-defer path (G20's `prefill(..., defer_state)`, `NmSlot::gsv`,
+   `k_nm_gdp_p2<..., WST=false>`, `commit`'s chunk branch, the G21 prefill graphs `pf_step_`/`nm_pf_graph_key`/
+   `pf_graph_side`, `G9_MTP_DEFER_TEST`), `mtp_rows`, `pf_head_`, `mtp_chunk_h`, `mtp_read_h`. `G9_MTP_DEFER_TEST`
+   only passes for a = 3, 4 (the test compares a P=4 chunk's commit with a plain a-token chunk; since G22 the pair
+   sums cross in fp16 only above 2048 floats a rank) — dead code, goes with N6.
+5. **4.3 #10**: a rebalanced split, after the MTP pays off.
+
+### Running it
+
+Model load is ~4.5-5.5 min (two GGUF files, 53 GB), so batch a change and its check; every `g9-mtptest` run pays it
+too. `g9-mtptest` always ends with `free(): invalid size` (pre-existing, after its work).
+
+```
+# the server (5 boards, MTP)
+cd ~/ruby-gfx900 && (G9_SPLIT='0,1;2,3;4,5;6,7;8,9:8,16,24,32' G9_MTP_TRACE=1 ./build/bin/g9-server \
+  ~/llm_models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --host 0.0.0.0 --port 8888 --ctx 65536 --mtp 3 --draft-vocab 32768 > /tmp/nm.log 2>&1 &)
+# a reply with timings (temperature 0 = greedy = the text that must equal --mtp 0's)
+curl -s localhost:8888/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"..."}],"temperature":0,"max_tokens":200}'   # timings.predicted_per_second
+# bash /tmp/mtp_cmp.sh NAME: three greedy replies into $PWD/NAME.jsonl
+# stop: pgrep -x g9-server | head -1 | xargs -r kill
+
+# the bit-identity check (4.5 min)
+G9_SPLIT='0,1;2,3;4,5;6,7;8,9:8,16,24,32' G9_FWDN_TEST=1 ./build/bin/g9-mtptest \
+  ~/llm_models/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  ~/llm_models/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf 1000,1001,1002,1003,1004,1005,1006,1007 --ctx 4096
+# the decode phase split
+G9_SPLIT=... G9_NM_PROF=1 ./build/bin/g9-server MODEL --ctx 4096 --mtp 0   # "nmprof after N tokens: ..." on stdout
+```
+
+Gotchas that cost time in this round: **(a)** a recorded graph freezes every host-side value its kernel arguments
+and nodes carry — the verify's per-column rows must be written by a kernel that reads the column off `g_nm_step`,
+not by a `hipMemcpyAsync` in the recorded body (that was the N1 bug: `commit(1)` matched, `commit(4)` was 29 M bytes
+off); **(b)** the state must be advanced by the same *kernels* as decode — `k_nm_gdp_p2`'s DPP sums are not
+`k_nm_gdp_mix`'s lane order, so the decode-path commit must not reuse it; **(c)** the fp16 pair-sum crossing is
+decided per `N * P`: at nt columns decide it per row `N`; **(d)** `pass`/`mtp_ranks` run rank 1 on a worker
+thread with its own thread-local live state, and `nm_live(si)` must be called in it before any slot buffer is
+touched.
