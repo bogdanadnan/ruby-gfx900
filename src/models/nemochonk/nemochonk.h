@@ -42,7 +42,6 @@ struct NmSlot {
     Weights w;
     std::vector<DevBuf> gv;                     // its GDP vectors: a layer's conv, alpha, beta, dt, a, norm (6 a layer)
     std::vector<DevBuf> kvk, kvv, ssm, convs;   // per layer of its side
-    std::vector<DevBuf> ssn, csn;               // the MTP verify's snapshot of ssm / convs (state_save_vram)
     // G20 (the MTP verify): the deferred state's inputs, one a GDP layer: the chunk's post-conv packed rows [P][D], the
     // raw rows [P][D] (the conv window), the decays [P][H] and the betas [P][SR*H]. commit(a) advances the state by
     // the accepted prefix's tokens from them, so the verify chunk writes no state and no rerun is needed
@@ -59,6 +58,7 @@ struct NmGraphs {
     DGraphs dg;
     unsigned bar_d = 0;     // k_nm_ffn / gdp_mix / wo_hc's barrier counter, a pass
     uint32_t seq_d = 0;     // this rank's all-reduce sequence, a pass
+    std::map<uint64_t, uint32_t> seq_dk;   // G21: the verify chunk's graphs: the sums its recording issued, a key
 };
 
 // a slot's live state (one a rank: rank 0's thread and rank 1's each have their own, so both enqueue at once)
@@ -147,6 +147,8 @@ public:
     // the accepted prefix of the last chunk (state_defer): the GDP state advances by a tokens, the conv window takes
     // their rows, n_past_ becomes the chunk's first position + a
     void commit(int a);
+    // G22 diagnosis: the pair sums' cycles (kernels, the spins' wait, the kernels' own)
+    void nm_sum_stats(unsigned long long * out) const;   // out[3]: kernels, wait cycles, kernel cycles (then zeroed)
     void logits_to_host(float * out) const;  // n_vocab floats, synchronous
     // the recurrent state of a sequence (the GDP layers' ssm and conv state, every card a region on its own stream):
     // the checkpoint of a prefix. The KV and the indexer keys are positional rows, restored by re-reading the prefix.
@@ -170,6 +172,9 @@ public:
     // the last prefill chunk's h rows (the trunk's head read over its streams), n rows: the MTP verify keeps them, so the
     // first draft step after a partial accept starts from the accepted row's h (hsrc 2 + i)
     void mtp_chunk_h(int n);
+    // row j of the last chunk's h rows as the next cycle's first draft input (ht_): a copy of the read rows, not a
+    // second mtp_read_h over the chunk's streams
+    void mtp_h_row(int j);
     // the trunk's logits for the last chunk's k rows (the MTP verify): k rows of n_vocab floats on the host (pinned). The
     // head runs as k-column matvecs (mv_q8): the same numbers as decode's, no dequantised copy of the vocabulary matrix
     const float * mtp_rows(int k);
@@ -181,8 +186,6 @@ public:
     void state_restore(const void * host);
     // the same in VRAM (a card's own rows, a device copy on its stream: ~0.1 ms against 8 ms through host memory). The MTP
     // verify's snapshot: ordered on the card's streams before the chunk's kernels and after the previous cycle's
-    void state_save_vram();
-    void state_restore_vram();
     // the draft head's vocabulary (NemochonkOptions::mtp_path): 0 the whole vocabulary, else only the first n ids are scored
     // (a row view of the output matrix, as Qwen4's mtp_vocab): the draft's head matvec is half of its step. mtp_topk is the
     // draft's top-K over the scored ids (the trunk's topk_to_host reads the trunk's logits)
@@ -283,6 +286,9 @@ private:
     std::vector<NmMtp> mtp_b_;
     bool mtp_on_ = false;
     bool pf_defer_ = false;                 // this chunk defers the recurrent state (commit(a) after it)
+    bool pf_step_ = false;                  // G21: the chunk's kernels read the position off g_nm_step (a recorded graph)
+    bool pf_graph_side(int P) const;        // this chunk's side body is a recorded graph (G21)
+    uint64_t nm_pf_graph_key(int si, int r, int P) const;
     int mtp_dpos_ = -1;
     int mtp_n_ = 0;                         // the draft's KV rows written (the prompt's positions)
     int pf_last_P_ = 0;                     // the last prefill chunk's tokens (its streams are in pf_[..].streams_)

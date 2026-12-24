@@ -155,7 +155,7 @@ at that row.
 |---|---|---|
 | 0 | done | `state_save_vram` (0.06 ms), `set_mtp_vocab` / `mtp_topk`, `pf_head_` |
 | 1 = N3 + the rerun removed | **done**: `prefill(..., state_defer)`, `NmSlot::gsv`, `k_nm_gdp_p2<...,WST=false>`, `k_nm_conv_p(..., wst)`, `k_nm_conv_commit`, `Nemochonk::commit(a)`, the server cycle | `commit` **0.3 ms** a cycle; decode **19.3 – 23.1 tok/s** (was 11.5 – 13.2); the state after a deferred 4-token chunk + `commit(a)` **byte-identical** to a plain chunk of a tokens for a = 1..4 (`g9-mtptest`, `G9_MTP_DEFER_TEST=1`) |
-| 2 = N1 + N2 | next | the verify's ~104 ms |
+| 2 = N1 + N2 | **in progress**: G21 (the verify chunk's side bodies as recorded graphs) is in; the multi-column decode kernels (N1) are not | graphs: record 1.4 – 6.4 ms a side, replay 0.0 – 0.1 ms of host; worth ~5 ms only — the chunk is **not** launch-bound: **the pair sums are 68 ms of its 105 ms** (see 4.1) |
 | 3 = N4 | | |
 | 4 = N5 tail | | |
 
@@ -305,7 +305,33 @@ Two things to fix while at it:
   the bytes. Qwen4's `rs_ksum(nt)` and `k_ts_sum` already take nt rows; ours must too, and the exchange sequence
   per layer must be per column-count (a graph key).
 
-### 4.1 Flags found on the way (each is a small item, to follow while the big ones are done)
+### 4.1 What the verify's time actually is (G22, measured)
+
+`G9_NM_NOSUM=1` (the chunk path's pair sums skipped) takes the verify chunk from **105 ms to 36 ms** at P=4, and
+P=1 96.8 -> 28.7, P=8 118.8 -> 48.3. So:
+
+| the verify chunk (P=4, bench) | ms |
+|---|---|
+| everything (plain) | 105 |
+| everything but the pair sums | 36 |
+| with the side bodies recorded as graphs (G21) | 98 (host enqueue 55 -> 0.1 a side) |
+| the sums' share, both ranks in lockstep (`G9_NM_PF_RANK=1`: 58.2 ms each) | ~68 |
+
+The chunk path all-reduces five vectors a layer over the pair's P2P plane (`sum` in `mv_pf` for `attn_output`,
+three in `run_moe_pf`: the router + latent-down partial, the latent up, and the MoE's 2E output): 224 KB a rank a
+layer at P=4, ~9 MB a chunk, 128 sum calls (22 / 21 / 21 / 21 / 18 / 25 a side, `G9_NM_PF_GRAPH=1` counts them).
+Crossing them as fp16 (G22: the threshold lowered from 65536 to 2048 floats) **changed nothing**, and the device
+counters (`g_nm_wsum`, block 0 of each sum: 58 us a kernel, 32 us of it the spin) do not add up to 68 ms either:
+the cost is in the exchange's own phases (the plane write / fence) or in blocks the counters do not cover. Next
+thing to measure there: the sum kernel's entry-to-exit time per block, and whether the *peer's* card (the
+laggard/leader) shows the wait.
+
+This reshapes the plan: the chunk path exchanges whole activations because its kernels are unfused (the sum of a
+matmul's column halves lands in a separate kernel); the decode path's `k_nm_ffn` exchanges only row-group partials
+(a few KB a layer) inside its fused kernel — and that is why decode is 11 ms with the same 40 layers. **N1 is not
+just the numerics fix, it is the sums fix.**
+
+### 4.2 Flags found on the way (each is a small item, to follow while the big ones are done)
 
 1. **`mtp_rows` re-reads the h rows.** `mtp_rows(k)` starts with `mtp_chunk_h(k)` -> `mtp_read_h(k)`: a `k_nm_read`
    over the chunk's streams (the same rows `head_pf` would have read). After the accept, `mtp_chunk_h(j + 1)` reads
@@ -321,8 +347,13 @@ Two things to fix while at it:
 4. **The snapshot buffers are now dead weight.** `T.ssn` / `T.csn` (30 MB a card, 360 MB over the 12 cards) are
    only used by `state_save_vram` / `state_restore_vram`, which the cycle no longer calls (checkpoints use
    `state_regions`). Allocate them only when asked (a bench), or drop the pair.
-5. **The trace's split misleads.** `prefill` is async: `G9_MTP_TRACE`'s "verify" is 59.5 ms of host enqueue and the
-   GPU time lands in "rows" (53 ms). Either sync before the rows' timing or report verify + rows as one number.
+5. **The trace's split misled** — fixed: `G9_MTP_TRACE` now prints `verify+rows` and the enqueue in brackets.
+6. **`G9_NM_PF_GRAPH` (trace) / `G9_NM_PF_RANK` (a chunk's ms a rank) / `nm_sum_stats`** (the sums' cycles: kernels,
+   wait, kernel windows) are in: the G21 / G22 diagnostics.
+7. **The verify chunk's graph covers the dense range only** (`pos + P <= idx_topk` = 2048): past it
+   `nm_idx_sel_pf`'s score/topk grids follow the position. The selection variant needs the decode's fixed-grid
+   `k_nm_idx_score1<true>` / `k_nm_idx_topk<true>` / `k_nm_attn_sel_ds/dm` per row with a step write a row (N2's
+   plan), or the N1 kernels which are column-major already.
 
 ## 6. Risks and gotchas
 

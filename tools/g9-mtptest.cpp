@@ -162,7 +162,7 @@ int main(int argc, char ** argv) {
             fflush(stdout);
             (void) hipHostFree(snap);
         }
-        for (int P : {1, 4}) {   // where a small chunk's time is: the host's enqueue, or the card's work
+        for (int P : {1, 4, 8}) {   // where a small chunk's time is: the host's enqueue, or the card's work
             std::vector<int32_t> w(P, 1000);
             m.reset(); m.prefill(w.data(), P, nullptr, false);
             G9_CK(hipStreamSynchronize(m.stream()));
@@ -178,20 +178,36 @@ int main(int argc, char ** argv) {
             }
             printf("bench enqueue P %d: host %.1f ms, whole %.1f ms\n", P, th / 3, tt / 3);
             fflush(stdout);
+            // the MTP verify's chunk as the server runs it: state_defer + commit(P) (G20/G21)
+            m.reset(); m.prefill(w.data(), P, nullptr, false, false, true); m.commit(P);
+            G9_CK(hipStreamSynchronize(m.stream()));
+            double vh = 0, vt = 0;
+            for (int i = 0; i < 5; ++i) {
+                m.reset();
+                const auto a0 = std::chrono::steady_clock::now();
+                m.prefill(w.data(), P, nullptr, false, false, true);
+                const auto a1 = std::chrono::steady_clock::now();
+                m.commit(P);
+                G9_CK(hipStreamSynchronize(m.stream()));
+                const auto a2 = std::chrono::steady_clock::now();
+                vh += ms(a0, a1); vt += ms(a0, a2);
+            }
+            printf("bench verify P %d (defer + commit): host %.1f ms, whole %.1f ms\n", P, vh / 5, vt / 5);
+            {   // G22: the sums' share (cycles at the card's wall clock)
+                unsigned long long st[3];
+                m.nm_sum_stats(st);
+                int khz = 0;
+                G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, 0));
+                const double us = 1e3 / (double) (khz > 0 ? khz : 100000);
+                printf("  sums: %llu kernels, wait %.1f ms, kernels %.1f ms (over 5 chunks)\n", st[0], st[1] * us / 1e3, st[2] * us / 1e3);
+            }
+            fflush(stdout);
         }
         {   // the snapshot in the engine's own VRAM, and the head skip / draft vocab of the cycle
             m.reset();
             m.prefill(toks.data(), 8, nullptr, false);
             G9_CK(hipStreamSynchronize(m.stream()));
             auto a0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < 20; ++i) m.state_save_vram();
-            G9_CK(hipStreamSynchronize(m.stream()));
-            const double tv = ms(a0, std::chrono::steady_clock::now()) / 20;
-            a0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < 20; ++i) m.state_restore_vram();
-            G9_CK(hipStreamSynchronize(m.stream()));
-            printf("bench state_save_vram %.2f ms, restore_vram %.2f ms\n", tv, ms(a0, std::chrono::steady_clock::now()) / 20);
-            fflush(stdout);
             std::vector<int32_t> w4(4, 1000);
             for (int hd : {1, 0}) {
                 m.reset(); m.prefill(w4.data(), 4, nullptr, false, hd != 0);

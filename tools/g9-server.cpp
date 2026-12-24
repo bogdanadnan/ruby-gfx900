@@ -2383,7 +2383,7 @@ public:
                 const auto c2 = clk::now();   // no snapshot: the chunk defers the recurrent state, commit(j + 1) advances it
                 m.prefill(vt, K + 1, nullptr, false, false, true);
                 const auto c3 = clk::now();
-                const float * rows = m.mtp_rows(K + 1);
+                const float * rows = m.mtp_rows(K + 1);   // its wait covers the chunk's GPU time (prefill is async)
                 const auto c4 = clk::now();
                 int j = 0;
                 int32_t bonus = -1;
@@ -2395,11 +2395,11 @@ public:
                 const auto c5 = clk::now();
                 // the accepted prefix: the GDP state advances by its j + 1 tokens (no snapshot, no rerun)
                 m.commit(j + 1);
-                if (j < K) m.mtp_chunk_h(j + 1);   // its last h (row j) is the next cycle's first draft input (mtp_rows left row K)
+                if (j < K) m.mtp_h_row(j);   // row j's h is the next cycle's first draft input (mtp_rows read the rows)
                 if (mtr) {
                     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d j %d: draft %.1f, verify %.1f, rows %.1f, accept %.1f, commit %.1f"
-                            " ms\n", cyc, n0, K, j, ms(c0, c1), ms(c2, c3), ms(c3, c4), ms(c4, c5), ms(c5, clk::now()));
+                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d j %d: draft %.1f, verify+rows %.1f (enq %.1f), accept %.1f, commit %.1f"
+                            " ms\n", cyc, n0, K, j, ms(c0, c1), ms(c2, c4), ms(c2, c3), ms(c4, c5), ms(c5, clk::now()));
                 }
                 cur_.resize((size_t) n0);
                 cur_.push_back(y);

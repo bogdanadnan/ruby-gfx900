@@ -70,16 +70,26 @@ rows its own steps write.
 | | |
 |---|---|
 | acceptance | 1.35 – 1.84 of 3 drafts a cycle |
-| g9-server decode | **19.3 – 23.1 tok/s with MTP** (commit path, draft vocab 32768), 67.4 – 67.7 tok/s without |
+| g9-server decode | **20.4 – 24.4 tok/s with MTP** (commit path, draft vocab 32768, verify chunk graphed), 67.4 – 67.7 tok/s without |
 | draft: 3 steps | 6.9 ms a cycle (2.3 ms a step in the server; the bench says 1.13 ms with the head) |
-| verify chunk (4 tokens) | ~104 ms (59.5 ms of it is the host's enqueue; the rest waits in `mtp_rows`) |
+| verify chunk (4 tokens) | ~105 ms, of which the **pair sums ~68 ms** (`G9_NM_NOSUM=1`: 36 ms; the launches, now graphed, ~5 ms) |
 | mtp_rows(4) | 8.4 ms; mtp_rows(1) 3.9 ms; mtp_rows(8) 15.6 ms |
 | commit(j + 1) | **0.3 ms** (was: state_restore + a ~60 – 93 ms rerun chunk) |
+
+The verify chunk's launches are recorded per (slot, rank, side, P) as graphs (G21: `pf_step_`, the three kernels
+that held a position on the host read `g_nm_step`, the replay advances the sums' sequence by the recorded delta):
+record 1.4 – 6.4 ms, replay 0.0 – 0.1 ms of host a side — worth ~5 ms of the chunk, because the chunk is not
+launch-bound after all. With `G9_NM_NOSUM=1` the chunk takes 36 ms of the 105: **the pair all-reduces are its
+cost** (128 sums a chunk, 5 a layer: `attn_output`, the MoE's router + latent, the latent up, the MoE out; each
+moves P x the activation vector — 224 KB a layer a rank — over the pair's uncached P2P plane). The two ranks are in
+lockstep (58.2 ms each, `G9_NM_PF_RANK=1`), the sums' own fp16 crossing changed nothing, and the per-sum device
+windows (block 0 of one card) read ~58 us... see docs/nemochonk-mtp-qwen4.md, section 4.1 for what is open.
 
 **MTP is still slower than plain decode on this rig and this model** (19 – 23 against 67), by the verify's chunk
 path now that the rerun is gone. The blockers, in order:
 
-1. The **small-chunk `prefill` path is launch-bound**: `G9_NM_NOMV=1` (every matvec skipped) still says
+0. **The pair sums** are the first blocker now (see below and section 4.1 of the plan doc): 68 ms of the 105 ms chunk.
+1. (measured before G21) the **small-chunk `prefill` path is launch-bound**: `G9_NM_NOMV=1` (every matvec skipped) still says
    P=1 83.5 ms, P=4 86.5 ms, P=8 90.1 ms, while `decode()`'s own non-matvec time is 5.7 ms a token. The chunk
    path issues ~37 kernels a layer (~1500 a chunk) with no recorded graph, ~56 µs a launch here; the decode path
    replays a captured graph (G14) per side. The matvec work itself is only 19 ms of the 105 ms a 4-token chunk
