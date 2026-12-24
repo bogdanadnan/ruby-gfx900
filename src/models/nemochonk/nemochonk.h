@@ -310,6 +310,7 @@ private:
     int nm_nt_ = 1;
     int nm_col_ = 0;
     int nm_vbase_ = -1;                     // forward_n's first position (commit(a) restores the state and re-runs from here)
+    bool nm_vsnap_ = false;                 // forward_n took the state snapshot (the one-column-a-pass fallback only)
     void gdp_mix_run(int il, const float * xa, float * qkv, int nt = 1, int xas = 0, int qkvs = 0);
     int mtp_dpos_ = -1;
     int mtp_n_ = 0;                         // the draft's KV rows written (the prompt's positions)

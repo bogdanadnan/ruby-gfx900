@@ -159,6 +159,7 @@ at that row.
 | 2b = N1 (nt columns in the decode kernels) | **done**: `pass_n(toks, nt)` / `pass_impl` with `nm_nt_`, the column counts inside `k_nm_gdp_mix`, `k_nm_ffn`, the attention / indexer / head kernels and `mv`, `sum_nt` / `sum_hc_nt`, graphs keyed on nt; `G9_NM_NT=0` falls back to the per-column pass | verify 4 columns **27.6 ms** (was 46.1), rows 5.3, commit 0.6 - 0.8; rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4, and the pass **deterministic** over 3000 repeats (`G9_FWDN_TEST=1 G9_FWDN_FLAKY=3000`); server: verify+rows **28.4 ms** (enq 21.8), **78.3 tok/s** decode against 70.0 - 70.4 with `--mtp 0` |
 | 3 = N4 | **done**: `mtp(hsrc, hrow, toks, n, pos0, want_logits, embd)` (the draft layer at nt = n on the verify's own layer path), `mtp_prime` a chunk of pairs, the server's consumed pairs (`pt[]`, `np`, `G9_MTP_PAIRS=0` the chained steps) | prompt priming a chunk: a 1696-token prompt **410 tok/s** prefill (was ~307 at 0.82 ms a token: the priming was 1.4 s of its 5.5 s); the draft **6.9 -> 6.6 - 7.4 ms** a cycle (pairs **2.5 ms** for 1-4 columns, the two chained `mtp_step`s **4.2 ms** — the pairs replace one 2.1 ms step, so the draft phase is a wash at K = 3); replies byte-identical to `--mtp 0`, **1.35 - 1.87** drafts accepted a cycle (unchanged) |
 | 3b = N4b/N4c | **done**: kv-only priming (the draft's KV rows alone: no attention, no MoE), the chunk's embeddings hoisted, the two ranks one host thread; `k_nm_attn_ntc<2>` (two columns a block share their key / value rows) | priming **0.6 -> 0.05 ms a prompt token**: a 1705-token prompt 409 -> **554 tok/s** prefill (1705 tokens 4.15 -> 3.08 s; priming off 2.99 s), a 5901-token prompt **572 tok/s**; verify at 5901 keys **30.6 ms** (enq 23.0) against 29.2 at 28 keys — the KV no longer grows the verify (it was 33.7 at 1900 keys before); replies byte-identical to `--mtp 0`; `G9_FWDN_TEST=1` PASS |
+| 6 = N6b | **done**: the verify leaves the recurrent state untouched (`k_nm_gdp_mix` `nostate`: the conv window in registers over the columns, the ssm store skipped); `commit(a)` writes the accepted prefix from the saved rows — **no snapshot, no restore**; the `ssn`/`csn` buffers are only made for the `G9_NM_NT=0` fallback | commit **0.1 ms** in the server (was 0.3 - 0.4), the columns 28.1 - 28.4 ms (was 28.6 - 28.9); decode **82.3 / 84.8 / 82.5** tok/s (was 79.4 / 81.9 / 80.0); 360 MB of snapshot VRAM freed; `G9_FWDN_TEST=1` PASS on both paths |
 | 5 = N6 | **done**: the chunk-defer path and its graph capture, `mtp_rows` / `mtp_chunk_h` / `mtp_h_row`, `pf_head_` and prefill's `head` / `defer_state` arguments | 303 lines out (3 files); bit-identity `G9_FWDN_TEST=1` PASS (0 of 1 048 576 rows, 0 of 31.6 M state bytes), the three replies byte-identical, decode 79.4 / 81.9 / 80.0 at `--mtp 1`, prefill 510 tok/s on a 1702-token prompt |
 | 4 = N5 | **the gap rule in** (`G9_MTP_GAP=<logit lead>`, `--mtp 3` stops the chain while the last draft's top-1 leads its top-2); **the depth is the finding**: the verify's column costs ~6 ms and the marginal draft buys ~0.5 tokens, so **K = 1 wins** | short prompts (108 / 150 / 40 tokens): K=1 **79.4 / 82.0 / 79.8**, K=2 79.6 / 76.5 / 78.7, K=3 75.7 / 73.1 / 63.2 (plain decode 67.3 - 70.4); 1705-token prompt + 200 tokens: K=1 **62.9** against 54 - 57 at K=3; replies byte-identical at every depth |
 
@@ -469,6 +470,20 @@ the matvec path there, that is fine for a prompt tail).
   `prefill_rank` (it only ever captured the verify chunk's side bodies, which no longer go through `prefill`).
 - Checked: all targets build; `G9_FWDN_TEST=1` PASS; the three greedy replies byte-identical to `--mtp 0`; decode
   79.4 / 81.9 / 80.0 at `--mtp 1`; a 1702-token prompt 510 tok/s prefill (kv-only priming intact).
+
+**N6b as built** (the state commit, Qwen4's shape):
+
+- `NmGdpArgs::nostate`: in the verify's pass (`nm_defer_ && nt > 1`) `k_nm_gdp_mix` keeps the state in the kernel — the
+  conv window in registers over the columns (stored only when `!nostate`) and the `ssm` rows written only when
+  `!nostate`. The columns' arithmetic is unchanged (the same float order): the rows and the state after `commit(a)`
+  are still bit-identical to decode (`G9_FWDN_TEST=1` PASS, a = 1..4, both the nt path and the `G9_NM_NT=0` fallback).
+- `forward_n` no longer snapshots and `commit(a)` no longer restores: the state the pass read is still there, so
+  `commit(a)` = the mixer over the `a` accepted columns from the saved `ksav` rows (xa + pre-conv qkv), one launch a
+  layer. The `ssn`/`csn` buffers (30 MB a card, 360 MB over the 12) are allocated lazily and only the
+  one-column-a-pass fallback takes the snapshot.
+- Worth: commit 0.3 - 0.4 -> **0.1 ms** a cycle in the server (0.6 - 0.8 -> 0.4 - 0.5 in the bench), the verify's
+  columns 28.6 - 28.9 -> 28.1 - 28.4 ms (the mixer no longer writes the state), decode **82.3 / 84.8 / 82.5** tok/s
+  (79.4 / 81.9 / 80.0), and the snapshot VRAM back.
 
 ## 5. Order of work, and what each step is worth
 

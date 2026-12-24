@@ -856,6 +856,7 @@ reply (3 prompts) with `--mtp 3` is **byte-identical** to `--mtp 0`'s.
 | N4 in the tree: the same cycle with the pairs | the draft **6.6 - 7.4** = `pairs(n)` 2.5 for n = 1..4 + 2 chained steps 4.2; verify+rows 29.2 | 76.5 / 73.5 / 63.9 (unchanged) |
 | + N4b/N4c (kv-only priming, 2 columns a block in the attention) | draft 7.0 - 7.5, verify+rows **30.6 at 5901 keys** (29.2 at 28 keys), commit 0.3 - 0.5; prompt 1705 tokens **3.08 s = 554 tok/s** (was 4.15), 5901 tokens **572 tok/s** | 75.7 / 73.1 / 63.2 short; **64.8** at 5900 keys |
 | + N5: **the depth** (`--mtp 1`): draft 2.6, verify+rows 18.9 (enq 13.8), commit 0.3 = 21.8 ms for 1.8 tokens | K = 1 **79.4 / 82.0 / 79.8** short, **62.9** at 1705 tokens (K = 3: 75.7 / 73.1 / 63.2 and 54 - 57) | **82.0** short, **62.9** long |
+| + N6b (the verify leaves the state alone, commit writes the accepted prefix) | commit **0.1** ms (was 0.3 - 0.4), verify+rows 18.5 (enq 13.5); the snapshot buffers gone | **82.3 / 84.8 / 82.5** short |
 
 The MTP now **beats plain decode** by ~10 %. What is left of the cycle is the draft (6.6 - 7.4 ms: the pairs are
 0.6 ms a column but the 2 extra drafts are still 2.1 ms `mtp_step`s, so **N4's pairs bought the prompt priming, not

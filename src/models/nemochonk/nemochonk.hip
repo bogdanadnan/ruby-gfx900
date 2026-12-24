@@ -3035,6 +3035,8 @@ struct NmGdpArgs {
     nm_q8_1 * gdp8;
     int E, H, H3, DL, VG, SR, D;
     int xas, qkvs, gas, gbs, ggs, gdps, gq8s, gates, kss;   // N1: per-column strides (floats; gq8s: q8_1 blocks)
+    int nostate;   // N6b: the verify's pass leaves the recurrent state (ssm, conv window) where it was: commit(a) writes
+                   // the accepted prefix's from the saved rows, so no snapshot and no rewind are needed
     float eps, dmin, scale;
     unsigned * bar; DInt target; int * err; unsigned long long lim;
 };
@@ -3051,19 +3053,24 @@ __global__ void __launch_bounds__(256) k_nm_gdp_mix(const NmGdpArgs A) {
     __shared__ float sh[8];
     const int b = blockIdx.x, G = gridDim.x, t = threadIdx.x, T = (int) blockDim.x;
     const int n_dr = A.H + A.SR * A.H;
-    for (int c = 0; c < NT; ++c) {
-        const float * xac = A.xa + (size_t) c * A.xas;
-        float * qc = A.qkv + (size_t) c * A.qkvs;
-        float * ks = A.ksv ? A.ksv + (size_t) (NT == 1 ? col0 : c) * (size_t) A.kss : nullptr;
-        if (ks) for (int i = b * T + t; i < A.E; i += G * T) ks[i] = xac[i];
-        for (int k = b * T + t; k < A.D; k += G * T) {   // conv
-            float * s = A.conv_st + (size_t) k * 3;
-            const float xc = qc[k];
-            if (ks) ks[A.E + k] = xc;
-            const float v = s[0] * A.conv_w[k * 4] + s[1] * A.conv_w[k * 4 + 1] + s[2] * A.conv_w[k * 4 + 2] + xc * A.conv_w[k * 4 + 3];
-            qc[k] = v / (1.0f + expf(-v));
-            s[0] = s[1]; s[1] = s[2]; s[2] = xc;
+    if (A.ksv)   // the columns' xa rows (the commit's inputs)
+        for (int c = 0; c < NT; ++c) {
+            const float * xac = A.xa + (size_t) c * A.xas;
+            float * ks = A.ksv + (size_t) (NT == 1 ? col0 : c) * (size_t) A.kss;
+            for (int i = b * T + t; i < A.E; i += G * T) ks[i] = xac[i];
         }
+    for (int k = b * T + t; k < A.D; k += G * T) {   // conv: the window in registers over the columns
+        float * s = A.conv_st + (size_t) k * 3;
+        float s0 = s[0], s1 = s[1], s2 = s[2];
+        for (int c = 0; c < NT; ++c) {
+            float * qc = A.qkv + (size_t) c * A.qkvs;
+            const float xc = qc[k];
+            if (A.ksv) A.ksv[(size_t) (NT == 1 ? col0 : c) * (size_t) A.kss + A.E + k] = xc;
+            const float v = s0 * A.conv_w[k * 4] + s1 * A.conv_w[k * 4 + 1] + s2 * A.conv_w[k * 4 + 2] + xc * A.conv_w[k * 4 + 3];
+            qc[k] = v / (1.0f + expf(-v));
+            s0 = s1; s1 = s2; s2 = xc;
+        }
+        if (!A.nostate) { s[0] = s0; s[1] = s1; s[2] = s2; }
     }
     if (b < n_dr) {   // alpha / beta rows on xa
         const float * wr = b < A.H ? A.W0 + (size_t) b * A.E : A.W1 + (size_t) (b - A.H) * A.E;
@@ -3147,8 +3154,10 @@ __global__ void __launch_bounds__(256) k_nm_gdp_mix(const NmGdpArgs A) {
             acc += __shfl_xor(acc, 1, 64); acc += __shfl_xor(acc, 2, 64);
             if (sub == 0) A.gdp[(size_t) c * A.gdps + h * 64 + j] = acc * A.scale;
         }
+        if (!A.nostate) {
 #pragma unroll
-        for (int i = 0; i < NC; ++i) row[i] = m[i];
+            for (int i = 0; i < NC; ++i) row[i] = m[i];
+        }
     }
     nm_grid_barrier(A.bar, tgt + 2u * (unsigned) G, A.err, A.lim);
     if (b < A.H) {   // y = out * silu(gate), the per-head rms * norm, and its q8_1
@@ -3609,14 +3618,9 @@ Nemochonk::Nemochonk(const GGUFFile & f, const NemochonkConfig & c, const Nemoch
             for (int si = 0; si < (int) slots_.size(); ++si) {
                 NmSlot & T = slots_[si];
                 T.ksav.resize(c_.n_layer);
-                T.ssn.resize(c_.n_layer); T.csn.resize(c_.n_layer);
                 G9_CK(hipSetDevice(T.dev));
                 for (int j = 0; j < c_.n_layer; ++j)
-                    if (c_.is_recr[j] && side_of_layer(j) == T.side) {
-                        T.ksav[j].alloc(ksf);
-                        if (T.ssm[j].p) T.ssn[j].alloc(T.ssm[j].n);
-                        if (T.convs[j].p) T.csn[j].alloc(T.convs[j].n);
-                    }
+                    if (c_.is_recr[j] && side_of_layer(j) == T.side) T.ksav[j].alloc(ksf);
             }
             G9_CK(hipSetDevice(slots_[0].dev));
         }
@@ -4057,6 +4061,7 @@ bool Nemochonk::run_gdp(int il) {
         // N1: the decode-path verify (nm_defer_): what commit(a) re-runs the columns from - the input xa and the
         // pre-conv qkv row - the mixer saves into ksav row c; the state advances here as decode's would
         if (nm_defer_ && S().ksav.size() > (size_t) il && S().ksav[il].p) A.ksv = S().ksav[il].as<float>();
+        A.nostate = (nm_defer_ && nt > 1) ? 1 : 0;   // N6b: the columns keep the state in the kernel; commit writes it
         A.bar = LV().bar_.as<unsigned>(); A.target = nm_off(bar_next_[cur_slot()] + (unsigned) G, bar_base_[cur_slot()]);
         A.err = (int *) LV().bar_.as<unsigned>() + 1; A.lim = nm_lim2(LV().dev_);
         bar_next_[cur_slot()] += 3u * (unsigned) G;
@@ -5127,9 +5132,10 @@ void Nemochonk::state_restore(const void * host) {
 // re-run over the accepted prefix from the rows the mixer saved (ksav)
 void Nemochonk::commit(int a) {
     if (a < 1 || a > pf_last_P_) throw std::runtime_error("nemochonk: commit " + std::to_string(a) + " of the last chunk's " + std::to_string(pf_last_P_));
-    if (nm_vbase_ >= 0) {   // N1: forward_n's verify. The columns advanced the state; come back to its start and re-run the
-                            // recurrent layers for the accepted prefix a, from what each column saved (its xa and qkv row)
-        state_restore_vram();
+    if (nm_vbase_ >= 0) {   // N1: forward_n's verify. The accepted prefix's recurrent layers are re-run from what each
+                            // column saved (its xa and pre-conv qkv row); the nt columns never wrote the state, the
+                            // fallback did and comes back to the snapshot
+        if (nm_vsnap_) state_restore_vram();
         const bool ctr = getenv("G9_NM_COMMIT_TRACE") != nullptr;
         mtp_ranks([&](int r) {
             for (int s = 0; s < nside_; ++s) {
@@ -5195,10 +5201,14 @@ void Nemochonk::forward_n(const int32_t * toks, int n) {
     const int base = n_past_;
     const bool od = nm_defer_, oh = nm_no_head_;
     if (!nm_tl_live) set_live(slot_of(home_side(), 0));
-    state_save_vram();   // the state the columns start from: commit(a) comes back here and re-runs the accepted prefix
     nm_vbase_ = base;
     nm_defer_ = true;
     const bool nt = n > 1 && nm_nt_possible(base, n);
+    // N6b: the nt columns keep the state in the kernel (nostate) -- commit(a) writes the accepted prefix's, so the pass
+    // leaves the state where it found it: no snapshot, no restore. The one-column-a-pass fallback (G9_NM_NT=0) does
+    // advance the state, so it keeps the snapshot.
+    nm_vsnap_ = !nt;
+    if (nm_vsnap_) state_save_vram();
     if (getenv("G9_NM_NT_DBG")) fprintf(stderr, "nm forward_n n %d base %d: %s\n", n, base, nt ? "nt columns" : "one column a pass");
     if (nt) {
         // N1: one pass, n columns: decode's own kernels with a column count (their rows and the state are decode's)
@@ -5354,7 +5364,17 @@ void Nemochonk::mtp_h_from_xf(int i) {
 void Nemochonk::state_save_vram() {
     for (int si = 0; si < (int) slots_.size(); ++si) {
         NmSlot & T = slots_[si];
-        if (T.ssn.empty()) continue;
+        if (T.ssn.empty()) {   // N6b: only the one-column-a-pass fallback snapshots (the nt columns leave the state alone)
+            nm_live(si);
+            T.ssn.resize(c_.n_layer); T.csn.resize(c_.n_layer);
+            bool any = false;
+            for (int j = 0; j < c_.n_layer; ++j)
+                if (c_.is_recr[j] && side_of_layer(j) == T.side) {
+                    if (T.ssm[j].p) { T.ssn[j].alloc(T.ssm[j].n); any = true; }
+                    if (T.convs[j].p) T.csn[j].alloc(T.convs[j].n);
+                }
+            if (!any) { T.ssn.clear(); T.csn.clear(); continue; }
+        }
         nm_live(si);
         const hipStream_t st = live_[si].st_;
         for (int il = 0; il < c_.n_layer; ++il) {
