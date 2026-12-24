@@ -231,6 +231,9 @@ chk("edit-with-diff", "-beta comes second" in o and "+gamma comes second" in o a
 o, rc = run("-p", 'CALL:edit_file:{"path": "notes.md", "old": "gamma", "new": "delta"}')
 with open(os.path.join(proj, "notes.md")) as fh: body = fh.read()
 chk("edit-denied-in-p", "↳ denied" in o and "gamma" in body, o)
+o, rc = run("-p", 'CALL:run_command:{"command":"touch denial-canary.txt"}')
+chk("run-denied-in-p", "denied" in o and not os.path.lexists(os.path.join(proj,"denial-canary.txt")),o)
+
 o, rc = run(stdin="/greet Bob\n/help\n/quit\n")
 chk("prompt-file", "echo: Say hi to Bob twice" in o and "greet someone" in o and "/shout" in o, o[-300:])
 o, rc = run(stdin="first question\n/quit\n")

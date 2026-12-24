@@ -20,6 +20,8 @@ bool dq8_v3(const V4Layout & L);   // superblock types: the V3 per-16 GEMM (int8
 // ldo (trans only): fp16 values between k rows (0: N), for matrices concatenated along N
 void dq_f16(const DevMat & W, int64_t mat, void * out, bool trans, hipStream_t s, int64_t ldo = 0);   // out: fp16
 void f32_to_f16(const float * x, void * y, int64_t n, hipStream_t s);
+// tiled fp16 matrix transpose: src [rows][cols] -> dst [cols][rows]
+void h_trans(const void * src, void * dst, int rows, int cols, hipStream_t s);
 // mv_mmq_items for K-quant experts in packed 16-bit arithmetic (mmqk_pk.inc): the same outputs bit for bit. Items of up to
 // mmqk_pk_cols(W) rows, a multiple of 8; 0: W is not for them (gfx900 only, G9_MMQK_PK=0: off)
 int mmqk_pk_cols(const DevMat & W);
@@ -38,8 +40,12 @@ public:
     // nw (<= 4) matrices of the same K on the same x: one GEMM over the concatenated weights; out[j] gets W[j]'s
     // [nt][N_j] (ld N_j). All types must be dq_supported.
     void run_multi(const DevMat * const * W, int nw, const float * x, int64_t ldx, float * const * out, int nt);
-    // W (the fp16 path's) on fp16 rows: out[nt][N] = x[nt][K] . W^T, both packed
-    void run_h(const DevMat & W, const void * x, void * out, int nt);
+    // W (the fp16 path's) on fp16 rows: out[nt][N] = x[nt][K] . W^T, both packed (x_trans: x is already [K][nt] for NT)
+    void run_h(const DevMat & W, const void * x, void * out, int nt, bool x_trans = false);
+    // nw (<= 4) matrices of the same K on packed fp16 rows x[nt][K] (or [K][nt] when x_trans): concatenated packed fp16 out[nt][sum N_j]
+    void run_multi_h(const DevMat * const * W, int nw, const void * x, void * out, int nt, bool x_trans = false);
+    // true if run_h/run_multi_h for (N, K, nt) will run rocBLAS NT (so callers can pre-transpose x)
+    static bool wants_nt_h(int64_t N, int64_t K, int nt);
     // W again as the previous run_multi (its fp16 weights are still in the slot): no dequant. False: use run()
     bool run_repeat(const DevMat & W, const float * x, int64_t ldx, float * out, int64_t ldo, int nt);
     size_t cache_bytes() const { return cache_bytes_; }   // G18: fp16 dense weights kept across chunks

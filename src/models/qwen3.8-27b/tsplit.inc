@@ -371,6 +371,10 @@ struct TsComm {
     void check() const {
         if (*(volatile int *) err) {
             fprintf(stderr, "g9: tensor split: an all-reduce waited 30 s for the other card (sum %d): the two ranks diverged\n", *err);
+            // what each rank's host thread has queued (the other thread may still run: a snapshot). Equal counts: a card is stuck or a
+            // buffer is wrong; unequal: one host thread stopped, or took another path
+            fprintf(stderr, "g9: queued by rank 0 / rank 1: sums and joins %u / %u, ffn %u / %u, long sums %u / %u; chunk starts %d / %d\n",
+                    seq[0], seq[1], seq2[0], seq2[1], seq3[0], seq3[1], pf_t[0], pf_t[1]);
             abort();
         }
     }
@@ -380,50 +384,99 @@ struct TsComm {
 // rank 1's host thread: one job at a time
 class TsWorker {
 public:
-    explicit TsWorker(int dev) : th_([this, dev] { loop(dev); }) {}
+    explicit TsWorker(int dev, bool bal = false) : bal_(bal), th_([this, dev] { loop(dev); }) {}
     ~TsWorker() {
         { std::lock_guard<std::mutex> l(m_); quit_ = true; posted_.fetch_add(1); }
         cv_.notify_one();
         th_.join();
     }
-    void post(std::function<void()> f) {
-        { std::lock_guard<std::mutex> l(m_); job_ = std::move(f); posted_.fetch_add(1); }
+    // returns the job's ticket (wait's argument)
+    uint64_t post(std::function<void()> f) {
+        uint64_t t;
+        { std::lock_guard<std::mutex> l(m_); job_ = std::move(f); t = posted_.fetch_add(1) + 1; }
         cv_.notify_one();
+        return t;
     }
-    // waits for the posted job; returns what it threw (null: nothing)
-    std::exception_ptr wait() {
-        while (done_.load(std::memory_order_acquire) != posted_.load()) std::this_thread::yield();
+    // waits for job t; returns what it threw (null: nothing). done_ is the ticket of the job that ended last: jobs run inside
+    // a job (serve) end before it, so done_ == t only once t itself ended
+    std::exception_ptr wait(uint64_t t) {
+        while (done_.load(std::memory_order_acquire) != t) relax();
         std::exception_ptr e = ex_;
         ex_ = nullptr;
         return e;
     }
+    // row split, a prefill between two chunks (Qwen35::pf_yield). Rank 1's job (its prefill) calls serve() there: it runs
+    // the jobs rank 0 posts meanwhile (rank 0's yield_fn: decode rounds, another prompt's read, each call fanned out as at
+    // the top level) until rank 0 calls release(); false: rank 0's yield threw (rank 1 then stops its read too). Rank 0
+    // first waits in arrive() until rank 1 is there (nothing of rank 1's chunk still runs on the host: rank 0's calls may
+    // use rank 1's stream and shared state, as when the worker is idle); false: job t (rank 1's prefill) ended instead.
+    bool serve() {
+        arrived_.store(true, std::memory_order_release);
+        for (;;) {
+            const auto t0 = std::chrono::steady_clock::now();
+            while (posted_.load() == seen_ && !rel_.load() && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2))
+                relax();
+            std::function<void()> f;
+            uint64_t t;
+            {
+                std::unique_lock<std::mutex> l(m_);
+                cv_.wait(l, [&] { return posted_.load() != seen_ || rel_.load(); });
+                if (posted_.load() == seen_) return rel_.exchange(0) == 1;   // rank 0 posts nothing after release
+                t = seen_ = posted_.load();
+                f = std::move(job_);
+            }
+            run(f, t);
+        }
+    }
+    bool arrive(uint64_t t) {
+        for (;;) {
+            if (arrived_.exchange(false, std::memory_order_acq_rel)) return true;
+            if (done_.load(std::memory_order_acquire) == t) return false;
+            relax();
+        }
+    }
+    void release(bool stop) {
+        { std::lock_guard<std::mutex> l(m_); rel_.store(stop ? 2 : 1); }
+        cv_.notify_one();
+    }
 private:
+    void relax() const {
+        if (bal_) { for (int i = 0; i < 16; ++i) __builtin_ia32_pause(); }
+        else std::this_thread::yield();
+    }
+    void run(std::function<void()> & f, uint64_t t) {
+        try { f(); } catch (...) { ex_ = std::current_exception(); }
+        done_.store(t, std::memory_order_release);
+    }
     void loop(int dev) {
         G9_CK(hipSetDevice(dev));
-        uint64_t seen = 0;
         for (;;) {
             // spin a little (decode posts every few ms), then sleep
             const auto t0 = std::chrono::steady_clock::now();
-            while (posted_.load() == seen && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2))
-                std::this_thread::yield();
+            while (posted_.load() == seen_ && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2))
+                relax();
             std::function<void()> f;
+            uint64_t t;
             {
                 std::unique_lock<std::mutex> l(m_);
-                cv_.wait(l, [&] { return posted_.load() != seen; });
-                seen = posted_.load();
+                cv_.wait(l, [&] { return posted_.load() != seen_; });
+                t = seen_ = posted_.load();
                 if (quit_) return;
                 f = std::move(job_);
             }
-            try { f(); } catch (...) { ex_ = std::current_exception(); }
-            done_.store(seen, std::memory_order_release);
+            run(f, t);
         }
     }
     std::mutex m_;
     std::condition_variable cv_;
     std::function<void()> job_;
     std::atomic<uint64_t> posted_{0}, done_{0};
+    uint64_t seen_ = 0;                  // the worker thread's: the last job it took (loop or serve)
+    std::atomic<bool> arrived_{false};   // serve: rank 1 is at the chunk boundary
+    std::atomic<int> rel_{0};            // release: 1 go on, 2 stop
     std::exception_ptr ex_;
     bool quit_ = false;
+    const bool bal_;
     std::thread th_;   // last: starts after the members above exist
 };
 
@@ -469,7 +522,7 @@ static TensorSlice rs_slice(const QwenConfig & c, const TensorInfo & t) {
     return s;
 }
 
-// what rank 0 owns
+// what rank 0 owns. Destroyed cleanly: stop worker, drain & destroy peer on card 1, drain card 0, then free comm
 struct TsGroup {
     // one TsComm per side of a layer split (a plain row / tensor split: one): the two ranks of a side are its dev[0], dev[1]
     std::vector<std::unique_ptr<TsComm>> comms;
@@ -477,18 +530,19 @@ struct TsGroup {
     std::unique_ptr<TsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> forward_n -> ..) stay local
     bool met = false;      // G9_SPLIT_CANCEL: rank 1 waits at a prefill chunk's start (its thread queues nothing; rank 0 may use its stream)
+    uint64_t job = 0;      // its ticket (TsWorker::post)
     explicit TsGroup(const std::vector<std::vector<int>> & sides, bool rs) {
         for (const auto & d : sides) comms.push_back(std::make_unique<TsComm>(d[0], d[1], rs));
     }
     TsGroup(int a, int b, bool rs) : TsGroup(std::vector<std::vector<int>>{{a, b}}, rs) {}
-};
-
-// the row split's config of a rank: half the attention and GDN heads (each with its own KV rows and state), the rest whole
-static QwenConfig rs_config(const QwenConfig & c0) {
-    QwenConfig c = c0;
-    for (int * v : {&c.n_head, &c.n_head_kv, &c.ssm_k_heads, &c.ssm_v_heads, &c.ssm_inner}) {
-        if (*v % 2) throw std::runtime_error("row split: an odd head count");
-        *v /= 2;
+    ~TsGroup() {   // the teardown order: the worker, then the peer with the remote cards current, both synced
+        worker.reset();
+        int prev = -1;
+        (void) hipGetDevice(&prev);
+        for (const auto & c : comms) if (c) { (void) hipSetDevice(c->dev[1]); (void) hipDeviceSynchronize(); }
+        peer.reset();
+        for (const auto & c : comms) if (c) { (void) hipSetDevice(c->dev[0]); (void) hipDeviceSynchronize(); }
+        if (prev >= 0 && prev != (comms.empty() ? 0 : comms[0]->dev[0])) (void) hipSetDevice(prev);
     }
-    return c;
-}
+};
+// rs_config() lives in src/core/tsplit_cut.h, shared with the fit check

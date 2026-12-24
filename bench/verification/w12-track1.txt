@@ -1,0 +1,51 @@
+Wave 12, track 1: cross-pollinate Muse Glimmer 1.5 gfx900 kernels to Qwen4-35B-A3B and Qwen3.8-27B
+Host: toaster, 2x AMD Instinct MI25 (gfx900, 16 GiB HBM2 each), ROCm 6.3.4 container (ruby-gfx900-build:latest), 2026-12-23 UTC.
+Base: c013e63 (gfx900-mi25). Every GPU run held /tmp/bench.lock, started < 50 C edge, watched by thermal guard (edge 75 / junction 85 / HBM 80 C), kernel log checked clean.
+Models: Qwen3.8-27B UD-Q6_K (G9_TSPLIT=0,1), Qwen4-35B-A3B UD-Q4_K_XL + 12-07 Q8_0 MTP head (G9_RSPLIT=0,1 G9_KV_HOST=1).
+
+=== 1. Grouped FP16 prefill GEMM (G9_GEMM_KCG=1 default on gfx900) ===
+Qwen3.8-27B, G9_TSPLIT=0,1, --pp 2048 --ctx 4096 (ABBA: KCG=0, 1, 1, 0; warm run 1):
+  G9_GEMM_KCG=0: 261.4 / 261.5 tok/s  (run 0: 251.1 / 257.5)
+  G9_GEMM_KCG=1: 314.9 / 315.1 tok/s  (run 0: 308.9 / 309.4; +20.5 % warm, +22 % run 0)
+  --pp 512 (single-pass): 153 -> 295 tok/s (+93 %)
+Correctness (--check-pf, 341 positions, s3.txt):
+  G9_GEMM_KCG=0: mean KLD 0.001620, max 0.206799, same top 98.8 % -> PASS
+  G9_GEMM_KCG=1: mean KLD 0.001424, max 0.160518, same top 98.5 % -> PASS
+
+=== 2. Forced rocBLAS Tensile solution (G9_GEMM_NN_SOL, opt-in for Qwen) ===
+run_multi() leaves Tensile solution selection off unless G9_GEMM_NN_SOL is set (run_multi_h() keeps 603980426 for Glimmer).
+Qwen4-35B-A3B, G9_RSPLIT=0,1 G9_KV_HOST=1, --pp 2048 --ctx 4096 (ABBA, warm runs 1-2):
+  default (off):              1964.3 / 1956.6 and 1947.8 / 1965.1 tok/s
+  G9_GEMM_NN_SOL=603980426:   1988.3 / 1984.8 and 1984.4 / 1976.3 tok/s (+1.2 %, opt-in)
+Correctness (Qwen4 --check-pf, 2023 positions, edit_src.py):
+  mean KLD 0.019769, max 1.011763, same top 96.0 % -> PASS
+
+=== 3. Packed FP16 matvecs (G9_MV_PK16, v_pk_fma_f16, auto-on with MTP) + k_dqt_v4 tiled dequant ===
+mv_gfx900.hip adds 0-spill packed FP16 multi-column matvecs for Q5_K/Q6_K/Q4_K/Q8_0 (pk16_on(bool mtp): auto-on when MTP is active, off when --mtp 0).
+gemm.hip adds k_dqt_v4<Q6_K, 105, 2> and k_dqt_v4<Q5_K, 44, 1> so v4-repacked matrices use tiled LDS dequant during prefill.
+
+Correctness:
+  g9-dqtest Q6_K (196 matrices): 0 mismatches, 0 trans, 0 int8, 0 failed -> PASS
+  g9-dqtest Q5_K (196 matrices): 0 mismatches, 0 trans, 0 int8, 0 failed -> PASS
+  Qwen3.8-27B --check-n (61 cols, f-p1.txt):
+    G9_MV_PK16=0: 0 of 61 columns differ (max |diff| 0) -> PASS (md5 8ec32108)
+    G9_MV_PK16=1: 0 of 61 columns differ (max |diff| 0) -> PASS (md5 8ec32108)
+  Qwen3.8-27B --check-pf (224 positions, s1.txt):
+    G9_MV_PK16=1 + untiled: mean KLD 0.000587, max 0.012038, same top 99.1 % -> PASS (md5 84a307c3)
+    G9_MV_PK16=1 + k_dqt_v4: mean KLD 0.000587, max 0.012038, same top 99.1 % -> PASS (md5 84a307c3, bit-identical)
+
+Qwen3.8-27B decode ABBA (G9_TSPLIT=0,1, --chat --no-think --temp 0 --ctx 4096):
+  --mtp 0 (200 tok, f-p1.txt):    PK16=0 22.9 / 23.4 tok/s  vs  PK16=1 20.9 / 21.2 tok/s (-8.8 % -> off when --mtp 0)
+  --mtp auto (300 tok, f-p1.txt): PK16=0 28.5 / 28.8 tok/s  vs  PK16=1 41.0 / 42.0 tok/s (+44.9 %, 1.95 vs 2.00 acc/cyc)
+  --mtp auto (300 tok, f-p2.txt): PK16=0 26.8 / 27.4 tok/s  vs  PK16=1 35.3 / 36.3 tok/s (+32.1 %, 1.38 vs 1.50 acc/cyc)
+  --mtp auto confirm (default):   PK16=0 28.7 tok/s         vs  default (auto) 41.9 tok/s (+46.0 %)
+
+Qwen3.8-27B prefill ABBA with k_dqt_v4 (eliminates the earlier 291 -> 235 untiled regression and beats PK16=0):
+  --pp 512  (warm runs 1-2): PK16=0 294.1 / 294.0 / 294.0 / 293.9  vs  PK16=1 299.7 / 300.6 / 299.2 / 299.8 tok/s (+2.0 %)
+  --pp 2048 (warm run 1):    PK16=0 317.5 / 317.6                  vs  PK16=1 323.8 / 323.8 tok/s (+2.0 %; +24 % over base)
+
+=== 4. FlashAttention-2 prefill (G9_PF_FA2=1, opt-in) ===
+Qwen3.8-27B, G9_TSPLIT=0,1, --pp 1024 --depth 7168 --ctx 16384 (ABBA, warm runs 1-2):
+  G9_PF_FA2=0: 294.6 / 294.5 and 294.4 / 294.8 tok/s (mean 294.6)
+  G9_PF_FA2=1: 305.6 / 305.4 and 305.0 / 305.1 tok/s (mean 305.3, +3.6 %)
+Kept opt-in (G9_PF_FA2=1) because short-context pp2048 showed no gain.

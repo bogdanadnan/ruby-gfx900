@@ -5,7 +5,8 @@
 #                                      --idle-exit 1800); it holds the GPU until quit or the idle timeout.
 #   lab.sh cmd "COMMAND" [TIMEOUT]     send one command and print its reply (waits for "## done", default 900 s)
 #   lab.sh co SRC.hip [OUT.co] [LIKE]  device code object of SRC with the engine's compile flags for LIKE (an engine
-#                                      source; default SRC itself when it is one, else src/kernels/mv.hip), nice 19.
+#                                      source; default SRC itself when it is one, else src/kernels/mv.hip — note mv.hip
+#                                      is dispatch-only, so pass a unit from src/kernels/mv/*.hip to time a matvec kernel), nice 19.
 #                                      Rebuilding an engine source unchanged gives the no-op swap (swapall OUT.co).
 #   lab.sh syms FILE.co [PATTERN]      the kernels a code object defines (mangled, then demangled)
 cd "$(dirname "$0")/.."

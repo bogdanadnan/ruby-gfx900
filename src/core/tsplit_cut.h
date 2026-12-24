@@ -2,6 +2,7 @@
 // each tensor it loads. Shared by the loader (Qwen35's constructor) and the fit check (fit.cpp), so the fit check sizes a
 // card with the same cut the loader makes.
 #pragma once
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include "config.h"
@@ -29,6 +30,16 @@ inline QwenConfig ts_config(const QwenConfig & c0) {
         if (c.expert_ff % 256 || c.shexp_ff % 256) throw std::runtime_error("tensor split: half expert width % 256");
     } else if (c.n_ff % 256) throw std::runtime_error("tensor split: half feed-forward width % 256");
     if (c.n_head < 1 || c.n_head_kv < 1) throw std::runtime_error("tensor split: no attention head left");
+    return c;
+}
+
+// the row split's config of a rank (G9_RSPLIT=a,b): half the attention and GDN heads (each with its own KV rows and state), the rest whole
+inline QwenConfig rs_config(const QwenConfig & c0) {
+    QwenConfig c = c0;
+    for (int * v : {&c.n_head, &c.n_head_kv, &c.ssm_k_heads, &c.ssm_v_heads, &c.ssm_inner}) {
+        if (*v % 2) throw std::runtime_error("row split: an odd head count");
+        *v /= 2;
+    }
     return c;
 }
 
@@ -71,7 +82,14 @@ inline GlimmerConfig glimmer_ts_config(const GlimmerConfig & c0) {
     return c;
 }
 
+// G9_GL_TS_LM (default 1): split output.weight 50/50 across both cards in G9_TSPLIT (halves lm_head time & frees 378 MB on card 0)
+inline bool glimmer_ts_lm_on() {
+    static const bool v = !(getenv("G9_GL_TS_LM") && atoi(getenv("G9_GL_TS_LM")) == 0);
+    return v;
+}
+
 inline TensorSlice glimmer_ts_slice(const GlimmerConfig & c, const TensorInfo & t) {
+    if (t.name == "output.weight" && glimmer_ts_lm_on() && c.n_vocab % 2 == 0) return {1, c.n_vocab};
     if (t.name.rfind("blk.", 0) != 0) return {};
     const size_t dot = t.name.find('.', 4);
     if (dot == std::string::npos) return {};
@@ -86,10 +104,11 @@ inline TensorSlice glimmer_ts_slice(const GlimmerConfig & c, const TensorInfo & 
 }
 
 // a tensor a Glimmer rank does not upload: the token embedding (host lookup; tied: also the lm head, rank 0 only) and, on
-// rank 1, the lm head. rank -1: one card
+// rank 1, the lm head (unless split across both ranks). rank -1: one card
 inline bool glimmer_skip(const TensorInfo & t, int rank, bool tied) {
     if (t.name == "token_embd.weight") return !tied || rank == 1;
-    return rank == 1 && t.name == "output.weight";
+    if (t.name == "output.weight") return rank == 1 && (!glimmer_ts_lm_on() || t.ne[1] % 2 != 0);
+    return false;
 }
 
 } // namespace g9

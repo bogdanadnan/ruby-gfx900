@@ -104,7 +104,6 @@ void Qwen35::q4_body_pf(int nt, const int pos4[4], int pbase) {
         if (c.is_recr[il]) layer_gdn_pf(il, nt);
         else {
             attn_mv9(il, nt, pbase);
-            if (idx_on_) qsa_index(il, nt, pbase);
             layer_attn(il, pos4, nt, pbase);
             m9_att_ = 0;
         }

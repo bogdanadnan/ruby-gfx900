@@ -2,14 +2,16 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/brand/banner-dark.svg">
-  <img alt="ruby-gfx900: Fast HIP LLM Inference for AMD Vega 10 (Instinct MI25 / WX 9100 / Vega 56 & 64)" src="assets/brand/banner-light.svg" width="100%">
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/banner-light.svg">
+  <img alt="ruby-gfx900: Fast HIP LLM Inference for AMD Vega 10 (MI25 · WX 9100 · Vega FE · Vega 56/64)" src="assets/brand/banner-light.svg" width="100%">
 </picture>
 
 <br/>
 
+[![Release: v0.12-wave12](https://img.shields.io/badge/release-v0.12--wave12-10b981.svg)](https://github.com/vega-bench/ruby-gfx900/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GPU: gfx900](https://img.shields.io/badge/GPU-MI25%20%2F%20WX%209100%20%2F%20Vega%2010-e11d48.svg)](#hardware-tested)
-[![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4%20Docker-6366f1.svg)](#quickstart-docker--rocm-634)
+[![ROCm 6.3.4](https://img.shields.io/badge/ROCm-6.3.4%20GHCR%20Docker-6366f1.svg)](#quickstart-prebuilt-docker--rocm-634)
 [![Verified: llama-benchy + Official SDKs](https://img.shields.io/badge/Verified-llama--benchy%20%2B%20Official%20SDKs-10b981.svg)](#independent-proof--verification)
 [![Hardware Fund](https://img.shields.io/badge/Next%20GPU%20Fund-Ko--fi-ff5e5b.svg)](https://ko-fi.com/vegabench)
 [![Discussions](https://img.shields.io/badge/Discussions-GPU%20Loans%20%26%20Help-38bdf8.svg)](https://github.com/vega-bench/ruby-gfx900/discussions)
@@ -17,11 +19,12 @@
 <p>
   <a href="#live-demo-10-real-time-dual-120-mi25">Live Demo</a> ·
   <a href="#benchmarks-dual-amd-mi25-32-gib-hbm2-250-w-unlock">Benchmarks</a> ·
+  <a href="#muse-glimmer-15-30b-dual-mi25-g9_tsplit--dflash-2">Muse Glimmer 1.5</a> ·
   <a href="#independent-proof--verification">Independent Proof</a> ·
-  <a href="#architecture--key-additions">Architecture</a> ·
-  <a href="#hardware-tested">Hardware Tested</a> ·
-  <a href="#quickstart-docker--rocm-634">Quickstart</a> ·
+  <a href="#what-runs-on-my-vega-10-card">Card Matrix</a> ·
+  <a href="#quickstart-prebuilt-docker--rocm-634">Quickstart</a> ·
   <a href="mi25-kit/">MI25 250 W Kit</a> ·
+  <a href="https://vega-bench.github.io/ruby-gfx900/">Engineering Write-Up</a> ·
   <a href="#support-the-next-architecture-hardware-ladder-goal">Hardware Fund</a>
 </p>
 
@@ -34,9 +37,12 @@
 
 ## At a Glance (Dual $120 AMD Instinct MI25 · 32 GiB HBM2 · 196K Context)
 
-| Cold Code Decode (`Qwen4-35B-A3B`) | Claude Code `Read → Write` Edits | Prefill (`pp4096` / `pp2048`) | Total GPU Cost & Memory |
+| Qwen4-35B-A3B Cold Code | Qwen4-35B-A3B Claude Code Edits | Muse Glimmer 1.5 30B (Dense + DFlash-2) | Total GPU Cost & Memory |
 | :---: | :---: | :---: | :---: |
-| **179–230 tok/s** greedy<br/>*(189–204 tok/s sampled `t=1`)* | **453–468 tok/s** (`AST+edits PASS`)<br/>*(up to **485 tok/s** on a 28K-token file)* | **~1,670–1,850 tok/s**<br/>*(honest client `e2e_ttft`)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s · 196K host-KV)* |
+| **179–230 tok/s** greedy *(+3.9% in Wave 10)*<br/>*(189–204 tok/s sampled `t=1`)* | **453–468 tok/s** (`AST+edits PASS`)<br/>*(up to **485 tok/s** on a 28K-token file)* | **111.8 tok/s** edits · **107.5 tok/s** tools<br/>*(**4.4×** `llama.cpp` Vulkan · `11.7 GiB` VRAM/card)* | **~$240–$300** for 2× MI25<br/>*(32 GiB HBM2 · 968 GB/s · 196K ctx)* |
+
+> [!TIP]
+> **New in `v0.12-wave12`:** Prebuilt **GHCR Docker image** (`ghcr.io/vega-bench/ruby-gfx900:latest`) & Linux `x86_64` tarball; **Muse Glimmer 1.5 30B** serving parity (SWA ring buffer, default-on HIP decode & DFlash-2 graphs **+2.5–3.5%**, server checkpoints/chat resume past SWA wrap, and **GPU ViT-G/14 vision 110–160× faster than CPU**); **Qwen3.8-27B** grouped FP16 prefill (**+22–24%** `pp2048` to `324 tok/s`), packed FP16 `v_pk_fma_f16` matvecs (**+32–46% MTP decode** to `41–42 tok/s`), and symmetric P2P; **Qwen4** multi-slot `G9_RSPLIT` up to **239 tok/s** (4 slots, bit-exact); **51-unit `mv.hip` build split** (cold kernel build **66 min → 7m 50s**); multi-card `g9-info --fit gpu`; and `mi25-kit` thermal watchdog + power-cap guardrails.
 
 ---
 
@@ -74,8 +80,35 @@ Model: **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 `Q8_0` MTP head (`--mtp auto`), `G
 
 * **Prefill (`g9-gen`):** `pp512` **`1,505`**, `pp2048` **`1,961`**, `pp4096` **`1,807`**, `pp8192` **`1,741 tok/s`**: 31%, 47%, 55% and 52% over Wave 8 in the same session. (Wave 8 re-ran at `1,166` for `pp4096`, below the `1,269` we published for it; against that figure the gain is 42%.) · **Model load:** `~22 s`
 * **Cold code depends on the prompt.** The `179–230` range is two greedy prompts: a 60-token server prompt (`178.8`) and the SDK verifier's (`230.1`). The 60-token prompt did not get faster (`182.5` at 32K in Wave 8, `176.1` now): FP16 prefill rounds differently, so it writes a different answer that drafts less well. Compared on identical text, decode is 7–13% faster.
-* **Tested on Qwen4-35B-A3B only.** The wider verify pass (`NMAX=24`) is shared with Qwen3.8-27B, which we have not re-run on Wave 9.
-* **VRAM usage @ 196K host-KV:** `14.2 GiB` / card
+* **Wave 10–12 Qwen4-35B-A3B deltas (`bench/verification/w10-integration.txt`, `w12-gates.txt`, `w12-track3.txt`):** symmetric P2P (`G9_RS_P2P=2`), 64-block GDN decode (`G9_RS_GDN_P4=1`), and spill-free prefill attention (`G9_PF_ATT=1`) take `g9-gen --mtp auto` from `196.8 → 204.4 tok/s` (**+3.9%**), `--mtp 0` from `109.9 → 113.1 tok/s` (**+2.9%**), and `pp8192` from `1,652 → 1,689 tok/s` (**+2.2%**). Multi-slot `G9_RSPLIT=0,1` scales bit-identically to solo replies up to **238–239 tok/s** aggregate (4 slots, host-KV, no drafts) and **220–228 tok/s** (4 slots, `q8_0` KV + MTP), with accurate per-card `rs_config` VRAM sizing (`15.6 GiB` actual vs `15.9 GiB` estimated for 4 slots + MTP + host-KV) and `G9_R11_PACK=1` prefill fixed.
+* **VRAM usage @ 196K host-KV (1 slot):** `14.2–15.1 GiB` / card
+
+### Muse Glimmer 1.5 30B (Dual MI25 · `G9_TSPLIT=0,1` + DFlash-2 · 196K Context)
+
+Full `gfx900` support for **Muse Glimmer 1.5 30B** (dense 52-layer QAT INT4 `Q4_K`, GQA 16:1, `[Local SWA=2048 + RoPE, Global NoPE]`, gated attention) with tensor-split across two cards, official **DFlash-2** speculative decoding, default-on HIP decode & draft graphs (`G9_GL_GRAPH=1`, `G9_DFL_GRAPH=1`), sliding-window KV ring + server checkpoints/chat resume past wrap, lossless `G9_LOOKUP_STRIP=1` lookup, and **GPU ViT-G/14 vision (`G9_VISION_GPU=1`)**:
+
+| Workload (`G9_TSPLIT=0,1`, 196K ctx) | Speed | Notes |
+| :--- | ---: | :--- |
+| `llama.cpp` Vulkan baseline (250 W) | **25.6 tok/s** | Dense 30B reference on same dual MI25s |
+| **Claude Code `Read → Write` edit** (`g9-server`) | **111.8 tok/s** | `14.92 tok/pass`, 98.4% DFlash-2 acceptance (**4.4× Vulkan**) |
+| **Anthropic `/v1/messages` tool call** (`g9-server`) | **107.5 tok/s** | `14.44 tok/pass` (**4.2× Vulkan**) |
+| **Cold decode w/ HIP graphs** (`g9-gen`, ABBA) | **41.1 / 54.8 tok/s** | Plain (`+2.5%`, `40.1 → 41.1`) / DFlash-2 (`+3.5%`, `52.8 → 54.7`, bit-exact) |
+| **Prefill (`pp2402` across SWA wrap)** | **421.1 tok/s** | `G9_GEMM_F16=1`, KLD `0.000448` (`48/48` top-1 match vs decode) |
+| **GPU ViT-G/14 vision** (`G9_VISION_GPU=1`) | **0.35–3.2 s** | **110–160× faster than CPU** (`256²: 0.35 vs 41 s`, `896²: 3.2 vs 521 s`, cos `≥ 0.9994`) |
+
+*Parity gates (`bench/verification/w12-track2.txt`): `G9_GL_W4=1 --check-n` **0/16 diffs**, `dgraph_check` **0/90,828** (decode) and **0/30,396** (DFlash-2) differing args, plain vs DFlash-2 & graphs ON vs OFF **100% bit-identical**, `test_glimmer_chat` **179/179**, `test_glimmer_api` **13/13**, `test_dflash2` **142/142**, `g9-api-test` **107/107**.*
+
+### Qwen3.8-27B Dense (Dual MI25 · `G9_TSPLIT=0,1` · Wave 12)
+
+Wave 12 cross-pollinates Glimmer's `gfx900` kernels directly to dense **Qwen3.8-27B (`UD-Q6_K`)** (`bench/verification/w12-track1.txt`, `w12-track3.txt`):
+
+| Optimization (Dual MI25, `G9_TSPLIT=0,1`) | Before | Wave 12 | Gain & Gate |
+| :--- | ---: | ---: | :--- |
+| **MTP decode (`--mtp auto`, packed FP16 `G9_MV_PK16`)** | `28.5 / 26.8 tok/s` | **41.0–42.0 / 35.3–36.3 tok/s** | **+32% to +46% ABBA** (auto-on w/ MTP; `--check-n` 0/61 diffs) |
+| **Prefill `pp2048` (`G9_GEMM_KCG=1` + `k_dqt_v4`)** | `251–261 tok/s` | **315–324 tok/s** | **+22% to +24% ABBA** (`--check-pf` KLD `0.000587`, 99.1% top-1) |
+| **Prefill `pp512` (`G9_GEMM_KCG=1` + `k_dqt_v4`)** | `153 tok/s` | **295–300 tok/s** | **+93% to +96%** (`g9-dqtest` Q5_K/Q6_K 196/196 PASS) |
+| **Long-context `pp1024 @ 7K` (`G9_PF_FA2=1`, opt-in)** | `294.6 tok/s` | **305.3 tok/s** | **+3.6% ABBA** (opt-in FlashAttention-2 prefill) |
+| **Plain decode (`G9_RS_P2P=2` symmetric default)** | `5.79 s` / 128 tok | **5.71 s** / 128 tok | **+1.4% ABBA**, bit-identical (`G9_27B_GRAPH=1` opt-in, 0 diffs) |
 
 <details>
 <summary><b>View Real-World Workload Profile &amp; ~$600 Dual-MI25 Reference Build Card</b></summary>
@@ -226,18 +259,20 @@ Read the full methodology, thermal/power breakdown, and `llama-benchy` `e2e_ttft
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
-  <img alt="ruby-gfx900 architecture: load, dual-MI25 gfx900 kernels, OpenAI & Anthropic serving" src="docs/architecture-light.svg" width="100%">
+  <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
+  <img alt="ruby-gfx900 architecture (Wave 12): load, dual-MI25 gfx900 kernels, OpenAI & Anthropic serving" src="docs/architecture-light.svg" width="100%">
 </picture>
 
 ### Key Additions Over Upstream `ruby-gfx906`
 
-1. **`gfx900` (Vega 10) Backend (Waves 1–9):**
+1. **`gfx900` (Vega 10) Backend (Waves 1–12):**
    * Inline GCN assembly `sdot4` emulation (`34e0158`) + `--fp-contract=off` correctness fixes
    * Rolled K-quant / `k_ffn` / `k_hcfn` / `k_q4_hcf` loops + `g9_code_pf` self-prefetch & `g9_lsync` (`d21dd8a`, `4b20eea`) keeping hot kernels under the 32 KiB I-cache with 0 VGPR spills
    * Wave 8 multi-column kernels (`mv_gfx900.hip`, `k_hcw<1..4>`, `rs::k_ffm`, `mmqk_pk.inc`): single-read 1–16 column `Q8_0`/`BF16` matvecs & wide `Q6_K` `lm_head` (`~3,900 → 1,141 µs`), fused side-by-side mixers, exact packed 16-bit MoE decode (`v_pk_mad_u16`/`v_sad_u16`) & prefill (`pp4096` `+25.3%` to `1,269 tok/s`), plus row-split MTP drafting (`61c940a`, `d8bc267`, `66d616a`, `b51577b`)
    * Dual-GPU `rsplit` column-cut exchanges (`G9_RS_FFN_COL`, `G9_RS_KO`) + split `k_hcfn` columns across both cards (`G9_HC_CS=5`)
-   * Wave 9 prefill (`0ba9018`, `c8f8ecd`, `0e6b139`): FP16 rocBLAS GEMMs, FP16 cross-card sums, and a token-parallel shared expert and mixer
-   * Wave 9 decode (`9957d7c`, `ae049c8`, `75d4592`, `143172f`): FFN and mixer kernels cut to keep all 64 CUs busy, batched host-KV attention, and decode passes captured as HIP graphs on each card (`G9_Q4_GRAPH`, on by default; worth 1–2%, see [`docs/dev/decode-graphs.md`](docs/dev/decode-graphs.md))
+   * Wave 9 prefill & decode (`0ba9018`..`143172f`): FP16 rocBLAS GEMMs, FP16 cross-card sums, 64-CU FFN/mixer kernels, batched host-KV attention, and per-card HIP decode graphs (`G9_Q4_GRAPH`, see [`docs/dev/decode-graphs.md`](docs/dev/decode-graphs.md))
+   * **Wave 10–11:** Symmetric P2P all-reduce (`G9_RS_P2P=2`), 64-block GDN decode (`G9_RS_GDN_P4=1`), spill-free prefill attention (`G9_PF_ATT=1`), and upstream `ruby-gfx906` v2.2.1 sync
+   * **Muse Glimmer 1.5 & Wave 12:** Packed FP16 `v_pk_fma_f16` matvecs (`k_gl_w4_f16` for Glimmer, `G9_MV_PK16` + `k_dqt_v4` for Qwen3.8-27B MTP `+32–46%`), grouped FP16 prefill GEMM (`G9_GEMM_KCG=1`, `+22%` 27B `pp2048`), opt-in FlashAttention-2 prefill (`G9_PF_FA2=1`), Glimmer SWA ring + default-on HIP decode/draft graphs (`G9_GL_GRAPH=1`, `G9_DFL_GRAPH=1`) + server checkpoints/chat resume + **GPU ViT-G/14 vision** (`G9_VISION_GPU=1`), **51-unit `mv.hip` build split** (`66 min → 7m 50s`), multi-card `g9-info --fit gpu`, and `mi25-kit/mi25-thermal.sh` watchdog & power-cap tooling
 2. **Coding-Agent Acceleration (`G9_LOOKUP_RUN`, `G9_LOOKUP_STRIP`, `NMAX=24`):**
    * `G9_LOOKUP_RUN` (`c565200`): long prompt-lookup matches verify directly without invoking the MTP draft head
    * `G9_LOOKUP_STRIP` (`9aff9be`, on by default): maintains a lossless line-number-stripped shadow of prompt tokens so Claude Code's line-numbered `Read` tool outputs (`  42→  ...`) match verbatim during `Write`/`Edit` tool calls (`~1.1 ms` overhead at 2.5K tokens / `~8.7 ms` at 28K tokens)
@@ -248,25 +283,104 @@ Read the full methodology, thermal/power breakdown, and `llama-benchy` `e2e_ttft
 
 ---
 
+## What Runs on My Vega 10 Card?
+
+You do **not** need a dual-MI25 250 W unlock rig to use `ruby-gfx900`. Any Linux machine with the stock `amdgpu` kernel driver and a `gfx900` GPU can pull the prebuilt container and start serving:
+
+| Hardware (`gfx900`) | Recommended Models & Quants | Key Flags |
+| :--- | :--- | :--- |
+| **1× 8 GiB** *(RX Vega 56 / 64)* | `Qwen3.5 4B` / `9B`, small `IQ2`/`Q4` quants, `Qwen3-Embedding` / `Reranker` | Single card (`KV=q8_0`); run `g9-info MODEL.gguf --fit gpu` to check exact max context |
+| **1× 16 GiB** *(MI25 stock 170 W, WX 9100, Vega FE)* | `Qwen3.8-27B` (`UD-IQ3_XXS`, `~38K` ctx w/ `KV=q8_0`), `Qwen3.5 9B` (multi-slot), `Flint 40B` (exp.), `Clef-2` | Single card, no 250 W unlock or ReBAR required (`KV=q8_0`, `G9_CKPT_VRAM=0` if tight) |
+| **2× 16 GiB** *(2× MI25 / WX 9100, 32 GiB HBM2)* | `Qwen4-35B-A3B` (`UD-Q4_K_XL`, 196K ctx) · `Muse Glimmer 1.5 30B` (`Q4_K` + DFlash-2, 196K ctx) · `Qwen3.8-27B` (`UD-Q6_K`) · `Inkling 2 Mini` | `G9_RSPLIT=0,1 G9_KV_HOST=1` (Qwen4) or `G9_TSPLIT=0,1` (Glimmer/27B); check with `G9_RSPLIT=0,1 g9-info MODEL.gguf --fit gpu`; on OCuLink/x4 add `G9_RS_P2P=0` |
+
 ## Hardware Tested
 
 | GPU (`gfx900` / Vega 10) | VRAM / Bandwidth | Status | Notes |
 | :--- | :--- | :--- | :--- |
-| **2× AMD Instinct MI25** *(flashed WX 9100)* | 32 GiB HBM2 (968 GB/s) | **Verified (Primary)** | 250 W unlock + `vega10_avfs_keep` + 16 GiB ReBAR ([`mi25-kit/`](mi25-kit/)) |
-| **AMD Radeon Pro WX 9100** | 16 GiB HBM2 (484 GB/s) | **Compatible** | Same Vega 10 XT silicon (`1002:6861`); 16 GiB fits `Qwen3.8-27B` or dual-card `Qwen4-35B` |
-| **AMD Radeon Vega Frontier Edition** | 16 GiB HBM2 (484 GB/s) | **Expected compatible** | Same `gfx900` ISA (64 CUs); community reports welcome in [Discussions](https://github.com/vega-bench/ruby-gfx900/discussions) |
-| **AMD Radeon RX Vega 56 / 64** | 8 GiB HBM2 (410–484 GB/s) | **Expected compatible** | Same `gfx900` ISA; fits smaller quants or multi-card splits; reports welcome in [Discussions](https://github.com/vega-bench/ruby-gfx900/discussions) |
+| **2× AMD Instinct MI25** *(flashed WX 9100)* | 32 GiB HBM2 (968 GB/s) | **Verified (Primary)** | 250 W unlock + `vega10_avfs_keep` + 16 GiB ReBAR ([`mi25-kit/`](mi25-kit/)); also verified at 95 W cap in [Discussion #2](https://github.com/vega-bench/ruby-gfx900/discussions/2) |
+| **AMD Radeon Pro WX 9100** | 16 GiB HBM2 (484 GB/s) | **Verified** | Same Vega 10 XT silicon (`1002:6861`); verified in dual-card OCuLink and single-card setups |
+| **AMD Radeon Vega Frontier Edition** | 16 GiB HBM2 (484 GB/s) | **Expected compatible** | Same `gfx900` ISA (64 CUs) — [submit a Hardware Report](https://github.com/vega-bench/ruby-gfx900/discussions/new?category=show-and-tell) |
+| **AMD Radeon RX Vega 56 / 64** | 8 GiB HBM2 (410–484 GB/s) | **Expected compatible** | Same `gfx900` ISA — [submit a Hardware Report](https://github.com/vega-bench/ruby-gfx900/discussions/new?category=show-and-tell) |
 
 ---
 
-## Quickstart (Docker + ROCm 6.3.4)
+## Quickstart (Prebuilt Docker · ROCm 6.3.4)
 
 > [!WARNING]
 > **MI25 Thermal & Power Notice:** Stock WX 9100 VBIOS caps power at 170 W, and writing a custom `pp_table` normally disables Vega 10 AVFS (~140 mV penalty). MI25 cards also use **passive datacenter heatsinks**—do not exceed 75–90 W without dedicated ducted airflow. See [`mi25-kit/`](mi25-kit/) for the 56-line `vega10_avfs_keep` kernel module, 250 W unlock script, 16 GiB ReBAR fix, and fan/thermal guardrails.
 
-### 1. Build inside ROCm 6.3.4 container
+### 1. Run the Prebuilt GHCR Image (Recommended — No Compile Needed)
 
-The stock `rocm/dev-ubuntu-24.04:6.3.4-complete` image has no `cmake`/`ninja`, so build a small image on top of it first ([`mi25-kit/Dockerfile.build`](mi25-kit/Dockerfile.build)). Pick the GPU target with `-DGPU_TARGETS=gfx900` (`CMakeLists.txt` defaults to `gfx906`); verify CMake prints `g9: HIP target gfx900`.
+The host only needs Linux with the `amdgpu` kernel driver (no host ROCm install required):
+
+```bash
+docker pull ghcr.io/vega-bench/ruby-gfx900:latest
+```
+
+**Dual 16 GiB MI25 / WX 9100 — Qwen4-35B-A3B (196K host-KV, Claude Code ready):**
+
+```bash
+docker run --rm -it --ipc=host --ulimit memlock=-1 \
+  --device=/dev/kfd --device=/dev/dri \
+  --group-add video --group-add "$(getent group render | cut -d: -f3)" \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 \
+  -v /path/to/models:/models:ro \
+  -e G9_RSPLIT=0,1 -e G9_KV_HOST=1 -e CTX=196608 -e MTP=auto \
+  -e MODEL=Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  -e ARGS="--mtp-file /models/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf" \
+  ghcr.io/vega-bench/ruby-gfx900:latest
+```
+
+**Dual 16 GiB MI25 / WX 9100 — Muse Glimmer 1.5 30B (`G9_TSPLIT=0,1` + DFlash-2):**
+
+```bash
+docker run --rm -it --ipc=host --ulimit memlock=-1 \
+  --device=/dev/kfd --device=/dev/dri \
+  --group-add video --group-add "$(getent group render | cut -d: -f3)" \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 \
+  -v /path/to/models:/models:ro \
+  -e G9_TSPLIT=0,1 -e CTX=196608 \
+  -e MODEL=Muse-Glimmer-1.5-30B-Q4_K.gguf \
+  -e ARGS="--dflash /models/Muse-Glimmer-1.5-DFlash-2.gguf" \
+  ghcr.io/vega-bench/ruby-gfx900:latest
+```
+
+**Single 16 GiB card (MI25 / WX 9100 / Vega FE — Qwen3.8-27B):**
+
+```bash
+docker run --rm -it --ipc=host --ulimit memlock=-1 \
+  --device=/dev/kfd --device=/dev/dri \
+  --group-add video --group-add "$(getent group render | cut -d: -f3)" \
+  --security-opt seccomp=unconfined \
+  -p 127.0.0.1:8080:8080 \
+  -v /path/to/models:/models:ro \
+  -e KV=q8_0 -e CTX=32768 -e MTP=auto \
+  -e MODEL=Qwen3.8-27B-UD-IQ3_XXS.gguf \
+  ghcr.io/vega-bench/ruby-gfx900:latest
+```
+
+Prebuilt Linux `x86_64` ROCm 6.3.4 binary tarballs (`g9-server`, `g9-gen`, `g9-info`, `g9-kld`, `tune/`) are also attached to every [GitHub Release](https://github.com/vega-bench/ruby-gfx900/releases/latest).
+
+### 2. Point Claude Code at It
+
+```bash
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
+ANTHROPIC_API_KEY=local \
+claude --model qwen4-35b-a3b
+```
+
+<details>
+<summary><b>3. Optional: Build From Source (~8 min Cold Kernel Build on 4 Cores · ROCm 6.3.4 Container)</b></summary>
+
+With Wave 12's 51-unit `src/kernels/mv/*.hip` split, a cold `g9core` compile drops from ~66 min to **~8 min** on a 4-core/8-thread CPU (`ninja -j8`, `ccache` incremental rebuilds in seconds):
+
+```bash
+docker build -t ruby-gfx900 .
+```
+
+Or compile in a mounted checkout for native CPU tuning (`-march=native`):
 
 ```bash
 docker build -t ruby-gfx900-build -f mi25-kit/Dockerfile.build mi25-kit
@@ -284,30 +398,9 @@ docker run --rm -it \
            && ./build/bin/g9-api-test'
 ```
 
-*Note: The first build takes ~40 minutes because `src/kernels/mv.hip` is a single large translation unit compiling on one core.*
+*Or launch a local checkout via Docker using [`mi25-kit/run-ruby-docker.sh`](mi25-kit/run-ruby-docker.sh).*
 
-### 2. Run `g9-server` (Dual MI25, 196K Host-KV Context, Claude Code Ready)
-
-```bash
-G9_RSPLIT=0,1 \
-G9_KV_HOST=1 \
-./build/bin/g9-server \
-  --host 127.0.0.1 --port 8080 \
-  --ctx 196608 \
-  --mtp auto \
-  --mtp-file /path/to/mtp-Qwen4-35B-A3B-1207-Q8_0.gguf \
-  /path/to/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
-```
-
-Or launch via Docker using [`mi25-kit/run-ruby-docker.sh`](mi25-kit/run-ruby-docker.sh).
-
-### 3. Point Claude Code at It
-
-```bash
-ANTHROPIC_BASE_URL=http://127.0.0.1:8080 \
-ANTHROPIC_API_KEY=local \
-claude --model qwen4-35b-a3b
-```
+</details>
 
 ---
 
@@ -315,8 +408,8 @@ claude --model qwen4-35b-a3b
 
 | Guide | What's Inside |
 | :--- | :--- |
-| [**Technical Write-Up**](docs/writeup.md) | Full engineering story: Dell 5820 ReBAR unlock, the 140 mV AVFS trap, and Waves 1 → 9 |
-| [**Independent Verification Report**](docs/verification.md) | Full `llama-benchy`, official `openai` & `anthropic` SDK results, raw logs, and reproduction guide |
+| [**Technical Write-Up**](https://vega-bench.github.io/ruby-gfx900/) ([Markdown](docs/writeup.md)) | Full engineering story: Dell 5820 ReBAR unlock, the 140 mV AVFS trap, and Waves 1 → 12 |
+| [**Independent Verification Report**](https://vega-bench.github.io/ruby-gfx900/verification.html) ([Markdown](docs/verification.md)) | Full `llama-benchy`, official `openai` & `anthropic` SDK results, raw logs, and reproduction guide |
 | [**MI25 250 W Unlock Kit**](mi25-kit/README.md) | `vega10_avfs_keep` DKMS module, `mi25-pptable-250w.sh`, 16 GiB ReBAR, and Docker launch script |
 | [**Architecture**](docs/architecture.md) · [**Server API**](docs/api.md) | Engine layout + OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, and Ollama endpoints |
 | [**MTP Head**](docs/mtp-head.md) · [**Long Context (QSA + Host KV)**](docs/qwen4-long-context.md) | Separate 12-07 MTP head setup + how `G9_KV_HOST=1` scales to 196K–250K context |
@@ -344,5 +437,5 @@ If this saved you from buying a $2,000+ GPU—or if you want these exact kernels
 
 ## License & Credits
 
-* Engine: **MIT License** — Copyright (c) 2026 G0ldd1, with `gfx900` port and Wave 1–9 additions by **vega-bench**.
+* Engine: **MIT License** — Copyright (c) 2026 G0ldd1, with `gfx900` port and Wave 1–12 additions by **vega-bench**.
 * `vega10_avfs_keep` kernel module (in companion kit): **GPL-2.0**.

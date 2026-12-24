@@ -206,7 +206,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
         float pv[ks], pi[ks];
 #pragma unroll
         for (int q = 0; q < ks; ++q) pv[q] = q0[q * ps + tid];
-        const bool in = tid < Q4_HC;
+        const bool in = tid < Q4_HC && (NT != 2 || b == 0);
         if (in) {
 #pragma unroll
             for (int q = 0; q < ks; ++q) pi[q] = q0[q * ps + Q4_RK + tid];
@@ -215,7 +215,7 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
 #pragma unroll
         for (int q = 0; q < ks; ++q) a += pv[q];
         const float v = a * (1.0f / (float) Q4_HC);
-        q8_1_store_f(v / (1.0f + expf(-v)), yl8 + t * (Q4_RK / 32), tid);
+        q8_1_store_f(v / (1.0f + expf(-v)), (NT == 2 ? (block_q8_1 *)yg : yl8) + t * (Q4_RK / 32), tid);
         if (in) {
             float e = 0.0f;
 #pragma unroll
@@ -223,10 +223,20 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
             inj_new[t * Q4_HC + tid] = e * (1.0f / (float) Q4_HC);
         }
     };
-    if (b >= 60 - NT) lo(59 - b);
-    hcfn_bar();
-    if (!up) return;
-    for (int k = tid; k < NT * NY; k += 256) yg[k] = ((const int *) yl8)[k];
+    if constexpr (NT == 2) {
+        // The second grid barrier already published every down partial.
+        // Rebuild the two rank vectors in each consuming block's LDS,
+        // trading L2 reads for one grid barrier and the global Q8 staging.
+        // Only block zero writes the next layer's injection weights.
+        if (!up) return;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) lo(t);
+    } else {
+        if (b >= 60 - NT) lo(59 - b);
+        hcfn_bar();
+        if (!up) return;
+        for (int k = tid; k < NT * NY; k += 256) yg[k] = ((const int *) yl8)[k];
+    }
     float sc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) sc[t] = scb[t * Q4_HC + wave];
@@ -267,7 +277,8 @@ template <int NT> __global__ void __launch_bounds__(256) k_hcfn(const uint8_t * 
     if constexpr (NT <= 8) {
         if (!X.on) return;
         const int o = (xsq & 1) * (1 << 17) + HC_OFF + b * HC_CAP;
-        if (b == 0 && tid < NT * Q4_HC) X.mine[o + NT * 64 + tid] = __float_as_int(inj_new[tid]);   // written before the last barrier
+        if constexpr (NT == 2) if (b == 0) __threadfence_block();   // NT == 2 skips the 3rd grid barrier after b == 0 wrote inj_new
+        if (b == 0 && tid < NT * Q4_HC) X.mine[o + NT * 64 + tid] = __float_as_int(inj_new[tid]);   // written before the last barrier (or fenced above for NT == 2)
         __threadfence_system(); __syncthreads();
         if (tid == 0) {
             __hip_atomic_store(X.fm + (b * 2 + (xsq & 1)) * HC_FS, xsq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);

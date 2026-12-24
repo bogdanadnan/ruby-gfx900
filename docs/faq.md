@@ -14,6 +14,8 @@ Something broken? See [troubleshooting](troubleshooting.md) first.
 
 ## Which model file should I download?
 
+For several agents on a 16 GB card, see [Qwen3.5 9B and 4B](../models/qwen3.5/README.md). Both passed eight-worker tests with a 16 GiB software limit.
+
 | Card | Model | File |
 |---|---|---|
 | 32 GB | **Qwen4-35B-A3B** | UD-Q4_K_XL, both parts (36 GB on disk: 24.5 GB goes on the GPU, the 11.5 GB of per-layer embeddings stay in system RAM) from [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): 161 tok/s decode with MTP, 2.7x llama.cpp |
@@ -31,19 +33,18 @@ Something broken? See [troubleshooting](troubleshooting.md) first.
 
 ## Does it work on my GPU?
 
-Only on gfx906: Instinct MI50 and MI60, Radeon VII, Radeon Pro VII. Ruby's GPU code is written for this one chip,
-so other AMD GPUs (RDNA, CDNA 2/3, gfx908 and newer) and NVIDIA GPUs won't run it. For those, use llama.cpp.
+`ruby-gfx900` is built for **AMD Vega 10 (`gfx900`)**: Instinct MI25, Radeon Pro WX 9100, Radeon Vega Frontier Edition, and RX Vega 56 / 64. For `gfx906` (Instinct MI50 / MI60 / Radeon VII), use upstream [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906). Other AMD GPUs (RDNA, CDNA 1/2/3) and NVIDIA GPUs are not supported yet — use `llama.cpp`.
 
-Ruby is developed and tested on an Instinct MI50 32 GB. The MI60, Radeon VII and Radeon Pro VII have the same chip,
-but haven't been tested. Results from those cards are welcome in
-[Discussions](https://github.com/G0ldd1/ruby-gfx906/discussions).
+Results from WX 9100, Vega FE, and RX Vega 56 / 64 are welcome in
+[Discussions (Hardware Report)](https://github.com/vega-bench/ruby-gfx900/discussions/new?category=show-and-tell).
 
 ## Can I use two or more GPUs?
 
-Two, yes. The layer split (`-e G9_SPLIT=1,0`) puts the first layers on one card and the rest on the other; replies are
-the same as on one card, long prompts and several chats at once get faster, and it is the mode for two 16 GB cards.
-The tensor split (`-e G9_TSPLIT=0,1`) is an opt-in for Qwen3.8-27B that makes a single chat faster; it is not available
-for Qwen4 in 2.0. See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
+Two, yes. Check exact per-card fit first with `g9-info MODEL.gguf --fit gpu` and your split env vars:
+- **Row split (`-e G9_RSPLIT=0,1 -e G9_KV_HOST=1`):** recommended for **Qwen4-35B-A3B** on dual 16 GiB MI25 / WX 9100 (both cards work on every token, up to 196K+ host-KV context and 4 slots).
+- **Tensor split (`-e G9_TSPLIT=0,1`):** recommended for **Muse Glimmer 1.5 30B** (+ DFlash-2) and **Qwen3.8-27B** on dual 16 GiB cards.
+- **Layer split (`-e G9_SPLIT=1,0`):** puts the first layers on one card and the rest on the other; replies are byte-identical to one card.
+See [multi-gpu.md](multi-gpu.md). More than two cards: not yet.
 
 ## Can it offload to system RAM?
 
@@ -71,10 +72,7 @@ soon.
 
 ## Docker or native?
 
-Docker, unless you already have a ROCm with gfx906 support. Official ROCm has dropped gfx906; the Docker image
-brings a community ROCm 7.14 build that still has it, so the host only needs the `amdgpu` driver.
-[docs/quickstart.md](quickstart.md) has the steps. A prebuilt image is on GHCR
-(`docker pull ghcr.io/g0ldd1/ruby-gfx906:latest`); building it yourself tunes the CPU side for your own CPU.
+Docker, unless you already have ROCm 6.3.4 installed natively. Official ROCm 6.4+ dropped gfx900; the prebuilt GHCR Docker image (`docker pull ghcr.io/vega-bench/ruby-gfx900:latest`) bundles ROCm 6.3.4, so the host only needs the stock Linux `amdgpu` kernel driver. Building from source tunes the CPU side for your own CPU and takes ~8 min for the kernels on 4 cores thanks to Wave 12's 51-unit `mv.hip` split.
 
 Ruby is developed on Linux. Windows and WSL are untested.
 
@@ -118,5 +116,4 @@ llama.cpp, and 127 tok/s without, 2.1x; prefill is 1807 tok/s, 1.6x. Ruby loads 
 before it ships, so the output should match llama.cpp's closely. The speed-ups are in
 [bench/README.md](../bench/README.md).
 
-Use llama.cpp for other models, other GPUs, several GPUs or CPU offload. Use Ruby for Qwen4-35B-A3B, Qwen3.8-27B or
-Inkling 2 Mini on one gfx906 card.
+Use llama.cpp for other models, other GPUs or CPU offload. Use `ruby-gfx900` for Qwen4-35B-A3B, Muse Glimmer 1.5 30B, Qwen3.8-27B, or Inkling 2 Mini on single or dual AMD Vega 10 (`gfx900`) cards.

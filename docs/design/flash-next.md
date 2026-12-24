@@ -65,7 +65,7 @@ Target: one complete model (decode, prefill, server slots) on 2x MI50 32 GB, sca
 2. **Router for 512 experts / top 10.** config.cpp:68 caps it at 256, and `k_moe_route2` runs 256 threads.
 3. **QSA kernels for GQA 12.** qwen4_qsa.inc:417 hard-codes 8.
 4. **Fused MoE decode (qwen4_dec.inc) for more types:** IQ3_S / IQ4_NL / Q8_0 for the IQ4_XS file; IQ2_S / IQ3_XXS / Q2_0 for the IQ3_XXS file.
-5. **MMQ for IQ4_NL, IQ2_S and Q2_0** (`mv_mmq_cols`, mv.hip:685). Without it they fall back to the items matvec.
+5. **MMQ for IQ4_NL, IQ2_S and Q2_0** (`mv_mmq_cols` in `src/kernels/mv_mmq.inc` / `src/kernels/mv/mv_mmq_*.hip`). Without it they fall back to the items matvec.
 6. **Dense Q6_K** (IQ3_XXS file only) runs on generic kernels.
 7. **External shared MTP head.**
 8. **Expert tiers** (section 4) and the **planner** (section 5): a new subsystem.

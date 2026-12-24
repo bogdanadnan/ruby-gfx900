@@ -1,0 +1,10 @@
+// Fast v4 matvecs: IQ2_XXS, dense
+#include "mv_fast.inc"
+
+namespace g9 {
+G9_INST_FAST(GGML_TYPE_IQ2_XXS, 1)
+G9_INST_FAST(GGML_TYPE_IQ2_XXS, 2)
+G9_INST_FAST(GGML_TYPE_IQ2_XXS, 3)
+G9_INST_FAST(GGML_TYPE_IQ2_XXS, 4)
+G9_INST_FAST(GGML_TYPE_IQ2_XXS, 8)
+} // namespace g9

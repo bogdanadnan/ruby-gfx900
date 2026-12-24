@@ -8,9 +8,12 @@
 // BF16: k_mv_f's fma chains, 8 waves a row group. Several matrices on the same input run in one launch (the attention layers' q,
 // k, v and the QSA indexer's two projections: 5 launches, four of them of 2 to 4 row groups on a card of 64 units).
 #include "mv_gfx900.h"
+#include <hip/hip_fp16.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace g9 {
@@ -518,6 +521,351 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
 #define C(T) case T: if (parts == 1) k_mv9<T, 1><<<g, 512, 0, s>>>(A); else k_mv9<T, 2><<<g, 256, 0, s>>>(A); return;
         C(1) C(2) C(3) C(4) C(5) C(6) C(7) C(8) C(9) C(10) C(11) C(12) C(13) C(14) C(15) C(16) C(17) C(18) C(19) C(20) C(21) C(22) C(23) C(24)
 #undef C
+    }
+}
+
+// ---- packed fp16 K-quant matvecs (mv_gfx900.h: pk16) ---------------------------------------------------------------------
+// After Muse Glimmer's k_gl_w4_f16 (gl_w4.hip), with Q5_K and Q6_K, and a row group's K spread over 1, 2 or 4 blocks of 4 waves.
+// One lane is one row, a wave takes every (4 parts)th ggml block of 256 weights, the activations come in scalar registers as pairs
+// of halves (x[4c + o], x[4c + o + 2]): the order the bytes of a weight dword fall into two packed halves.
+// A block is 4 steps of 64 weights (2 sub-blocks of 32); a step's weights are asked for one step ahead.
+constexpr int PK_S = 4, PK_REC = 16, PK_PART_RG = 192;   // waves a block; dwords a record (32 activations of a column); row groups of a split launch
+template <ggml_type T> struct PkT;
+template <> struct PkT<GGML_TYPE_Q4_K> { static constexpr int W = 36, G = 1; };
+template <> struct PkT<GGML_TYPE_Q5_K> { static constexpr int W = 44, G = 1; };
+template <> struct PkT<GGML_TYPE_Q6_K> { static constexpr int W = 105, G = 2; };
+
+struct PkJob { const uint8_t * W; float * out; int64_t os; int N; };
+struct PkA { PkJob j[PK16_JOBS]; int rg0[PK16_JOBS + 1]; int nblk, nt, parts; size_t rgb; const uint32_t * y; int * fl; float * part; };
+
+__global__ void __launch_bounds__(256) k_pk_y(const float * __restrict__ x, int64_t xs, uint32_t * __restrict__ y, int K, int nt, int ntl) {
+    const int i = blockIdx.x * 256 + threadIdx.x, t = blockIdx.y;   // 4 activations a thread
+    if (i >= K / 4) return;
+    uint32_t * const o = y + ((size_t) (i / 8) * ntl + t) * PK_REC + 2 * (i % 8);
+    if (t < nt) {
+        const float4 v = ((const float4 *) (x + t * xs))[i];
+        *(uint2 *) o = make_uint2(__builtin_bit_cast(uint32_t, __floats2half2_rn(v.x, v.z)), __builtin_bit_cast(uint32_t, __floats2half2_rn(v.y, v.w)));
+    } else *(uint2 *) o = make_uint2(0u, 0u);
+}
+
+// ROW -> v4: superblock words, bytes unchanged
+__global__ void __launch_bounds__(256) k_pk_relayout(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, size_t row_bytes, size_t rg_bytes, int W, int nsb) {
+    const int64_t row = (int64_t) blockIdx.x * 64 + (threadIdx.x & 63);
+    const int Q = W / 4, ln = threadIdx.x & 63;
+    for (int i = threadIdx.x >> 6; i < nsb * W; i += 4) {
+        const int sb = i / W, w = i % W;
+        const uint32_t v = ((const uint32_t *) (src + (size_t) row * row_bytes))[i];
+        uint8_t * const b = dst + (size_t) blockIdx.x * rg_bytes + (size_t) sb * W * 256;
+        *(uint32_t *) (w < 4 * Q ? b + (size_t) (w / 4) * 1024 + ln * 16 + (w % 4) * 4 : b + (size_t) Q * 1024 + (size_t) (w - 4 * Q) * 256 + ln * 4) = v;
+    }
+}
+
+// h += w[i] . y[i] over 16 pairs of halves
+static __device__ __forceinline__ void pk_dot(const uint32_t (&w)[16], const u32x16 & y, uint32_t & h) {
+#ifdef __HIP_DEVICE_COMPILE__
+#define G9_P "v_pk_fma_f16 %0, %1, %9, %0\n\tv_pk_fma_f16 %0, %2, %10, %0\n\tv_pk_fma_f16 %0, %3, %11, %0\n\tv_pk_fma_f16 %0, %4, %12, %0\n\t" \
+             "v_pk_fma_f16 %0, %5, %13, %0\n\tv_pk_fma_f16 %0, %6, %14, %0\n\tv_pk_fma_f16 %0, %7, %15, %0\n\tv_pk_fma_f16 %0, %8, %16, %0"
+#define G9_PO(o) "v"(w[o]), "v"(w[o + 1]), "v"(w[o + 2]), "v"(w[o + 3]), "v"(w[o + 4]), "v"(w[o + 5]), "v"(w[o + 6]), "v"(w[o + 7]), \
+                 "s"(y[o]), "s"(y[o + 1]), "s"(y[o + 2]), "s"(y[o + 3]), "s"(y[o + 4]), "s"(y[o + 5]), "s"(y[o + 6]), "s"(y[o + 7])
+    asm volatile(G9_P : "+&v"(h) : G9_PO(0));
+    asm volatile(G9_P : "+&v"(h) : G9_PO(8));
+#undef G9_P
+#undef G9_PO
+#endif
+}
+// the two halves of v are 1024 + an integer below 64 (0x6400 | q): (v - bias) scale + add, the difference exact
+static __device__ __forceinline__ uint32_t pk_wt(uint32_t v, uint32_t bias, uint32_t sc, uint32_t add) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm("v_pk_add_f16 %0, %0, %1\n\tv_pk_fma_f16 %0, %0, %2, %3" : "+v"(v) : "s"(bias), "v"(sc), "v"(add));
+#endif
+    return v;
+}
+static __device__ __forceinline__ uint32_t pk_wt0(uint32_t v, uint32_t bias, uint32_t sc) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm("v_pk_add_f16 %0, %0, %1\n\tv_pk_mul_f16 %0, %0, %2" : "+v"(v) : "s"(bias), "v"(sc));
+#endif
+    return v;
+}
+static __device__ __forceinline__ uint32_t pk_h2(float f) { return __builtin_bit_cast(uint32_t, __float2half2_rn(f)); }
+
+// the registers of a step: hd the block's header, hi the high bits, lo the 8 dwords of low nibbles (and one more word, Q6_K's
+// second block: it starts at half a dword, so its words are cut from two neighbours)
+template <ggml_type T> struct PkR;
+template <> struct PkR<GGML_TYPE_Q4_K> { u32x4 hd, lo[2]; };
+template <> struct PkR<GGML_TYPE_Q5_K> { u32x4 hd, hi[2], lo[2]; };
+template <> struct PkR<GGML_TYPE_Q6_K> { u32x4 hd, hi[2], lo[2]; uint32_t d, hc, lc; };
+
+#define G9_LQ(q) __builtin_nontemporal_load((const GAS u32x4 *) (sb + (q) * 1024 + loff))
+#define G9_LD(q) __builtin_nontemporal_load((const GAS uint32_t *) (sb + (q) * 1024 + loff))
+// ask for step P of the block at sb: r's fields that change with P
+template <ggml_type T, int B, int P> static __device__ __forceinline__ void pk_load(PkR<T> & r, const uint8_t * sb, uint32_t loff, uint32_t loff4) {
+    if constexpr (T == GGML_TYPE_Q4_K) {
+        if constexpr (P == 0) r.hd = G9_LQ(0);
+        r.lo[0] = G9_LQ(1 + 2 * P); r.lo[1] = G9_LQ(2 + 2 * P);
+    } else if constexpr (T == GGML_TYPE_Q5_K) {
+        if constexpr (P == 0) { r.hd = G9_LQ(0); r.hi[0] = G9_LQ(1); r.hi[1] = G9_LQ(2); }
+        r.lo[0] = G9_LQ(3 + 2 * P); r.lo[1] = G9_LQ(4 + 2 * P);
+    } else if constexpr (B == 0) {
+        if constexpr (P == 0) { r.hd = G9_LQ(12); r.d = G9_LD(13); }
+        if constexpr (P % 2 == 0) { r.hi[0] = G9_LQ(8 + P); r.hi[1] = G9_LQ(9 + P); }
+        r.lo[0] = G9_LQ(2 * P); r.lo[1] = G9_LQ(1 + 2 * P);
+    } else {   // backwards: a window's last half dword is the first word of the window before it, which is here already
+        if constexpr (P == 0) { r.hd = G9_LQ(25); r.d = __builtin_nontemporal_load((const GAS uint32_t *) (sb + 26 * 1024 + loff4)); r.lc = G9_LD(21); }
+        else r.lc = r.lo[0].x;
+        if constexpr (P == 0) { r.hi[0] = G9_LQ(23); r.hi[1] = G9_LQ(24); }
+        if constexpr (P == 2) { r.hc = r.hi[0].x; r.hi[0] = G9_LQ(21); r.hi[1] = G9_LQ(22); }
+        r.lo[0] = G9_LQ(19 - 2 * P); r.lo[1] = G9_LQ(20 - 2 * P);
+    }
+}
+#undef G9_LQ
+#undef G9_LD
+// the sub-block (of the block's 8, in the file's order) that step P's half U is
+template <ggml_type T, int B, int P, int U> static constexpr int pk_sub() {
+    if constexpr (T == GGML_TYPE_Q6_K) { const int p = B ? 3 - P : P; return 4 * (p >> 1) + (p & 1) + 2 * U; }
+    else return 2 * P + U;
+}
+// a dword cut at half: the high half of a, the low half of b
+static __device__ __forceinline__ uint32_t pk_cut(uint32_t a, uint32_t b) { return __builtin_amdgcn_alignbyte(b, a, 2); }
+
+template <ggml_type T, int B, int P, int U> static __device__ __forceinline__ void pk_dec(const PkR<T> & r, uint32_t (&w)[16]) {
+    constexpr int SUB = pk_sub<T, B, P, U>();
+    const uint32_t lo[8] = {r.lo[0].x, r.lo[0].y, r.lo[0].z, r.lo[0].w, r.lo[1].x, r.lo[1].y, r.lo[1].z, r.lo[1].w};
+    if constexpr (T != GGML_TYPE_Q6_K) {
+        const float d = h2f9(r.hd.x & 0xFFFFu), dm = h2f9(r.hd.x >> 16);
+        const uint32_t s0 = r.hd.y, s1 = r.hd.z, s2 = r.hd.w;   // scales[12]
+        uint32_t sc, m;
+        if constexpr (SUB < 4) { sc = s0 >> (8 * SUB) & 63u; m = s1 >> (8 * SUB) & 63u; }
+        else {
+            constexpr int s = 8 * (SUB - 4);
+            sc = (s2 >> s & 15u) | (s0 >> (s + 6) & 3u) << 4; m = (s2 >> (s + 4) & 15u) | (s1 >> (s + 6) & 3u) << 4;
+        }
+        const uint32_t ds = pk_h2(d * (float) sc), nm = pk_h2(-(dm * (float) m));
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t v = lo[c] >> (4 * U) & 0x0F0F0F0Fu;
+            if constexpr (T == GGML_TYPE_Q5_K) { const uint32_t h = r.hi[c >> 2][c & 3]; v |= (SUB <= 4 ? h << (4 - SUB) : h >> (SUB - 4)) & 0x10101010u; }
+            w[2 * c]     = pk_wt((v & 0x00FF00FFu) | 0x64006400u, 0xE400E400u, ds, nm);
+            w[2 * c + 1] = pk_wt((v >> 8 & 0x00FF00FFu) | 0x64006400u, 0xE400E400u, ds, nm);
+        }
+    } else {
+        const float d = h2f9(B ? r.d >> 16 : r.d & 0xFFFFu);
+        // scales[16] (int8): B 0 the 4 words of hd; B 1 from the second half of hd's first word on
+        constexpr int by = 2 * SUB + (B ? 2 : 0), wi = by >> 2;
+        const uint32_t sw = wi == 4 ? r.d : r.hd[wi & 3];
+        const uint32_t sa = pk_h2(d * (float) (int) (int8_t) (sw >> (8 * (by & 3)))), sb = pk_h2(d * (float) (int) (int8_t) (sw >> (8 * (by & 3) + 8)));
+        constexpr int hs = 2 * (SUB & 3);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            uint32_t l = lo[c], h = r.hi[c >> 2][c & 3];
+            if constexpr (B) { l = pk_cut(l, c < 7 ? lo[c + 1] : r.lc); h = pk_cut(h, c == 7 ? (P < 2 ? r.hd.x : r.hc) : r.hi[(c + 1) >> 2][(c + 1) & 3]); }
+            const uint32_t v = (l >> (4 * U) & 0x0F0F0F0Fu) | ((hs <= 4 ? h << (4 - hs) : h >> (hs - 4)) & 0x30303030u);
+            const uint32_t s = c < 4 ? sa : sb;
+            w[2 * c]     = pk_wt0((v & 0x00FF00FFu) | 0x64006400u, 0xE420E420u, s);   // - 1024 - 32
+            w[2 * c + 1] = pk_wt0((v >> 8 & 0x00FF00FFu) | 0x64006400u, 0xE420E420u, s);
+        }
+    }
+}
+
+template <ggml_type T, int NT, int B, int P, int U>
+static __device__ __forceinline__ void pk_half(const PkR<T> & r, const CAS uint32_t * & q, u32x16 & n, int64_t qstep, uint32_t (&h)[NT]) {
+    uint32_t w[16];
+    pk_dec<T, B, P, U>(r, w);
+    constexpr int SUB = pk_sub<T, B, P, U>(), NXT = U == 0 ? pk_sub<T, B, P, 1>() : pk_sub<T, B, (P + 1) & 3, 0>();
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        sync_s(q, n);
+        const u32x16 y = n;
+        n = *(const CAS u32x16 *) (t + 1 < NT ? q + (SUB * NT + t + 1) * PK_REC : q + (P == 3 && U == 1 ? qstep : 0) + NXT * NT * PK_REC);
+        pk_dot(w, y, h[t]);
+    }
+}
+// the registers of the next step over the current one's; what does not change with P stays
+template <ggml_type T, int NT, int B, int P>
+static __device__ __forceinline__ void pk_step(PkR<T> & r, const uint8_t * sb, const uint8_t * sn, uint32_t loff, uint32_t loff4,
+                                               const CAS uint32_t * & q, u32x16 & n, int64_t qstep, uint32_t (&h)[NT]) {
+    PkR<T> x = r;
+    pk_load<T, B, (P + 1) & 3>(x, P == 3 ? sn : sb, loff, loff4);
+    pk_half<T, NT, B, P, 0>(r, q, n, qstep, h);
+    __builtin_amdgcn_sched_barrier(0);
+    pk_half<T, NT, B, P, 1>(r, q, n, qstep, h);
+    __builtin_amdgcn_sched_barrier(0);
+    r = x;
+}
+
+template <ggml_type T, int NT, int B>
+static __device__ __forceinline__ void pk_acc(const PkA & A, const uint8_t * base, int wave, int W_TOT, uint32_t lane, float (&acc)[NT]) {
+    constexpr int G = PkT<T>::G, SBB = PkT<T>::W * 256;
+    const uint32_t loff = lane << 4, loff4 = lane << 2;
+    const int64_t qstep = (int64_t) W_TOT * 8 * NT * PK_REC;
+    const CAS uint32_t * q = (const CAS uint32_t *) A.y + (int64_t) wave * 8 * NT * PK_REC;
+    u32x16 n = *(const CAS u32x16 *) (q + pk_sub<T, B, 0, 0>() * NT * PK_REC);
+    const uint8_t * sb = base + (int64_t) (wave / G) * SBB;
+    PkR<T> r{};
+    pk_load<T, B, 0>(r, sb, loff, loff4);
+#pragma clang loop unroll(disable)
+    for (int j = wave; j < A.nblk; j += W_TOT) {
+        const uint8_t * const sn = j + W_TOT < A.nblk ? sb + (int64_t) (W_TOT / G) * SBB : sb;
+        uint32_t h[NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t) h[t] = 0u;
+        pk_step<T, NT, B, 0>(r, sb, sn, loff, loff4, q, n, qstep, h);
+        pk_step<T, NT, B, 1>(r, sb, sn, loff, loff4, q, n, qstep, h);
+        pk_step<T, NT, B, 2>(r, sb, sn, loff, loff4, q, n, qstep, h);
+        pk_step<T, NT, B, 3>(r, sb, sn, loff, loff4, q, n, qstep, h);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) { const float2 f = __half22float2(__builtin_bit_cast(__half2, h[t])); acc[t] += f.x + f.y; }
+        sb = sn; q += qstep;
+    }
+}
+
+// 64 VGPRs hold Q6_K's and Q5_K's registers for one column only (2 .. 4 spill there), 84 up to 8 columns
+static constexpr int pk_wpe(int nt) { return nt <= 1 ? 4 : nt <= 8 ? 3 : 2; }
+template <ggml_type T, int NT>
+__global__ void __launch_bounds__(PK_S * 64) __attribute__((amdgpu_waves_per_eu(pk_wpe(NT)))) k_mv_pk16(PkA A) {
+    __shared__ float red[NT][PK_S * 64];
+    const int lane = threadIdx.x & 63, wv = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), pt = blockIdx.y, parts = A.parts;
+    const int wave = pt * PK_S + wv, W_TOT = parts * PK_S;
+    int i = 0;
+#pragma unroll
+    for (int z = 1; z < PK16_JOBS; ++z) i += (int) blockIdx.x >= A.rg0[z];
+    i = __builtin_amdgcn_readfirstlane(i);
+    const int rg = blockIdx.x - A.rg0[i];
+    const uint8_t * const base = A.j[i].W + (size_t) rg * A.rgb;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (wave < A.nblk) {
+        if (PkT<T>::G == 1 || !(wave & 1)) pk_acc<T, NT, 0>(A, base, wave, W_TOT, lane, acc);   // W_TOT is even: a wave stays with one of a pair's blocks
+        else if constexpr (PkT<T>::G == 2) pk_acc<T, NT, 1>(A, base, wave, W_TOT, lane, acc);
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) red[t][wv * 64 + lane] = acc[t];
+    __syncthreads();
+    if (wv) return;
+    const int row = rg * 64 + lane;
+    float * const out = A.j[i].out;
+    const int64_t os = A.j[i].os;
+    const bool in = row < A.j[i].N;
+    float * const pb = A.part + (size_t) blockIdx.x * 4 * PK16_COLS * 64;
+#pragma clang loop unroll(disable)
+    for (int t = 0; t < A.nt; ++t) {
+        const float s = (red[t][lane] + red[t][64 + lane]) + (red[t][128 + lane] + red[t][192 + lane]);
+        if (parts > 1) __builtin_nontemporal_store(s, pb + (pt * PK16_COLS + t) * 64 + lane);
+        else if (in) out[t * os + row] = s;
+    }
+    if (parts == 1) return;
+    // the block that finishes last adds the parts, in their order: no block waits for another
+    __threadfence();
+    int old = 0;
+    int * const fl = A.fl + blockIdx.x * 16;
+    if (lane == 0) old = __hip_atomic_fetch_add(fl, 1, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    if (__shfl(old, 0, 64) != parts - 1) return;
+    if (lane == 0) __hip_atomic_store(fl, 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    if (in)
+#pragma clang loop unroll(disable)
+        for (int t = 0; t < A.nt; ++t) {
+            float s = __builtin_nontemporal_load(pb + t * 64 + lane);
+            for (int p = 1; p < parts; ++p) s += __builtin_nontemporal_load(pb + (p * PK16_COLS + t) * 64 + lane);
+            out[t * os + row] = s;
+        }
+}
+
+bool pk16_on(bool mtp) {
+    static const int v = getenv("G9_MV_PK16") ? atoi(getenv("G9_MV_PK16")) != 0 : -1;
+    return v < 0 ? mtp : v != 0;
+}
+bool pk16_type(const DevMat & W) {
+    const V4Layout & L = W.L;
+    return (L.type == GGML_TYPE_Q4_K || L.type == GGML_TYPE_Q5_K || L.type == GGML_TYPE_Q6_K) && L.n_mat == 1 && !L.r4 && !L.r11 &&
+           L.K % (L.type == GGML_TYPE_Q6_K ? 512 : 256) == 0 && L.K <= 32768 && L.N % 64 == 0;
+}
+bool pk16_ok(const DevMat & W) { return pk16_type(W) && !W.L.row && !W.L.rem; }
+
+bool pk16_relayout(DevMat & W, DevBuf & tmp, hipStream_t s) {
+    if (!pk16_type(W)) return false;
+    if (!W.L.row) return pk16_ok(W);
+    V4Layout L = v4_layout(W.L.type, W.L.K, W.L.N, 1);
+    if (L.rem || L.bytes != W.L.bytes) return false;
+    L.cut = W.L.cut;
+    if (tmp.n < L.bytes) { G9_CK(hipStreamSynchronize(s)); tmp.alloc(L.bytes); }
+    k_pk_relayout<<<(unsigned) L.n_rg, 256, 0, s>>>(W.mat(0), tmp.as<uint8_t>(), W.L.row_bytes, L.rg_bytes, L.W, (int) L.nsb_full);
+    G9_CK(hipMemcpyAsync((void *) W.d, tmp.p, L.bytes, hipMemcpyDeviceToDevice, s));
+    G9_CK(hipStreamSynchronize(s));
+    W.L = L;
+    return true;
+}
+
+// how many blocks share a row group's K. By the matrix alone (its order of a sum must not depend on the launch)
+static int pk_parts(const V4Layout & L) {
+    static const int env = getenv("G9_MV_PK16_P") ? atoi(getenv("G9_MV_PK16_P")) : 0;
+    const int nblk = (int) (L.K / 256);
+    int p = env > 0 ? env : L.n_rg <= 48 ? 4 : L.n_rg <= 128 ? 2 : 1;
+    while (p > 1 && nblk < 4 * p) p /= 2;
+    return L.n_rg > PK_PART_RG ? 1 : p >= 4 ? 4 : p;
+}
+
+template <ggml_type T> static void pk_launch(const PkA & A, int ntl, hipStream_t s) {
+    const dim3 g((unsigned) A.rg0[PK16_JOBS], (unsigned) A.parts);
+    switch (ntl) {
+#define C(N) case N: k_mv_pk16<T, N><<<g, PK_S * 64, 0, s>>>(A); return;
+        C(1) C(2) C(3) C(4) C(5) C(6) C(8) C(12) C(16)
+#undef C
+        default: throw std::runtime_error("pk16: columns");
+    }
+}
+
+// scratch of a stream: the packed activations, the parts of a split launch and their counters. A column of K = 32768 at most, so
+// nothing is allocated after a stream's first launch
+struct Pk16Buf { DevBuf y, part, fl; int dev = -1; };
+static std::mutex g_pk_mu;
+static std::map<hipStream_t, Pk16Buf> g_pk_buf;
+static Pk16Buf & pk_buf(hipStream_t s) {
+    int dev = 0;
+    G9_CK(hipGetDevice(&dev));
+    std::lock_guard<std::mutex> lk(g_pk_mu);
+    Pk16Buf & b = g_pk_buf[s];
+    if (b.dev != dev) {
+        b.y.alloc((size_t) (32768 / 32 + 16 * 8) * PK16_COLS * PK_REC * 4);   // the read ahead goes a step of 16 blocks past the end
+        b.part.alloc((size_t) PK_PART_RG * 4 * PK16_COLS * 64 * 4);
+        b.fl.alloc((size_t) PK_PART_RG * 64);
+        G9_CK(hipMemsetAsync(b.fl.p, 0, b.fl.n, s));
+        b.dev = dev;
+    }
+    return b;
+}
+void pk16_drop(hipStream_t s) {
+    std::lock_guard<std::mutex> lk(g_pk_mu);
+    g_pk_buf.erase(s);
+}
+
+void pk16_mv(const Pk16Job * job, int n, const float * x, int64_t xs, int nt, hipStream_t s) {
+    if (n < 1 || n > PK16_JOBS || nt < 1) throw std::runtime_error("pk16: jobs");
+    const int64_t K = job[0].W->L.K;
+    for (int i = 0; i < n; ++i) if (job[i].W->L.K != K || !pk16_ok(*job[i].W)) throw std::runtime_error("pk16: matrix");
+    Pk16Buf & b = pk_buf(s);
+    const int nl = (nt + PK16_COLS - 1) / PK16_COLS;
+    for (int l = 0, c0 = 0; l < nl; ++l) {
+        const int cw = (nt - c0) / (nl - l), ntl = cw <= 6 ? cw : cw <= 8 ? 8 : cw <= 12 ? 12 : 16;
+        k_pk_y<<<dim3((unsigned) ((K / 4 + 255) / 256), ntl), 256, 0, s>>>(x + (size_t) c0 * xs, xs, b.y.as<uint32_t>(), (int) K, cw, ntl);
+        bool done[PK16_JOBS] = {};
+        for (int i = 0; i < n; ++i) {   // a launch: the matrices of one type and one split
+            if (done[i]) continue;
+            const V4Layout & L = job[i].W->L;
+            PkA A{};
+            A.parts = pk_parts(L); A.nblk = (int) (K / 256); A.nt = cw; A.rgb = L.rg_bytes; A.y = b.y.as<uint32_t>(); A.fl = b.fl.as<int>(); A.part = b.part.as<float>();
+            int m = 0, rg = 0;
+            for (int k = i; k < n; ++k) {
+                const V4Layout & Lk = job[k].W->L;
+                if (done[k] || Lk.type != L.type || pk_parts(Lk) != A.parts || (A.parts > 1 && rg + Lk.n_rg > PK_PART_RG)) continue;
+                A.j[m] = PkJob{job[k].W->mat(0), job[k].out + (size_t) c0 * job[k].os, job[k].os, (int) Lk.N};
+                A.rg0[m++] = rg; rg += (int) Lk.n_rg; done[k] = true;
+            }
+            for (int k = m; k <= PK16_JOBS; ++k) A.rg0[k] = rg;
+            if (L.type == GGML_TYPE_Q6_K) pk_launch<GGML_TYPE_Q6_K>(A, ntl, s);
+            else if (L.type == GGML_TYPE_Q5_K) pk_launch<GGML_TYPE_Q5_K>(A, ntl, s);
+            else pk_launch<GGML_TYPE_Q4_K>(A, ntl, s);
+        }
+        c0 += cw;
     }
 }
 

@@ -31,6 +31,7 @@ void mv_f32(const DevMat & W, int64_t mat, const float * x, int64_t x_stride, fl
 
 // MoE decode: out + z * oz = W[ids[z]] . (y + z * yz q8_1 blocks) for z < nz, one launch; ids on the device (no host
 // sync). v4 quant layouts only: false (nothing run) for ROW or float matrices.
+bool mv_q8_gate8(const DevMat & W, const int * ids, int rows, const void * y, float * out, hipStream_t s);
 // y16 (optional, G15): the same y as halves (mv_q8_to_f16_x4), yz16 halves a row -- MXFP4 only: the fp16 dot
 bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_t yz, float * out, int64_t oz, hipStream_t s,
                const void * y16 = nullptr, int64_t yz16 = 0);
@@ -38,6 +39,7 @@ bool mv_q8_ids(const DevMat & W, const int * ids, int nz, const void * y, int64_
 void mv_q8_to_f16_x4(const void * y, int64_t ys, void * y16, int64_t ys16, int rows, int64_t K, hipStream_t s);
 bool mv_x4f16();   // G15: the fp16 MXFP4 path (G9_MX4_F16=0: off)
 int mv_q8_items_nt_y16(const DevMat & W);   // G19: the item width of mv_q8_items when y16 is given (16 for MXFP4, else 0)
+int ids_waves(const V4Layout & L);   // the waves a block of the ids kernels (mv.hip)
 // mv_q8_ids of two matrices of one type and layout (MoE gate and up) in one launch, each with mv_q8_ids's arithmetic:
 // oa + z oz = A[ids[z]] . y_z, ob + z oz = B[ids[z]] . y_z. false (nothing run) otherwise or G9_IDS2=0.
 bool mv_q8_ids2(const DevMat & A, const DevMat & B, const int * ids, int nz, const void * y, int64_t yz, float * oa, float * ob, int64_t oz,

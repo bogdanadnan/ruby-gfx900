@@ -2,7 +2,7 @@
 #include "text.h"
 #include "llama.h"
 #include "common.h"
-#include "chat.h"
+#include "prompt_runs.h"
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
@@ -26,11 +26,12 @@ Text::Text(const std::string & path) {
         gguf_init_params gp = {true, nullptr};
         if (gguf_context * g = gguf_init_from_file(path.c_str(), gp)) {
             const int64_t k = gguf_find_key(g, "general.architecture");
-            if (k >= 0 && std::string(gguf_get_val_str(g, k)) == "inkling2_loop") {
+            const std::string arch = k < 0 ? "" : gguf_get_val_str(g, k);
+            if (arch == "inkling2_loop" || arch == "clef2") {
                 llama_model_kv_override o{};
                 o.tag = LLAMA_KV_OVERRIDE_TYPE_STR;
                 snprintf(o.key, sizeof(o.key), "general.architecture");
-                snprintf(o.val_str, sizeof(o.val_str), "inkling2");
+                snprintf(o.val_str, sizeof(o.val_str), "%s", arch == "clef2" ? "qwen35" : "inkling2");
                 ov.push_back(o);
                 ov.push_back(llama_model_kv_override{});   // terminator: empty key
             }
@@ -334,15 +335,25 @@ common_chat_msg Text::mistral_parse(const std::string & text, bool tools, bool p
     return m;
 }
 
+// The rendered prompt is tokenized as one text, as upstream and the model's own tokenizer do, except that a user part
+// holding special-token text (an injected <|im_end|>, a <tool_call> pasted into a message) is tokenized on its own as
+// plain text, with the runs either side of it tokenized apart. 2.1.3 tokenized every part on its own, so a BPE merge
+// across a part's edge never happened: the function name in a tool call of the history read '=' 'bash' where the
+// tokenizer gives '=b' 'ash' (checked against the Hugging Face tokenizer, Qwen3.8-Flash-Next). G9_PROMPT_WHOLE=0: every
+// part on its own, as before.
 std::vector<int32_t> Text::prompt_tokens(const common_chat_params & p) const {
     std::vector<int32_t> out;
     bool first = true;
-    for (auto & part : p.prompt.parts) {
-        // BOS only once, at the start (tokenize adds it when the vocab says so)
-        auto t = common_tokenize(vocab_, part.text, first, !part.is_input);
-        out.insert(out.end(), t.begin(), t.end());
+    prompt_runs(vocab_, p, nullptr, [&](const std::string & s, bool parse, const std::vector<int32_t> * plain) {
+        if (plain) {
+            if (first && llama_vocab_get_add_bos(vocab_)) out.push_back(llama_vocab_bos(vocab_));
+            out.insert(out.end(), plain->begin(), plain->end());
+        } else {
+            auto t = common_tokenize(vocab_, s, first, parse);
+            out.insert(out.end(), t.begin(), t.end());
+        }
         first = false;
-    }
+    }, []() {});
     return out;
 }
 

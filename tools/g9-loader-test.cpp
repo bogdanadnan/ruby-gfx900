@@ -2,7 +2,7 @@
 // every truncation of a small file's header, random header corruption (each case in a child process, so a crash is a
 // FAIL with the input saved), split files with a missing part (G9_GGUF_PARTS), zero head counts (no SIGFPE), blk.<i>
 // names, the Qwen4 n-gram table row check, matrix types without a decode or prefill kernel (G9_LOAD_CHECK), the fit check
-// under the tensor split (G9_TSPLIT).
+// under the tensor split (G9_TSPLIT), and the cards a run is sized on under each split variable (fit_qwen_cards, fit_glimmer_cards).
 // With a Qwen4 file 1 (its n-gram table not beside it is fine): it opens, its config loads, every matrix has kernels;
 // HEAD must pass the MTP head check and WRONG_HEAD must fail it. Last line: "loader: N checks, all passed" or FAILs.
 #include "gguf_file.h"
@@ -11,6 +11,7 @@
 #include "model.h"
 #include "mtp_head.h"
 #include "fit.h"
+#include "mv.h"
 #include "qwen35.h"
 #include "tsplit_cut.h"
 #include <functional>
@@ -334,6 +335,142 @@ int main(int argc, char ** argv) {
             try { fit_qwen_ts_est(f, odd, false, false, 0, "", 0); } catch (const std::exception &) { threw = true; }
             check(threw, "fit, tensor split: an odd KV head count is refused, as the loader does");
         } catch (const std::exception & e) { check(false, std::string("fit, tensor split: ") + e.what()); }
+    }
+
+    // ---- the cards of a run (fit_qwen_cards / fit_glimmer_cards: g9-server's fit check and g9-info --fit) under G9_TSPLIT,
+    // G9_SPLIT, G9_RSPLIT and G9_KV_HOST. g9-info --fit used to size one card whatever was set.
+    {
+        const char * keep[] = {"G9_RSPLIT", "G9_TSPLIT", "G9_SPLIT", "G9_KV_HOST", "G9_KV_SLOTS", "G9_CKPT_VRAM", "G9_RSPLIT_DENSE", "G9_RS_KO"};
+        std::vector<std::pair<std::string, std::string>> was;
+        for (const char * v : keep) if (getenv(v)) was.push_back({v, getenv(v)});
+        auto clear = [&] { for (const char * v : keep) unsetenv(v); };
+        clear();
+        const size_t MB = (size_t) 1 << 20, D = 64 * MB;   // D: the drafter
+        size_t room_mb[2] = {2200, 2200};   // above the ~1.5 GB fixed reserve, below what takes a toy model to max_ctx()'s 4M ceiling
+        const FitRoom room = [&](int dev, FitPlan & p) { p.free = p.total = room_mb[std::max(dev, 0)] * MB; };
+        auto throws = [](const std::function<void()> & fn) { try { fn(); } catch (const std::exception &) { return true; } return false; };
+        auto same = [](const FitPlan & a, const FitPlan & b) {
+            return a.weights == b.weights && a.fixed == b.fixed && a.per_token == b.per_token && a.per_token_all == b.per_token_all && a.per_slot == b.per_slot;
+        };
+        try {   // dense, the crafted file above
+            QwenConfig c;
+            c.n_layer = c.n_layer_all = 2; c.is_recr = {true, false};
+            c.n_embd = 512; c.n_ff = 512; c.n_vocab = 1024;
+            c.n_head = 4; c.n_head_kv = 2; c.head_dim = 64;
+            c.ssm_conv = 4; c.ssm_inner = 256; c.ssm_state = 32; c.ssm_v_heads = 8; c.ssm_k_heads = 4;
+            GGUFFile f; f.open(tmp("ts27.gguf"));
+            auto cards = [&](const std::string & mtp = "", int slots = 1, int n_dev = 2) { return fit_qwen_cards(f, c, false, false, 4, mtp, slots, n_dev, room); };
+            const FitCards one = cards();
+            check(one.c.size() == 1 && same(one.c[0].p, fit_qwen_est(f, c, false, false, 4, "", 0, 2, true)) && one.max_ctx(1) == one.c[0].p.max_ctx(1),
+                  "fit cards: nothing set, one card with the whole model and its checkpoints");
+            fit_extra = D;
+            check(cards().c[0].p.weights == one.c[0].p.weights + D, "fit cards: the drafter counts on one card");
+            setenv("G9_TSPLIT", "1,0", 1);
+            room_mb[0] = 1800;
+            const FitCards t = cards();
+            check(t.c.size() == 2 && t.c[0].dev == 1 && t.c[1].dev == 0 && same(t.c[1].p, fit_qwen_ts_est(f, c, false, false, 0, "", 1)) &&
+                  t.c[0].p.weights == fit_qwen_ts_est(f, c, false, false, 0, "", 0).weights + D, "fit cards: G9_TSPLIT=1,0: rank 0 and the drafter on card 1, rank 1 on card 0");
+            check(t.c[0].p.free == 2200 * MB && t.c[1].p.free == 1800 * MB && t.tight(1) == 1 && t.max_ctx(1) == t.c[1].p.max_ctx(1) && t.max_ctx(1) > 0 && t.max_ctx(1) < t.c[0].p.max_ctx(1),
+                  "fit cards: the card with the least room decides");
+            fit_extra = 0; room_mb[0] = 2200;
+            setenv("G9_TSPLIT", "0,0", 1);
+            const FitCards tt = cards();
+            check(tt.c.size() == 1 && tt.c[0].p.weights == fit_qwen_ts_est(f, c, false, false, 0, "", 0).weights + fit_qwen_ts_est(f, c, false, false, 0, "", 1).weights,
+                  "fit cards: G9_TSPLIT=0,0: one card holds both ranks");
+            check(throws([&] { cards("head.gguf"); }) && throws([&] { cards("", 5); }), "fit cards: tensor split, a head file or 5 slots refused, as the engine does");
+            setenv("G9_TSPLIT", "0,2", 1);
+            check(throws([&] { cards(); }) && !throws([&] { cards("", 1, 0); }), "fit cards: a card that is not there is refused (not checked without a card count)");
+            clear(); setenv("G9_SPLIT", "1,0:1", 1);
+            const FitCards l = cards();
+            check(l.c.size() == 2 && l.split_k == 1 && !l.k_chosen && l.c[0].dev == 1 && same(l.c[0].p, fit_qwen_est(f, c, false, false, 0, "", 0, 1, false)) &&
+                  same(l.c[1].p, fit_qwen_est(f, c, false, false, 0, "", 1, 2, true)) && l.c[0].p.weights + l.c[1].p.weights == one.c[0].p.weights,
+                  "fit cards: G9_SPLIT=1,0:1: layer 0 on card 1, the rest and the head on card 0");
+            setenv("G9_SPLIT", "1,0", 1);
+            const FitCards lk = cards();
+            check(lk.k_chosen && lk.split_k == 1 && !strcmp(getenv("G9_SPLIT"), "1,0"), "fit cards: G9_SPLIT without K picks one and leaves the variable alone");
+            setenv("G9_SPLIT", "1,0:2", 1);
+            check(throws([&] { cards(); }), "fit cards: G9_SPLIT K past the last layer refused");
+            clear(); setenv("G9_RSPLIT", "0,1", 1);
+            check(throws([&] { cards(); }), "fit cards: G9_RSPLIT on a dense model refused");
+            setenv("G9_TSPLIT", "0,1", 1);
+            check(throws([&] { cards(); }), "fit cards: G9_RSPLIT with G9_TSPLIT refused");
+        } catch (const std::exception & e) { check(false, std::string("fit cards, dense: ") + e.what()); }
+        fit_extra = 0; clear();
+        try {   // Qwen4-shaped: MoE, one GDN and one QSA attention layer
+            QwenConfig c;
+            c.qwen4 = c.moe = true;
+            c.n_layer = c.n_layer_all = 2; c.is_recr = {true, false};
+            c.n_embd = 512; c.n_ff = c.shexp_ff = 512; c.expert_ff = 512; c.n_expert = 4; c.n_expert_used = 2; c.n_vocab = 1024;
+            c.n_head = 4; c.n_head_kv = 2; c.head_dim = 64;
+            c.ssm_conv = 4; c.ssm_inner = 256; c.ssm_state = 32; c.ssm_v_heads = 8; c.ssm_k_heads = 4;
+            c.idx_heads = 2; c.idx_dim = 64; c.idx_topk = 1024; c.idx_pool = 16;
+            const int E = c.n_embd, F = c.expert_ff, X = c.n_expert;
+            const ggml_type Q = GGML_TYPE_Q8_0;
+            std::vector<T> ts = {{"token_embd.weight", Q, E, c.n_vocab, 1}, {"output.weight", Q, E, c.n_vocab, 1}};
+            for (int il = 0; il < 2; ++il) {
+                const std::string b = "blk." + std::to_string(il) + ".";
+                ts.push_back({b + "ffn_gate_exps.weight", Q, E, F, X}); ts.push_back({b + "ffn_up_exps.weight", Q, E, F, X}); ts.push_back({b + "ffn_down_exps.weight", Q, F, E, X});
+                ts.push_back({b + (c.is_recr[il] ? "ssm_out.weight" : "attn_output.weight"), Q, 256, E, 1});
+                ts.push_back({b + "ffn_gate_shexp.weight", Q, E, F, 1});
+            }
+            write_gguf(tmp("rs4.gguf"), "qwen4exp", ts);
+            GGUFFile f; f.open(tmp("rs4.gguf"));
+            auto cards = [&](int slots = 1) { return fit_qwen_cards(f, c, false, false, fit_ckpt_vram(slots), "", slots, 2, room); };
+            const FitPlan w = fit_qwen_est(f, c, false, false, 0, "", 0, 2, true);
+            // output + 2 x (3 expert stacks + the output projection) are halved, the shared expert is whole on both
+            size_t whole = 0;
+            for (auto & t : f.tensors()) if (t.name.find("shexp") != std::string::npos) whole += (pick_layout(t.type, t.ne[0], t.ne[1], 1).bytes + 255) / 256 * 256 + 256;
+            setenv("G9_RSPLIT", "0,1", 1);
+            const FitCards r = cards();
+            check(r.c.size() == 2 && r.c[0].dev == 0 && r.c[1].dev == 1 && same(r.c[0].p, r.c[1].p), "fit cards: G9_RSPLIT=0,1: two equal cards");
+            check(r.c[0].p.weights == whole + (w.weights - whole) / 2 && r.c[0].p.per_token < w.per_token && r.c[0].p.per_slot < w.per_slot,
+                  "fit cards: row split: half the experts, head, output projections, KV heads, and GDN state per card");
+            check(r.c[0].p.ckpt_vram == 0, "fit cards: row split: no checkpoints in VRAM");
+            fit_extra = D;
+            const FitCards rd = cards();
+            check(rd.c[0].p.weights == r.c[0].p.weights + D && rd.c[1].p.weights == r.c[1].p.weights && rd.tight(1) == 0, "fit cards: row split: the drafter on the home card only");
+            fit_extra = 0;
+            room_mb[1] = 1800;
+            check(cards().tight(1) == 1 && cards().max_ctx(1) > 0 && cards().max_ctx(1) < r.max_ctx(1), "fit cards: row split: a peer card with less room decides");
+            room_mb[1] = 2200;
+            setenv("G9_KV_HOST", "1", 1);
+            const FitCards h = cards();
+            const FitPlan wh = fit_qwen_est(f, c, false, false, 0, "", 0, 2, true);
+            check(h.c[0].p.per_token < r.c[0].p.per_token && h.c[0].p.per_slot > r.c[0].p.per_slot && h.c[0].p.per_slot < wh.per_slot && h.max_ctx(1) > r.max_ctx(1),
+                  "fit cards: G9_KV_HOST=1: K / V rows out of VRAM, half-head ring/slot under G9_RSPLIT, more context");
+            setenv("G9_RSPLIT", "1,1", 1);
+            check(throws([&] { cards(); }), "fit cards: G9_RSPLIT=1,1 refused");
+            clear(); setenv("G9_TSPLIT", "0,1", 1);
+            check(throws([&] { cards(); }), "fit cards: G9_TSPLIT on Qwen4 refused");
+        } catch (const std::exception & e) { check(false, std::string("fit cards, Qwen4: ") + e.what()); }
+        fit_extra = 0; clear();
+        try {   // Muse Glimmer-shaped
+            GlimmerConfig c;
+            c.n_layer = 2; c.is_swa = {true, false}; c.n_embd = 512; c.n_ff = 1024; c.n_vocab = 1024; c.n_ctx_train = 1 << 20;
+            c.n_head = 8; c.n_head_kv = 2; c.head_dim = 64; c.n_swa = 256;
+            const int E = c.n_embd, F = c.n_ff;
+            const ggml_type Q = GGML_TYPE_Q8_0;
+            std::vector<T> ts = {{"token_embd.weight", Q, E, c.n_vocab, 1}, {"output.weight", Q, E, c.n_vocab, 1}};
+            for (int il = 0; il < 2; ++il) {
+                const std::string b = "blk." + std::to_string(il) + ".";
+                ts.push_back({b + "attn_q.weight", Q, E, 512, 1}); ts.push_back({b + "attn_k.weight", Q, E, 128, 1}); ts.push_back({b + "attn_v.weight", Q, E, 128, 1});
+                ts.push_back({b + "attn_output.weight", Q, 512, E, 1});
+                ts.push_back({b + "ffn_gate.weight", Q, E, F, 1}); ts.push_back({b + "ffn_up.weight", Q, E, F, 1}); ts.push_back({b + "ffn_down.weight", Q, F, E, 1});
+            }
+            write_gguf(tmp("gl.gguf"), "muse-glimmer", ts);
+            GGUFFile f; f.open(tmp("gl.gguf"));
+            auto cards = [&] { return fit_glimmer_cards(f, c, 1024, 5, 2, room); };
+            const FitCards one = cards();
+            check(one.c.size() == 1 && same(one.c[0].p, fit_glimmer_est(f, c, 1024, 5, -1)), "fit cards: Glimmer, one card");
+            setenv("G9_TSPLIT", "0,1", 1);
+            const FitCards t = cards();
+            check(t.c.size() == 2 && same(t.c[0].p, fit_glimmer_est(f, c, 1024, 5, 0)) && same(t.c[1].p, fit_glimmer_est(f, c, 1024, 5, 1)) &&
+                  t.c[0].p.weights < one.c[0].p.weights &&
+                  t.c[0].p.per_token * 2 == one.c[0].p.per_token && t.max_ctx(1) == std::min(t.c[0].p.max_ctx(1), t.c[1].p.max_ctx(1)),
+                  "fit cards: Glimmer, G9_TSPLIT=0,1: half the KV heads a card, the tighter rank decides");
+        } catch (const std::exception & e) { check(false, std::string("fit cards, Glimmer: ") + e.what()); }
+        clear();
+        for (auto & [k, v] : was) setenv(k.c_str(), v.c_str(), 1);
     }
 
     // ---- a real Qwen4 file 1 (CPU: header, config, kernels, MTP head match)

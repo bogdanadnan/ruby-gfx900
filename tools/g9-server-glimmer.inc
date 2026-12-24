@@ -3,7 +3,14 @@
 // GlimmerEngine: one sequence (requests queue on its mutex), the dense 30B on one card or both (G9_TSPLIT=a,b: Glimmer
 // fans every call out to rank 1 itself). A request shares the longest prefix the state still holds (prefix reuse, as
 // InkEngine) and reads the rest in prefill chunks; images enter as embedding rows (prefill_embd). Glimmer's sliding-window
-// layers keep only a window: a rewind below Glimmer::min_rewind() is impossible, so the state then starts over (logged).
+// layers keep only a window (a ring): a rewind below Glimmer::min_rewind() takes a checkpoint (ckpt.h) of the rings and of
+// DFlash-2's instead, the longest whose tokens and images the request shares; the global layers' rows below it are the state's
+// own. Checkpoints, in pinned host RAM (G9_CKPT_HOST_MB; G9_GL_CKPT_VRAM=n: n of them in VRAM, one card only; G9_GL_CKPT=0: none):
+//   - at the end of every prompt of G9_GL_CKPT_MIN (512) tokens or more
+//   - --sys-checkpoint: also where the system prompt and tools end (a new conversation with the same ones starts there)
+//   - --edit-checkpoint: also 128 - 255 tokens before the prompt's end (an edited last message)
+//   - --chat-resume MB: a conversation the state leaves goes to host RAM whole (ConvArchive, half of the budget a card), and a
+//     request that goes on with it copies it back instead of reading it again
 //
 // Speculative decoding, lossless: every token is drawn from the target's own logits of the accepted prefix (greedy: the
 // device argmax; sampled: the sampler on that row, its counter draw as a plain decode would make it) and a draft is kept
@@ -86,18 +93,42 @@ public:
             tg.embed = DFlash2Target::embed_from(f_, f_.at("token_embd.weight"));
             Glimmer * g = m_.get();
             tg.lm_head = [g](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_raw(h, hq8, rows, lg, ld, st); };
+            if (g->tsplit() && g->lm_split()) {
+                tg.peer.dev0 = g->home_device();
+                tg.peer.dev1 = g->peer_device();
+                tg.peer.st1 = g->peer_stream();
+                tg.peer.lm_split = true;
+                tg.peer.v_loc0 = g->lm_local_vocab(0);
+                tg.peer.v_loc1 = g->lm_local_vocab(1);
+                tg.peer.v_off1 = g->lm_vocab_off(1);
+                tg.peer.ts_sum = [g](int r, float * x, size_t n, hipStream_t s) { g->ts_sum_rank(r, x, n, s); };
+                tg.peer.ts_next_slot = [g](int r) {
+                    GlTsSlot gs = g->ts_next_slot(r);
+                    return DflTsSlot{gs.mine, gs.other, gs.f_mine, gs.f_other, gs.err, gs.limit, gs.seq};
+                };
+                tg.peer.ts_exec = [g](const std::function<void()> & f0, const std::function<void()> & f1) { g->ts_exec(f0, f1); };
+                tg.peer.lm_head_local = [g](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local(r, h, hq8, rows, lg, ld, st); };
+                if (g->lm_w4_ok())
+                    tg.peer.lm_head_local_y = [g](int r, const uint32_t * ylg, int rows, float * lg, int64_t ld, hipStream_t st) { g->lm_head_local_y(r, ylg, rows, lg, ld, st); };
+                tg.peer.tap_buffer_rank = [g](int r) { return g->tap_buffer_rank(r); };
+            }
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
             if (const char * e = getenv("G9_DFL_PMIN")) op.p_min = (float) atof(e);
             dft_ = std::make_unique<DFlash2Drafter>(dflash, m_->n_vocab(), tg, m_->stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft_->set_gemm(m_->gemm_ptr());   // the target's GEMM, same stream
-            dctx_.ring.alloc(DFlash2Ctx::bytes());
             dctx_.reset();
+            if (dft_->tsplit()) m_->set_tap_both(true);
             m_->set_tap_layers(std::vector<int>(dft_->taps(), dft_->taps() + dfl2::NTAP));
-            m_->on_tap = [this](const float * rows, int n, int pos0) { dft_->ingest(dctx_, rows, n, pos0); };
-            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB, up to %d drafts a cycle, taps %d/%d/%d/%d/%d)\n",
-                    dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4]);
+            if (dft_->tsplit())
+                m_->set_on_tap_rank([this](int r, const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest_rank(r, dctx_, rows, n, pos0); });
+            else
+                m_->on_tap = [this](const float * rows, int n, int pos0) { if (!defer_tap_) dft_->ingest(dctx_, rows, n, pos0); };
+            fprintf(stderr, "g9-server: Muse Glimmer: DFlash-2 drafter %s (%.2f GB on home card, up to %d drafts a cycle, taps %d/%d/%d/%d/%d%s)\n",
+                    dflash.c_str(), dft_->weight_bytes() / 1e9, op.n_max, dft_->taps()[0], dft_->taps()[1], dft_->taps()[2], dft_->taps()[3], dft_->taps()[4],
+                    dft_->tsplit() ? ", tensor-split" : "");
         }
+        init_ckpt();
         live_.n_ctx.store(n_ctx_, std::memory_order_relaxed);
         live_.speculative.store(dft_ != nullptr, std::memory_order_relaxed);
         live_.processing.store(false, std::memory_order_relaxed);
@@ -188,16 +219,32 @@ public:
         L = std::min(L, (size_t) N - 1);
         if (!r.imgs.empty()) L = uncut(L);
         if (m.n_past() != (int) cur_.size()) L = 0;   // the state is not what cur_ says (an error before): start over
-        if (L != cur_.size()) {
-            const int f = m.rewind_floor((int) L);
-            if (f < (int) L)
-                fprintf(stderr, "g9-server: Muse Glimmer: the shared prefix is %zu tokens, but the sliding-window layers hold positions from %d "
-                                "only (rewind >= %d): the prompt is read again from the start\n", L, m.swa_base(), m.min_rewind());
-            if (f == 0) m.reset(); else m.set_n_past(f);
+        if (arch_[0] && L < cur_.size()) archive(L);   // the rows past L are about to be rewritten
+        const bool resumed = arch_[0] && r.imgs.empty() && resume(T, L);
+        if (!resumed && (L != cur_.size() || m.n_past() != (int) cur_.size())) {
+            int f = m.n_past() == (int) cur_.size() ? m.rewind_floor((int) L) : 0;
+            if (f < (int) L) {
+                const size_t want = L;
+                const int base = m.swa_base(), lowest = m.min_rewind();
+                const size_t c = restore(T, L, req);
+                if (c > 0)
+                    fprintf(stderr, "g9-server: Muse Glimmer: the shared prefix is %zu tokens, the sliding-window layers hold positions from %d (rewind >= %d): "
+                                    "back at the checkpoint of %zu tokens\n", want, base, lowest, c);
+                else {
+                    fprintf(stderr, "g9-server: Muse Glimmer: the shared prefix is %zu tokens, but the sliding-window layers hold positions from %d "
+                                    "only (rewind >= %d) and no checkpoint is shorter: the prompt is read again from the start\n", want, base, lowest);
+                    m.reset();
+                }
+                f = (int) c;
+            } else if (f == 0) m.reset();
+            else m.set_n_past(f);
             L = (size_t) f;
-            cur_.resize(L);
+            cur_.assign(T.begin(), T.begin() + L);
             if (dft_) DFlash2Drafter::trim(dctx_, (int) L);
         }
+        // the rows past L are about to be rewritten: no checkpoint past it can come back (whatever G9_CKPT_DROP_PAST says, as
+        // restore() counts on it)
+        if (ck_) ck_->drop_after(L);
         if (dft_ && dctx_.hi > (int) L) DFlash2Drafter::trim(dctx_, (int) L);
         cur_imgs_.clear();
         for (auto & k : req) if ((size_t) k.at < L) cur_imgs_.push_back(k);
@@ -228,12 +275,15 @@ public:
             }
         } live_guard{live_, cur_, true};
         try {
-            // T[a .. e) into the state, committed, in chunks; a chunk with image rows goes in as embedding rows
+            // T[a .. e) into the state, committed, in chunks; a chunk with image rows goes in as embedding rows.
+            // Skip DFlash-2 tap copies & ingest for chunks that will leave the CAP-row ring before the prompt ends.
+            struct TapGuard { Glimmer & m; bool & d; ~TapGuard() { m.set_tap_enabled(true); d = false; } } tap_guard{m, defer_tap_};
             std::vector<float> rows;
             auto feed = [&](int a, int e) {
                 const int ch = m.pchunk();
                 while (a < e) {
                     const int n = std::min(ch, e - a);
+                    if (dft_) m.set_tap_enabled(a + n > e - dfl2::CAP);
                     bool img = false;
                     for (auto & im : r.imgs) if (im.at < a + n && a < im.at + im.nx) img = true;
                     if (img) {
@@ -255,7 +305,13 @@ public:
                     if (a < e && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
                 }
             };
-            feed((int) L, N);
+            if (ck_ && N - 1 >= ck_min_ && (int) L < N - 1) {   // the last token on its own, behind the checkpoint
+                const int sys_cut = sys_checkpoint ? sys_end(T, r.sys_end) : 0;
+                ck_->prefill(T, (int) L, m.stream(), feed, [&] { m.set_tap_enabled(true); put_bounds(); },
+                             [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
+                feed(N - 1, N);
+            } else feed((int) L, N);
+            m.set_tap_enabled(true);
             live_guard.pf_open = false;
             g_pf.end(0);
             cur_imgs_ = req;
@@ -264,21 +320,27 @@ public:
             const int V = m.n_vocab();
             Sampler smp(r.sp, V);
             const bool lp = r.logprobs >= 0;
-            const bool greedy = smp.topk_needed() == 1 && !lp;
+            const int tkK = !lp ? smp.topk_needed() : 0;   // 1: greedy, 2..64: GPU top-k, 0: full logits
+            const bool greedy = tkK == 1;
             const int spec = lp ? 0 : spec_mode;
-            std::vector<float> lg(V);
+            std::vector<float> lg(tkK > 0 ? 0 : V);
+            std::vector<int32_t> ki(tkK > 1 ? (size_t) Glimmer::NMAX * tkK : 0);
+            std::vector<float> kv(tkK > 1 ? (size_t) Glimmer::NMAX * tkK : 0);
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX];
             static const int lk_n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : Glimmer::NMAX - 1));
-            // the token row i of the last pass gives: greedy the argmax (ids, all rows at once), else the sampler on the row
+            // the token row i of the last pass gives: full-logit fallback when tkK == 0
             auto draw = [&](int i) {
+                if ((int) lg.size() < V) lg.resize(V);
                 m.row_to_host(m.logits_n(i), lg.data());
                 const int32_t y = smp.sample(lg.data());
                 if (lp && !glimmer_end(y)) out.lps.push_back(token_logprob(lg.data(), V, y, r.logprobs));
                 return y;
             };
             int32_t pend;
-            if (greedy) m.argmax_rows(1, &pend); else pend = draw(0);
+            if (greedy) m.argmax_rows(1, &pend);
+            else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); pend = smp.sample_topk(ki.data(), kv.data(), tkK); }
+            else pend = draw(0);
             smp.accept(pend);
             const auto t1 = clk::now();
             out.t_prompt = std::chrono::duration<double>(t1 - t0).count();
@@ -341,7 +403,13 @@ public:
                 if (nd == 0) src = 0;
                 in[0] = pend;
                 for (int k = 0; k < nd; ++k) in[1 + k] = d[k];
-                if (nd == 0) m.decode(pend); else m.forward_n(in.data(), 1 + nd);
+                if (nd == 0) {
+                    defer_tap_ = false;
+                    m.decode(pend);
+                } else {
+                    defer_tap_ = true;   // ingest only the 1 + a accepted rows after verify
+                    m.forward_n(in.data(), 1 + nd);
+                }
                 // verify: drafts 0 .. a - 1 equal the tokens drawn from the rows before them
                 int a = 0;
                 int32_t next;
@@ -351,6 +419,15 @@ public:
                     next = ids[a];
                     for (int j = 0; j < a; ++j) smp.accept(in[1 + j]);
                     smp.accept(next);
+                } else if (tkK > 1) {
+                    m.topk_rows(m.logits_n(0), 1 + nd, tkK, ki.data(), kv.data());
+                    for (int i = 0;; ++i) {
+                        const int32_t y = smp.sample_topk(&ki[(size_t) i * tkK], &kv[(size_t) i * tkK], tkK);
+                        smp.accept(y);
+                        if (i < nd && y == in[1 + i] && !glimmer_end(y)) { ++a; continue; }
+                        next = y;
+                        break;
+                    }
                 } else {
                     for (int i = 0;; ++i) {
                         const int32_t y = draw(i);
@@ -360,7 +437,11 @@ public:
                         break;
                     }
                 }
-                if (nd > 0) m.commit(1 + a);
+                if (nd > 0) {
+                    m.commit(1 + a);
+                    defer_tap_ = false;
+                    if (dft_) dft_->ingest(dctx_, m.tap_buffer(), 1 + a, m.tap_pos0());
+                }
                 cur_.insert(cur_.end(), in.begin(), in.begin() + 1 + a);
                 ix_.extend(cur_);
                 if (dft_ && dctx_.hi > m.n_past()) DFlash2Drafter::trim(dctx_, m.n_past());
@@ -402,6 +483,111 @@ private:
         try { m_->reset(); } catch (...) {}
         cur_.clear(); cur_imgs_.clear(); ix_.clear();
         if (dft_) dctx_.reset();
+        if (ck_) ck_->clear();   // the global layers' rows may be anything
+    }
+
+    // ---- checkpoints: rank 0's rings, DFlash-2's ring, its bounds (a small buffer, so they travel with the bytes); then rank 1's
+    void init_ckpt() {
+        if (getenv("G9_GL_CKPT") && atoi(getenv("G9_GL_CKPT")) == 0) return;
+        if (const char * e = getenv("G9_GL_CKPT_MIN")) ck_min_ = std::max(1, atoi(e));
+        part_[0] = m_->state_regions(0);
+        part_[1] = m_->state_regions(1);
+        if (dft_) {
+            dft_->alloc_ctx(dctx_);
+            part_[0].push_back({dctx_.ring.p, dctx_.ring.n});
+            if (dft_->tsplit()) part_[1].push_back({dctx_.ring1.p, dctx_.ring1.n, m_->peer_stream()});
+        }
+        G9_CK(hipSetDevice(dev_));
+        bounds_.alloc(sizeof(DFlash2Ctx::Bounds));
+        part_[0].push_back({bounds_.p, sizeof(DFlash2Ctx::Bounds)});
+        std::vector<StateRegion> all = part_[0];
+        all.insert(all.end(), part_[1].begin(), part_[1].end());
+        size_t b[2] = {0, 0};
+        for (int k = 0; k < 2; ++k) for (auto & x : part_[k]) b[k] += x.bytes;
+        ck_ = std::make_unique<CheckpointStore>(all, getenv("G9_GL_CKPT_VRAM") ? std::max(0, atoi(getenv("G9_GL_CKPT_VRAM"))) : 0, ckpt_host_bytes());
+        fprintf(stderr, "g9-server: Muse Glimmer: %.0f MB a checkpoint%s%s\n", (b[0] + b[1]) / 1048576.0,
+                sys_checkpoint ? ", one where the system prompt ends" : "", edit_checkpoint ? ", one before the last message's end" : "");
+        if (chat_resume_mb > 0) {
+            const int ranks = part_[1].empty() ? 1 : 2;
+            for (int k = 0; k < ranks; ++k) arch_[k] = std::make_unique<ConvArchive>((chat_resume_mb << 20) / ranks, b[k]);
+            part_bytes_ = b[0];
+            fprintf(stderr, "g9-server: Muse Glimmer: chat resume: up to %zu MB of host RAM\n", chat_resume_mb);
+        }
+    }
+    hipStream_t part_stream(int k) const { return k ? m_->peer_stream() : m_->stream(); }
+    void put_bounds() {   // before a copy of the state
+        const DFlash2Ctx::Bounds b = dctx_.bounds();
+        G9_CK(hipMemcpyWithStream(bounds_.p, &b, sizeof(b), hipMemcpyHostToDevice, m_->stream()));
+    }
+    void got_state(int n) {   // the regions hold the state at n tokens again
+        DFlash2Ctx::Bounds b{};
+        G9_CK(hipMemcpyWithStream(&b, bounds_.p, sizeof(b), hipMemcpyDeviceToHost, m_->stream()));
+        m_->set_restored(n);
+        if (dft_) dctx_.set_bounds(b);
+    }
+    // the longest checkpoint within T[0 .. L), its images the request's; its length (0: none, the state as it was)
+    size_t restore(const std::vector<int32_t> & T, size_t L, const std::vector<ImgKey> & req) {
+        if (!ck_ || L == 0) return 0;
+        const size_t n = ck_->restore_longest(std::vector<int32_t>(T.begin(), T.begin() + L), m_->stream(),
+                                              [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
+        if (n > 0) got_state((int) n);
+        return n;
+    }
+    // --sys-checkpoint: the prompt's first message is the system prompt with the tools (glimmer_chat render): it ends where the second one starts
+    static int sys_end(const std::vector<int32_t> & T, int given) {
+        if (given > 0) return given;
+        for (size_t i = 0, k = 0; i < T.size(); ++i) if (T[i] == g9::glimmer::tok::kStart && ++k == 2) return (int) i;
+        return 0;
+    }
+
+    // ---- chat resume (as Engine::archive): the conversation the state holds, past `keep` tokens about to be rewritten. Its
+    // checkpoints there and the state itself, with the global layers' rows; each card's part in its own archive
+    void archive(size_t keep) {
+        Glimmer & m = *m_;
+        const size_t lim = cur_.size(), least = keep + (size_t) std::max(1, chat_resume_min);
+        if (m.n_past() != (int) lim || lim < least) return;
+        std::vector<ConvArchive::Point> pts[2];
+        size_t n = 0;
+        ck_->each_prefix_of(cur_, least - 1, lim, [&](size_t k, const void * p, bool host) {
+            pts[0].push_back({k, p, host});
+            pts[1].push_back({k, (const uint8_t *) p + part_bytes_, host});
+            n = std::max(n, k);
+        });
+        if (n < lim) { put_bounds(); for (auto & p : pts) p.push_back({lim, nullptr, false}); n = lim; }
+        if (std::any_of(cur_.begin(), cur_.begin() + n, [](int32_t t) { return t < 0; })) return;   // image rows
+        const auto ta = clk::now();
+        bool ok = true;
+        for (int k = 0; k < 2 && ok; ++k)
+            if (arch_[k]) ok = arch_[k]->put(cur_, m.seq_regions(k, (int) n), pts[k], part_stream(k), part_[k]);
+        fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %s %zu tokens (%zu states) in %.1f ms; %zu kept, %.0f MB\n", ok ? "kept" : "could not keep", n,
+                pts[0].size(), std::chrono::duration<double, std::milli>(clk::now() - ta).count(), arch_[0]->entries(),
+                (arch_[0]->bytes_used() + (arch_[1] ? arch_[1]->bytes_used() : 0)) / 1048576.0);
+    }
+    // a kept conversation that covers more of T than the L tokens (or the checkpoint below them) this state can give; L: what it then holds
+    bool resume(const std::vector<int32_t> & T, size_t & L) {
+        Glimmer & m = *m_;
+        const bool here = m.n_past() == (int) cur_.size() && (L == cur_.size() || m.rewind_floor((int) L) == (int) L);
+        const size_t have = here ? L : ck_->longest(std::vector<int32_t>(T.begin(), T.begin() + L));
+        ConvArchive::Ref ref[2];
+        size_t n = arch_[0]->find(T, T.size() - 1, ref[0]);
+        while (n > 0 && arch_[1]) {   // the longest both cards have
+            const size_t n1 = arch_[1]->find(T, n, ref[1]);
+            if (n1 == n) break;
+            n = n1 > 0 ? arch_[0]->find(T, n1, ref[0]) : 0;
+        }
+        if (n <= have) return false;
+        const auto ta = clk::now();
+        for (int k = 0; k < 2; ++k)
+            if (arch_[k]) arch_[k]->load(ref[k], m.seq_regions(k, (int) n), part_[k], part_stream(k));
+        got_state((int) n);
+        cur_.assign(T.begin(), T.begin() + n);
+        cur_imgs_.clear();
+        ck_->clear();   // taken over the rows just replaced
+        ck_->save(cur_, m.stream());
+        L = n;
+        fprintf(stderr, "g9-server: Muse Glimmer: chat resume: %zu tokens restored from host RAM in %.1f ms\n", n,
+                std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+        return true;
     }
     GGUFFile f_;
     ModelConfig mc_;
@@ -412,12 +598,20 @@ private:
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     LookupIndex ix_;                // cur_, for lookup drafts
     GlLookGate gate_;               // lookup vs DFlash-2
+    std::vector<StateRegion> part_[2];   // a checkpoint's regions, by card
+    size_t part_bytes_ = 0;              // ... of card 0
+    DevBuf bounds_;                      // DFlash2Ctx::Bounds, as a region
+    int ck_min_ = 512;                   // G9_GL_CKPT_MIN
+    std::unique_ptr<CheckpointStore> ck_;
+    std::unique_ptr<ConvArchive> arch_[2];
     int n_ctx_, dev_ = 0;
+    bool defer_tap_ = false;
     LiveSlot live_;
     std::mutex mu_;
 };
 
-// --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder on the CPU, an
+// --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder on the CPU, or with
+// G9_VISION_GPU=1 its tower on the home card (glimmer_vision_gpu.inc; the CPU when the card has no room), an
 // encoder cache keyed by the image file's SHA-256 (G9_GL_VCACHE_MB, default 1024: Claude Code sends every image of a chat
 // with every turn). Encoding is serialised (each call already uses every OpenMP thread).
 struct GlimmerImages {
@@ -433,8 +627,15 @@ struct GlimmerImages {
         if (const char * e = getenv("G9_GL_VTHREADS")) o.n_threads = atoi(e);
         if (const char * e = getenv("G9_GL_IMAGE_MAX_TOKENS")) o.max_tokens = std::max(16, std::min(4096, atoi(e)));
         enc = std::make_unique<g9::GlimmerVisionEncoder>(path, o);
-        fprintf(stderr, "g9-server: Muse Glimmer vision: %s (%zu tensors, %.2f GB, CPU, at most %d rows an image)\n", path.c_str(),
-                enc->n_tensors_bound(), enc->weight_bytes() / 1e9, o.max_tokens);
+        std::string where = "CPU";
+        if (getenv("G9_VISION_GPU") && atoi(getenv("G9_VISION_GPU")) != 0) {   // made after the engine: the first card's room is what is left
+            const char * ts = getenv("G9_TSPLIT");
+            where = "";
+            if (enc->enable_gpu(ts && *ts ? atoi(ts) : 0, where)) where = "GPU: " + where;
+            else where = "CPU, as the GPU encoder is not possible: " + where;
+        }
+        fprintf(stderr, "g9-server: Muse Glimmer vision: %s (%zu tensors, %.2f GB, %s, at most %d rows an image)\n", path.c_str(),
+                enc->n_tensors_bound(), enc->weight_bytes() / 1e9, where.c_str(), o.max_tokens);
     }
     static bool is_glimmer(const std::string & mmproj) {
         const std::string t = g9::GlimmerVisionEncoder::probe_projector_type(mmproj);
@@ -481,7 +682,7 @@ struct GlimmerImages {
         Ent e;
         e.n = o.n_tokens;
         e.rows = std::make_shared<const std::vector<float>>(std::move(o.embd));
-        fprintf(stderr, "g9-server: Muse Glimmer image %dx%d -> %dx%d px, %d rows (%dx%d), encoded in %.0f ms\n", w, h, o.in_w, o.in_h, o.n_tokens, o.nx, o.ny, ms);
+        fprintf(stderr, "g9-server: Muse Glimmer image %dx%d -> %dx%d px, %d rows (%dx%d), encoded in %.0f ms (%s)\n", w, h, o.in_w, o.in_h, o.n_tokens, o.nx, o.ny, ms, o.gpu ? "GPU" : "CPU");
         const size_t b = e.rows->size() * 4;
         if (cap > 0 && b <= cap) {
             lru.push_front(id);

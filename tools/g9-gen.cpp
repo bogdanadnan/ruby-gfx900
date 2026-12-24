@@ -9,6 +9,8 @@
 #include "nemochonk.h"
 #include "glimmer_chat.h"
 #include "../src/models/muse-glimmer/dflash2.h"
+#include "flint.h"
+#include "flint_spec.h"
 #include "text.h"
 #include "fit.h"
 #include "mtp_head.h"
@@ -100,17 +102,41 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         G9_CK(hipSetDevice(m.home_device()));
         std::unique_ptr<DFlash2Drafter> dft;
         DFlash2Ctx dctx;
+        bool defer_tap = false;
         if (!dflash.empty()) {
             DFlash2Target tg;
             tg.embed = DFlash2Target::embed_from(f, f.at("token_embd.weight"));
             tg.lm_head = [&m](const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_raw(h, hq8, rows, lg, ld, st); };
+            if (m.tsplit() && m.lm_split()) {
+                tg.peer.dev0 = m.home_device();
+                tg.peer.dev1 = m.peer_device();
+                tg.peer.st1 = m.peer_stream();
+                tg.peer.lm_split = true;
+                tg.peer.v_loc0 = m.lm_local_vocab(0);
+                tg.peer.v_loc1 = m.lm_local_vocab(1);
+                tg.peer.v_off1 = m.lm_vocab_off(1);
+                tg.peer.ts_sum = [&m](int r, float * x, size_t n, hipStream_t s) { m.ts_sum_rank(r, x, n, s); };
+                tg.peer.ts_next_slot = [&m](int r) {
+                    GlTsSlot gs = m.ts_next_slot(r);
+                    return DflTsSlot{gs.mine, gs.other, gs.f_mine, gs.f_other, gs.err, gs.limit, gs.seq};
+                };
+                tg.peer.ts_exec = [&m](const std::function<void()> & f0, const std::function<void()> & f1) { m.ts_exec(f0, f1); };
+                tg.peer.lm_head_local = [&m](int r, const float * h, const void * hq8, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_local(r, h, hq8, rows, lg, ld, st); };
+                if (m.lm_w4_ok())
+                    tg.peer.lm_head_local_y = [&m](int r, const uint32_t * ylg, int rows, float * lg, int64_t ld, hipStream_t st) { m.lm_head_local_y(r, ylg, rows, lg, ld, st); };
+                tg.peer.tap_buffer_rank = [&m](int r) { return m.tap_buffer_rank(r); };
+            }
             DFlash2Drafter::Opts op;
             op.n_max = std::max(1, std::min(dfl2::P, dfl_n_max));
             dft = std::make_unique<DFlash2Drafter>(dflash, m.n_vocab(), tg, m.stream(), op);
             if (!getenv("G9_DFL_GEMM") || atoi(getenv("G9_DFL_GEMM")) != 0) dft->set_gemm(m.gemm_ptr());
+            if (dft->tsplit()) m.set_tap_both(true);
             m.set_tap_layers(std::vector<int>(dft->taps(), dft->taps() + dfl2::NTAP));
-            m.on_tap = [&](const float * rows, int n, int pos0) { dft->ingest(dctx, rows, n, pos0); };
-            fprintf(stderr, "g9-gen: DFlash-2 drafter %s, up to %d drafts a cycle\n", dflash.c_str(), op.n_max);
+            if (dft->tsplit())
+                m.set_on_tap_rank([&](int r, const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest_rank(r, dctx, rows, n, pos0); });
+            else
+                m.on_tap = [&](const float * rows, int n, int pos0) { if (!defer_tap) dft->ingest(dctx, rows, n, pos0); };
+            fprintf(stderr, "g9-gen: DFlash-2 drafter %s, up to %d drafts a cycle%s\n", dflash.c_str(), op.n_max, dft->tsplit() ? " (tensor-split)" : "");
         }
         print_vram_use("g9-gen");
         const int V = m.n_vocab();
@@ -165,12 +191,29 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             return bad ? 2 : 0;
         }
         Sampler smp(sp, V);
-        std::vector<float> lg(V);
+        const int tkK = smp.topk_needed();
+        std::vector<float> lg(tkK > 0 ? 0 : V);
+        std::vector<int32_t> ki(tkK > 0 ? tkK : 0);
+        std::vector<float> kv(tkK > 0 ? tkK : 0);
         auto t0 = clk::now();
-        m.prefill(toks.data(), (int) toks.size());
+        const int ntok = (int) toks.size();
+        if (dft && ntok > dfl2::CAP) {
+            const int ch = m.pchunk();
+            for (int a = 0; a < ntok; a += ch) {
+                const int cnt = std::min(ch, ntok - a);
+                m.set_tap_enabled(a + cnt > ntok - dfl2::CAP);
+                m.prefill(toks.data() + a, cnt);
+            }
+            m.set_tap_enabled(true);
+        } else {
+            m.prefill(toks.data(), ntok);
+        }
         for (int32_t t : toks) smp.accept(t);
         smp.begin_reply();
-        m.logits_to_host(lg.data());
+        int32_t first_tok = -1;
+        if (tkK == 1) m.argmax_rows(1, &first_tok);
+        else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); first_tok = smp.sample_topk(ki.data(), kv.data(), tkK); }
+        else { m.logits_to_host(lg.data()); first_tok = smp.sample(lg.data()); }
         auto t1 = clk::now();
         if (!chat && !pfile) printf("%s", prompt.c_str());
         fflush(stdout);
@@ -179,7 +222,7 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         double dfl_ms = 0, d_warm = 0;
         if (lookup || dft) {   // greedy: pending token + drafts (lookup first, else DFlash-2) through forward_n; keep the agreed ones
             std::vector<int32_t> hist(toks.begin(), toks.end());
-            int32_t pend = (int32_t) (std::max_element(lg.begin(), lg.end()) - lg.begin());
+            int32_t pend = first_tok;
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t dd[dfl2::P];
             while (n < n_gen && !is_end(pend)) {
@@ -195,12 +238,14 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
                     std::copy(dd, dd + nd, in.begin() + 1);
                     src = nd > 0 ? 2 : 0;
                 }
+                defer_tap = (dft != nullptr);
                 m.forward_n(in.data(), 1 + nd);
                 m.argmax_rows(1 + nd, ids.data());
                 int a = 0;
                 while (a < nd && ids[a] == in[1 + a]) ++a;   // drafts 0 .. a - 1 verified
                 m.commit(1 + a);
-                if (dft) DFlash2Drafter::trim(dctx, m.n_past());   // the verify's rows past the kept ones
+                defer_tap = false;
+                if (dft) dft->ingest(dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
                 ++cycles; drafted += nd; accepted += a;
                 if (src == 1) { ++c_lk; a_lk += a; } else if (src == 2) { ++c_dfl; a_dfl += a; }
                 bool eog = false;
@@ -214,15 +259,18 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             }
         } else {
             double d_first = 0;
+            int32_t t = first_tok;
             for (; n < n_gen; ++n) {
                 const auto c0 = clk::now();
-                const int32_t t = smp.sample(lg.data());
                 smp.accept(t);
                 if (is_end(t)) break;
                 printf("%s", tx.piece(t).c_str());
                 fflush(stdout);
+                if (n + 1 >= n_gen) { ++n; break; }
                 m.decode(t);
-                m.logits_to_host(lg.data());
+                if (tkK == 1) m.argmax_rows(1, &t);
+                else if (tkK > 1) { m.topk_rows(m.logits_n(0), 1, tkK, ki.data(), kv.data()); t = smp.sample_topk(ki.data(), kv.data(), tkK); }
+                else { m.logits_to_host(lg.data()); t = smp.sample(lg.data()); }
                 if (n == 0) d_first = std::chrono::duration<double>(clk::now() - c0).count();   // the decode kernels load here
             }
             d_warm = d_first;
@@ -320,6 +368,152 @@ int main(int argc, char ** argv) {
     GGUFFile f;
     f.open(argv[1]);
     ModelConfig mc = load_config(f);
+    if (mc.arch == Arch::FLINT) {   // Flint: plain decode, the prompt in chunks of G9_FLINT_UB tokens
+        if (mtp_d < 0) mtp_d = 0;
+        if (mtp_d || check_n || batch || !image.empty()) { fprintf(stderr, "g9-gen: Flint runs plain decode, --pp, --depth and --check-pf only\n"); return 1; }
+        // In --pp mode the file contains multiple distinct prompt windows.
+        const int64_t needed = pp > 0 && !check_pf_ ? (int64_t) pp : (int64_t) toks.size() + n_gen;
+        if (depth < 0 || (int64_t) depth + needed > n_ctx) { fprintf(stderr, "depth + prompt + n exceeds ctx %d\n", n_ctx); return 1; }
+        FlintOptions fo; fo.n_ctx = n_ctx;
+        if (getenv("G9_FLINT_UB")) fo.n_ubatch = atoi(getenv("G9_FLINT_UB"));
+        FlintSpec fs; fs.init(0);   // G9_FLINT_SPEC=k: drafts copied from the context, k a cycle at most (flint_spec.h)
+        fs.dmax = std::max(0, std::min(fs.dmax, fo.n_ubatch - 1));
+        if (fs.dmax > 0) fo.spec_rows = fs.dmax + 1;
+        if (check_pf_) fo.all_logits = true;
+        try {
+        Flint m(f, mc.flint, fo);
+        if (check_pf_) {
+            const int V = m.n_vocab();
+            std::vector<std::vector<float>> la;
+            std::vector<float> row(V), all((size_t) toks.size() * V);
+            for (int32_t t : toks) { m.decode(t); m.logits_to_host(row.data()); la.push_back(row); }
+            m.reset();
+            for (size_t j0 = 0; j0 < toks.size(); j0 += m.n_ubatch()) {
+                const int n = (int) std::min(toks.size() - j0, (size_t) m.n_ubatch());
+                m.forward(toks.data() + j0, n, true);
+                for (int t = 0; t < n; ++t) m.logits_to_host(all.data() + (j0 + t) * V, t);
+            }
+            return check_pf(la, all, V);
+        }
+        print_vram_use("g9-gen");
+        auto fill = [&](int n, uint32_t r) {   // n random tokens through forward in n_ubatch chunks
+            std::vector<int32_t> rt(n);
+            for (auto & t : rt) { r = r * 1664525u + 1013904223u; t = (int32_t) (r % (uint32_t) m.n_vocab()); }
+            for (int j0 = 0; j0 < n; j0 += m.n_ubatch()) m.forward(rt.data() + j0, std::min(m.n_ubatch(), n - j0), false);
+        };
+        if (pp > 0) {   // warm-up + 2 timed runs, after depth tokens (untimed)
+            const bool text = getenv("G9_PP_TEXT") && atoi(getenv("G9_PP_TEXT"));
+            const bool server = getenv("G9_PP_SERVER") && atoi(getenv("G9_PP_SERVER"));
+            const int off = text && getenv("G9_PP_OFF") ? atoi(getenv("G9_PP_OFF")) : 0;
+            if (off < 0 || (text && (int64_t) depth + pp + 2LL * off > (int64_t) toks.size())) {
+                fprintf(stderr, "Flint: invalid prefill offset or insufficient prompt text\n");
+                return 1;
+            }
+            auto read_text = [&](size_t start, int count) {
+                for (int i = 0; i < count; i += m.n_ubatch())
+                    m.forward(toks.data() + start + i, std::min(m.n_ubatch(), count - i), false);
+            };
+            for (int run = 0; run < 3; ++run) {
+                m.reset();
+                if (depth > 0) {
+                    if (text) read_text(0, depth); else fill(depth, 777u);
+                    G9_CK(hipStreamSynchronize(m.stream()));
+                }
+                auto a = clk::now();
+                if (text) {
+                    const size_t pos = depth + (size_t)(2 - run) * off;
+                    read_text(pos, pp - int(server));
+                    if (server) m.decode(toks[pos + pp - 1]);
+                } else fill(pp, 12345u);
+                G9_CK(hipStreamSynchronize(m.stream()));
+                const double s = std::chrono::duration<double>(clk::now() - a).count();
+                fprintf(stderr, "pp%d @ depth %d run %d: %.3f s (%.1f tok/s)\n", pp, depth, run, s, pp / s);
+            }
+            return 0;
+        }
+        if (depth > 0) { fill(depth, 777u); G9_CK(hipStreamSynchronize(m.stream())); }
+        Sampler smp(sp, m.n_vocab());
+        std::vector<float> lg(m.n_vocab());
+        auto t0 = clk::now();
+        for (size_t j0 = 0; j0 < toks.size(); j0 += m.n_ubatch()) {
+            const int n = (int) std::min(toks.size() - j0, (size_t) m.n_ubatch());
+            m.forward(toks.data() + j0, n, false);
+        }
+        for (int32_t t : toks) smp.accept(t);
+        smp.begin_reply();
+        m.logits_to_host(lg.data());
+        auto t1 = clk::now();
+        if (!chat && !pfile) printf("%s", prompt.c_str());
+        fflush(stdout);
+        int n = 0;
+        if (fs.dmax > 0) {   // speculative: the pending token and the drafts copied from the context in one forward
+            std::vector<int32_t> hist(toks.begin(), toks.end());
+            fs.begin();
+            int32_t t = smp.sample(lg.data());
+            for (bool done = false; !done;) {
+                smp.accept(t);
+                fs.tok(t);
+                if (tx.is_eog(t)) break;
+                printf("%s", tx.piece(t).c_str());
+                fflush(stdout);
+                if (++n >= n_gen) break;
+                hist.push_back(t);
+                int32_t dr[8], rows[8];
+                const int nd = fs.choose(dr, std::min({fs.find(hist.data(), (int) hist.size(), dr), n_gen - n, m.verify_rows(fs.dmax + 1) - 1}));
+                ++fs.steps;
+                const auto ta = clk::now();
+                if (nd == 0) {
+                    m.decode(t); m.logits_to_host(lg.data()); t = smp.sample(lg.data());
+                    fs.time(0, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+                    continue;
+                }
+                rows[0] = t;
+                std::copy(dr, dr + nd, rows + 1);
+                const int p0 = m.n_past();
+                m.forward(rows, nd + 1, true);
+                int j = 0;
+                for (;;) {
+                    m.logits_to_host(lg.data(), j);
+                    const int32_t u = smp.sample(lg.data());
+                    if (j < nd && u == dr[j]) {   // the draft is the sampler's own pick: kept
+                        smp.accept(u);
+                        fs.tok(u);
+                        ++j;
+                        if (tx.is_eog(u)) { done = true; break; }
+                        printf("%s", tx.piece(u).c_str());
+                        hist.push_back(u);
+                        if (++n >= n_gen) { done = true; break; }
+                        continue;
+                    }
+                    t = u;
+                    break;
+                }
+                fflush(stdout);
+                fs.seen(nd, j);
+                m.set_n_past(p0 + j + 1);
+                if (!done) fs.time(nd, std::chrono::duration<double, std::milli>(clk::now() - ta).count());
+            }
+        } else
+        for (; n < n_gen; ++n) {
+            const int32_t t = smp.sample(lg.data());
+            smp.accept(t);
+            if (tx.is_eog(t)) break;
+            printf("%s", tx.piece(t).c_str());
+            fflush(stdout);
+            m.decode(t);
+            m.logits_to_host(lg.data());
+        }
+        auto t2 = clk::now();
+        if (fs.dmax > 0)
+            fprintf(stderr, "\n\nspec: %ld steps, %ld verifies, %ld drafts, %ld kept (%.0f %%), %.2f tokens a step, copy rate %.2f, ms %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n",
+                    fs.steps, fs.cyc, fs.drafted, fs.kept, fs.drafted ? 100.0 * fs.kept / fs.drafted : 0.0, fs.steps ? (double) n / fs.steps : 0.0, fs.rate(),
+                    fs.ms[0], fs.ms[1], fs.ms[2], fs.ms[3], fs.ms[4], fs.ms[5], fs.ms[6], fs.ms[7]);
+        const double tp = std::chrono::duration<double>(t1 - t0).count(), tg = std::chrono::duration<double>(t2 - t1).count();
+        fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
+                toks.size() / tp, n, tg, n / tg);
+        } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+        return 0;
+    }
     if (mc.arch == Arch::INKLING) {   // Inkling 2 Mini: plain decode only (prompt token by token)
         if (mtp_d < 0) mtp_d = 0;
         if (mtp_d || check_n || batch || depth || pp || !image.empty()) {
@@ -331,6 +525,7 @@ int main(int argc, char ** argv) {
         if (getenv("G9_INK_UB")) io.n_ubatch = atoi(getenv("G9_INK_UB"));
         if (check_pf_) io.all_logits = true;
         try {
+        vram_limit_from_env();
         Inkling m(f, mc.ink, io);
         if (check_pf_) {
             const int V = m.n_vocab();
@@ -512,6 +707,19 @@ int main(int argc, char ** argv) {
         joint = mc.qwen.qwen4 && !hd.path.empty() && hd.gap > 0 && mtp_gap < 0 && !getenv("G9_MTP_GAP");
         mtp_d = ms.depth; mtp_file = mtp_d > 0 ? hd.path : "";
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
+    if (pp > 0) {
+        if (depth < 0 || (int64_t) depth + pp > n_ctx) {
+            fprintf(stderr, "g9-gen: depth + pp (%d + %d) exceeds --ctx %d (pass --ctx %lld or larger)\n",
+                    depth, pp, n_ctx, (long long) depth + pp);
+            return 1;
+        }
+    } else if (batch == 0 && image.empty()) {
+        const int64_t need = (check_n || check_pf_) ? (int64_t) toks.size() : (int64_t) toks.size() + n_gen;
+        if (depth < 0 || (int64_t) depth + need > n_ctx) {
+            fprintf(stderr, "g9-gen: depth + prompt%s exceeds --ctx %d\n", (check_n || check_pf_) ? "" : " + n", n_ctx);
+            return 1;
+        }
+    }
     try {
         vram_limit_from_env();
         const char * sl = getenv("G9_LAYERS");
@@ -526,6 +734,7 @@ int main(int argc, char ** argv) {
     QwenOptions o; o.n_ctx = n_ctx; o.load_mtp = mtp_d > 0; o.mtp_path = mtp_file; o.kv_q8 = kv_q8;
     if (batch > 0) o.n_slots = batch;
     o.dflash_path = dflash;
+    try {
     Qwen35 m(f, mc.qwen, o);
     print_vram_use("g9-gen");
     if (!image.empty()) {   // image + text prompt: vision encoder (mtmd, CPU), our prefill_embd, plain decode
@@ -914,4 +1123,5 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "\n\nprefill %zu tokens %.2f s (%.1f tok/s)   decode %d tokens %.2f s (%.1f tok/s)\n", toks.size(), tp,
             toks.size() / tp, n, tg, n / tg);
     return 0;
+    } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
 }

@@ -54,12 +54,14 @@ struct Q4Graphs {
     uint64_t key = 0;
     Q4Step v{};             // its values (the host's copy)
     int nch = 0, nblk = 0;  // the sizes its grids are made for: key chunks (dense), blocks (QSA)
+    int ch = 0;             // Qwen3.8-27B (graph27.inc): the key chunk size of decode()'s attention, the pass's key's
+    bool q27 = false;       // these are Qwen3.8-27B's graphs (graph27.inc)
     long passes = 0, plain = 0, cap_us = 0;
     static Q4Graphs * own[16];
     ~Q4Graphs() {
         if (dev >= 0) own[dev] = nullptr;
         static const bool st = getenv("G9_GRAPH_STAT") != nullptr;
-        if (st) fprintf(stderr, "qwen4 graphs: %ld passes, %ld of them plain; %d graphs captured in %.1f ms, %lld launches of them\n", passes, plain, dg.captures(), cap_us / 1e3, (long long) dg.replays());
+        if (st) fprintf(stderr, "%s graphs: %ld passes, %ld of them plain; %d graphs captured in %.1f ms, %lld launches of them\n", q27 ? "qwen3.8-27b" : "qwen4", passes, plain, dg.captures(), cap_us / 1e3, (long long) dg.replays());
     }
 };
 Q4Graphs * Q4Graphs::own[16] = {};
@@ -155,7 +157,7 @@ bool Qwen35::q4g_begin(int mode, int n, int row) {
 void Qwen35::q4g_end() {
     if (!q4g_on()) return;
     q4g_->on = false;
-    comm_->dg[ts_rank_] = false;
+    if (comm_) comm_->dg[ts_rank_] = false;   // (one card: Qwen3.8-27B, graph27.inc)
 #ifdef G9_GFX900
     m9_.rel = false;
 #endif
@@ -166,7 +168,11 @@ template <class F> void Qwen35::q4g_run(F f) {
     Q4Graphs & G = *q4g_;
     Q4Graphs::Seg & S = G.segs[G.key];
     const int r = ts_rank_;
-    TsComm & C = *comm_;
+    // TsComm's counters of this card; one card (Qwen3.8-27B, graph27.inc) has none: zeros that nothing moves
+    uint32_t q1 = 0, q2 = 0, q3 = 0;
+    bool nog1 = false;
+    uint32_t & cs1 = comm_ ? comm_->seq[r] : q1, & cs2 = comm_ ? comm_->seq2[r] : q2, & cs3 = comm_ ? comm_->seq3[r] : q3;
+    bool & nog = comm_ ? comm_->nog[r] : nog1;
     uint32_t * const m9q =
 #ifdef G9_GFX900
         &m9_.seq, * const m9p = &m9_.pre;
@@ -176,13 +182,13 @@ template <class F> void Qwen35::q4g_run(F f) {
     // the host's side of a pass: how far it is (get), and back there or on by as much as another (set)
     auto get = [&] {
         Q4Graphs::Seg a;
-        a.seq = C.seq[r]; a.seq2 = C.seq2[r]; a.seq3 = C.seq3[r]; a.gen = rs_gen_; a.kstep = (uint32_t) kstep_;
+        a.seq = cs1; a.seq2 = cs2; a.seq3 = cs3; a.gen = rs_gen_; a.kstep = (uint32_t) kstep_;
         a.q8 = q8_src_; a.inj = hinj_p_; a.qst = qst_;
         if (m9q) { a.m9 = *m9q; a.pre = *m9p; }
         return a;
     };
     auto set = [&](const Q4Graphs::Seg & a) {
-        C.seq[r] = a.seq; C.seq2[r] = a.seq2; C.seq3[r] = a.seq3; rs_gen_ = a.gen; kstep_ = (int) a.kstep;
+        cs1 = a.seq; cs2 = a.seq2; cs3 = a.seq3; rs_gen_ = a.gen; kstep_ = (int) a.kstep;
         q8_src_ = a.q8; hinj_p_ = a.inj; qst_ = a.qst;
         if (m9q) { *m9q = a.m9; *m9p = a.pre; }
     };
@@ -196,10 +202,10 @@ template <class F> void Qwen35::q4g_run(F f) {
     }
     // plainly; a key's first pass also makes the buffers of a first use, which no graph may hold
     static const int aft = getenv("G9_Q4_GRAPH_AFTER") ? std::max(1, atoi(getenv("G9_Q4_GRAPH_AFTER"))) : 1;
-    C.nog[r] = false;
+    nog = false;
     if (S.seen && DGraphs::checking()) G.dg.launch(G.key, st_, f);
     else f();
-    if (C.nog[r]) S.no = true;
+    if (nog) S.no = true;
     if (S.ready || S.no || S.seen++ < aft) return;
     // and captured while the GPU runs it: the host's side once more from where the pass began, to the same end
     const auto t0 = std::chrono::steady_clock::now();

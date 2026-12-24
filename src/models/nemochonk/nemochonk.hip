@@ -15,8 +15,8 @@
 #include <chrono>
 #include <vector>
 
-#include "mv_prelude.inc"   // the v4 matvec helpers (mv_fast.inc), reused by the fused expert kernel
-#include "mv_fast.inc"
+#include "mv_fast.inc"      // upstream: self-contained (opens and closes namespace g9)
+#include "nm_prelude.inc"    // the v4 matvec helpers the fused expert kernel reuses; opens namespace g9 (this file closes it)
 
 // the per-token values of a recorded decode step, on the card (dgraph.h's rules): the position the KV store and the
 // attention read, and the bases the barrier targets and the sequence numbers of a step are offsets from. Written by

@@ -1,6 +1,6 @@
 # Models: `ruby pull`, `ruby list`, `ruby serve`
 
-Ruby picks the quant and the settings for you. `ruby pull` looks at your gfx906 cards, picks the best tested file
+Ruby picks the quant and the settings for you. `ruby pull` looks at your `gfx900` (Vega 10) cards, picks the best tested file
 of a model for them, downloads it from Hugging Face (resumable, sha256 checked) and prints the exact server
 command. `ruby serve` then serves every model you pulled from one OpenAI-compatible endpoint, loading each one when
 a request asks for it.
@@ -9,7 +9,7 @@ In the Docker image these are subcommands. Make an alias once:
 
 ```bash
 mkdir -p ~/models
-alias ruby="docker run --rm -it --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest"
+alias ruby="docker run --rm -it --user $(id -u):$(id -g) -v ~/models:/models ghcr.io/vega-bench/ruby-gfx900:latest"
 ```
 
 `pull`, `list`, `add` and `remove` need no GPU access and no port: they read the cards from `/sys`. With `--user` the
@@ -18,12 +18,22 @@ files are yours, and `ruby list` works while a server holds port 8080. `ruby ser
 
 From a clone of this repo, `python3 scripts/ruby.py` does the same with `~/models` (or `--models-dir`).
 
+## Local GGUF models (Muse Glimmer 1.5, Flint 40B, Clef-2)
+
+- **Muse Glimmer 1.5 30B** (dense 52-layer QAT INT4, `G9_TSPLIT=0,1` on dual 16 GiB `gfx900`): mount the GGUF, optional DFlash-2 drafter (`--dflash-file`), and optional ViT-G/14 vision projector (`--mmproj`, GPU-accelerated by default via `G9_VISION_GPU=1`). Check per-card context fit with `G9_TSPLIT=0,1 g9-info Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --fit gpu --dflash-file dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`.
+- **[Flint 40B](../models/flint/README.md)** runs one chat on one card. Thanks to @aberthondeleo for the forward pass and server in [#45](https://github.com/G0ldd1/ruby-gfx906/pull/45). The experimental port missed the accuracy targets and can repeat tool calls.
+- **[Clef-2](../models/clef-2/README.md)** scores a list of choices through `/v1/systemone` on one card. Thanks to @tolylee for the [prototype and reference adapter](https://github.com/G0ldd1/ruby-gfx906/discussions/46). This is a decision service, separate from chat.
+
+Use the linked commands (or the [README Quickstart](../README.md#quickstart-prebuilt-docker--rocm-634)) with local GGUFs. These models do not have `ruby pull` aliases yet.
+
 ## Pull a model
 
 ```bash
 ruby pull qwen4 --dry-run     # the plan: quant, layout, context, files, command; downloads nothing
 ruby pull qwen4               # download and record it
 ```
+
+For [Qwen3.5 9B and 4B](../models/qwen3.5/README.md), mount the GGUF directly. These models have no `ruby pull` alias yet.
 
 Models: `qwen4` (Qwen4-35B-A3B), `qwen3.8-27b` (Qwen3.8-27B), `inkling` (Inkling 2 Mini). What it picks:
 
@@ -34,7 +44,7 @@ Models: `qwen4` (Qwen4-35B-A3B), `qwen3.8-27b` (Qwen3.8-27B), `inkling` (Inkling
 | 2 x 16 GB | UD-Q4_K_XL split across both cards, 64K | UD-IQ3_XXS on one card, q8_0 KV | GSQ-RCO IQ3_S on one card |
 | 2 x 32 GB | UD-Q4_K_XL on one card, 128K | UD-IQ3_XXS on one card, 128K | UD-Q4_K_XL on one card, 128K |
 
-These are the headline quants of the [README](../README.md#speed) tables: the fastest tested file that fits. On
+These are the headline quants of the [README](../README.md#speed-on-the-mi50) tables: the fastest tested file that fits. On
 two 32 GB cards a model stays on one card (a layer split is slower), so the other card is free for a second model.
 A mix of a 32 GB and a 16 GB card gets the 1 x 32 GB pick. Qwen4 also needs about 12 GB of system RAM for its
 per-layer embeddings, and for the Qwen models the vision projector is downloaded too (`--no-vision` skips it).
@@ -73,7 +83,7 @@ ruby remove mymodel                                        # forgets it; the fil
 ```bash
 docker run --rm -it --name ruby --device=/dev/kfd --device=/dev/dri --group-add video \
   --group-add $(getent group render | cut -d: -f3) --security-opt seccomp=unconfined --ulimit memlock=-1 \
-  -p 127.0.0.1:8080:8080 -v ~/models:/models ghcr.io/g0ldd1/ruby-gfx906:latest serve
+  -p 127.0.0.1:8080:8080 -v ~/models:/models ghcr.io/vega-bench/ruby-gfx900:latest serve
 ```
 
 (`python3 scripts/ruby.py serve` from a clone, with `g9-server` on the `PATH` or `--server-bin`.)

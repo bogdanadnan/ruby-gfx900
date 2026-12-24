@@ -1,15 +1,11 @@
-# Quickstart: your first model in about 5 minutes
+# Quickstart: your first model in 2 minutes
 
-This gets Qwen3.8-27B answering on an OpenAI-compatible API, using Docker. Building takes about 5 minutes and the
-model download is 11 GB.
+This gets `ruby-gfx900` answering on OpenAI (`/v1/chat/completions`), Anthropic (`/v1/messages`, drop-in Claude Code), and Ollama APIs using the prebuilt GHCR Docker image — no host ROCm install or local compile required.
 
 ## 1. What you need
 
-- A gfx906 card. Tested on an Instinct MI50 32 GB. The MI60, Radeon VII and Radeon Pro VII are the same chip and
-  should work but are untested (a report in Discussions helps). 16 GB cards were checked with a simulated 16 GB
-  limit only.
-- Linux with the `amdgpu` driver (any recent kernel has it) and Docker. No ROCm install is needed on the host:
-  the container brings its own.
+- An **AMD Vega 10 (`gfx900`)** GPU: Instinct MI25 (16 GiB), Radeon Pro WX 9100 (16 GiB), Radeon Vega Frontier Edition (16 GiB), or RX Vega 56 / 64 (8 GiB). Single-card and dual-card (`G9_RSPLIT=0,1`, `G9_TSPLIT=0,1`, `G9_SPLIT=1,0`) setups are supported.
+- Linux with the stock `amdgpu` kernel driver and Docker. No ROCm install is needed on the host: the container bundles ROCm 6.3.4 (the last ROCm release with full `gfx900` support).
 
 Check that the card is visible:
 
@@ -20,16 +16,17 @@ ls /dev/kfd && cat /sys/class/drm/card*/device/vendor   # /dev/kfd exists, 0x100
 ## 2. Get the image
 
 ```bash
-docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
-docker tag ghcr.io/g0ldd1/ruby-gfx906:latest ruby
+docker pull ghcr.io/vega-bench/ruby-gfx900:latest
+docker tag ghcr.io/vega-bench/ruby-gfx900:latest ruby
 ```
 
-The prebuilt image runs on any x86-64 CPU with AVX. To tune the CPU side for your own CPU, build it instead
-(this takes a while):
+The prebuilt image runs on any x86-64 CPU with AVX. Prebuilt Linux `x86_64` ROCm 6.3.4 binary tarballs (`g9-server`, `g9-gen`, `g9-info`, `g9-kld`, `tune/`) are also attached to every [GitHub Release](https://github.com/vega-bench/ruby-gfx900/releases/latest).
+
+To tune the CPU side for your own CPU (`-march=native`), build from source (~8 min cold kernel build on 4 cores thanks to the 51-unit `mv/*.hip` split):
 
 ```bash
-git clone https://github.com/G0ldd1/ruby-gfx906.git
-cd ruby-gfx906
+git clone https://github.com/vega-bench/ruby-gfx900.git
+cd ruby-gfx900
 docker build -t ruby .
 ```
 
@@ -49,18 +46,29 @@ curl -L -o ~/models/Qwen3.8-27B-UD-IQ3_XXS.gguf \
   https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-IQ3_XXS.gguf
 ```
 
-| Card | Good starting file | Context that fits |
+| Card(s) | Good starting file | Key flags & context that fits |
 |---|---|---|
-| 16 GB | UD-IQ3_XXS (11 GB), with `KV=q8_0` | about 38K with `KV=q8_0` (20K with the default f16 cache) |
-| 32 GB | UD-IQ3_XXS, or Q4_K_M (16.6 GB) for a little more quality | the full 262K |
+| 1× 8 GiB (Vega 56 / 64) | Qwen3.5 4B / 9B or small IQ2/Q4 | `KV=q8_0`; preview with `g9-info MODEL.gguf --fit gpu` |
+| 1× 16 GiB (MI25 / WX 9100 / Vega FE) | Qwen3.8-27B `UD-IQ3_XXS` (11 GB) | `KV=q8_0` (~38K ctx; ~20K f16 KV; no 250 W unlock required) |
+| 2× 16 GiB (2× MI25 / WX 9100) | **Qwen4-35B-A3B `UD-Q4_K_XL`** + 12-07 MTP head | `G9_RSPLIT=0,1 G9_KV_HOST=1 CTX=196608` (up to 4 slots) |
+| 2× 16 GiB (2× MI25 / WX 9100) | **Muse Glimmer 1.5 30B `UD-Q4_K_XL`** + DFlash-2 | `G9_TSPLIT=0,1 CTX=196608` + `--dflash-file` (+ optional `--mmproj` GPU vision) |
+| 2× 16 GiB (2× MI25 / WX 9100) | **Qwen3.8-27B `UD-Q6_K`** | `G9_TSPLIT=0,1` (~103K f16 KV / ~194K `q8_0` KV) |
 
-Q4_K_M doesn't fit on a 16 GB card. A smaller file such as UD-IQ2_S (8.4 GB) leaves room for about 100K of
-context there.
+Preview exact per-card fit before launching any model:
+
+```bash
+docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
+  --group-add $(getent group render | cut -d: -f3) -v ~/models:/models:ro \
+  -e G9_RSPLIT=0,1 -e G9_KV_HOST=1 --entrypoint g9-info ruby \
+  /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --fit gpu
+```
 
 For Qwen4-35B-A3B, download both parts of the model into `~/models`, and also the MTP head file with Qwen's
 2026-12-07 MTP update (873 MiB): Ruby finds it next to the model and drafts faster with it. Where to get it, and how
 to check or build it: [mtp-head.md](mtp-head.md). Download it from
 [Goldd1/Qwen4-35B-A3B-MTP-GGUF](https://huggingface.co/Goldd1/Qwen4-35B-A3B-MTP-GGUF); `ruby pull qwen4` fetches it for you.
+
+For eight agents on a smaller model, see [Qwen3.5 9B and 4B](../models/qwen3.5/README.md).
 
 ## 4. Run it
 
@@ -104,10 +112,10 @@ Set these with `-e NAME=value` on `docker run`:
 |---|---|---|
 | `MODEL` | (required) | GGUF file name in the mounted `/models` folder |
 | `CTX` | 32768, lowered to fit | Context length |
-| `MTP` | auto | MTP draft depth (0 = off). `auto`: the depth an MTP head file next to the model recommends (Qwen4-35B-A3B: 3, see [mtp-head.md](mtp-head.md)), else 1, which is fastest for chat with a built-in head (2 for code). Files without an MTP head turn it off. |
+| `MTP` | auto | Draft depth. `0` disables it. With `auto`, a matching head file can set the depth. With a built-in head, Qwen4-35B-A3B defaults to 2 and Qwen3.8-27B to 3 (gap 2). Without a head, MTP stays off. [Head files and defaults](mtp-head.md) |
 | `KV` | f16 | `q8_0` halves the KV cache: about twice the context and faster decoding in long chats. Recommended on 16 GB cards and for long chats |
 | `MMPROJ` | none | Vision projector GGUF in `/models` (e.g. `mmproj-Qwen3.8-27B-BF16.gguf`) to accept images |
-| `SLOTS` | 1 | Requests decoded at the same time (`--slots`): Qwen4-35B-A3B and Inkling 2 Mini up to 8, Qwen3.8-27B up to 4 at once (more wait). A reply goes on, with MTP, while another slot reads its prompt; replies written at the same time share the GPU with MTP or in batched steps, whichever is faster. Agent frameworks: give each concurrent agent its own slot, or the agents evict each other's prompt cache and re-prefill it every step. Measure your own mix: [agent benchmark](agent-benchmark.md) |
+| `SLOTS` | 1 | Concurrent requests (`--slots`). Qwen4-35B-A3B, Qwen3.5 4B and 9B, Qwen3.8-27B and Inkling 2 Mini were tested with 8 slots. The server can schedule more slots than it decodes in one batch. A reply goes on, with MTP, while another slot reads its prompt; replies written at the same time share the GPU with MTP or in batched steps, whichever is faster. Agent frameworks: give each concurrent agent its own slot, or the agents evict each other's prompt cache and re-prefill it every step. Measure your own mix: [agent benchmark](agent-benchmark.md) |
 | `PORT` | 8080 | Port inside the container |
 | `API_KEY` | none | Require `Authorization: Bearer <key>`. Set one if the port is reachable from other machines. |
 | `ALIAS` | file name | Model name shown on `/v1/models` |
@@ -123,11 +131,12 @@ To make it reachable from other machines on your network, publish `-p 8080:8080`
 ## Upgrading
 
 ```bash
-docker pull ghcr.io/g0ldd1/ruby-gfx906:latest
+docker pull ghcr.io/vega-bench/ruby-gfx900:latest
 ```
 
-Then stop the old container and start it again with the same command. Each release is also tagged by number
-(`ghcr.io/g0ldd1/ruby-gfx906:2.1.2`); run an earlier tag to go back. From a clone: `git pull`, then `docker build -t ruby .`
+If your command uses the local name `ruby`, repeat `docker tag ghcr.io/vega-bench/ruby-gfx900:latest ruby` first.
+Recreate the container with the same settings. Each release is also tagged by number
+(`ghcr.io/g0ldd1/ruby-gfx906:2.2.0`). Pin `ghcr.io/g0ldd1/ruby-gfx906:2.1.3` to go back. From a clone: `git pull`, then `docker build -t ruby .`
 again. Models and settings stay as they are. Since 2.1.2, `--kv-host` / `G9_KV_HOST=1` and `G9_PLE_LOCK=1` need
 `--ulimit memlock=-1` on `docker run`.
 

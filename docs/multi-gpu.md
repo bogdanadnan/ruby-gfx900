@@ -3,15 +3,14 @@
 Ruby can run one model across two cards in two ways, or put a whole copy on each ([`--cards`](#the-whole-model-on-each-card---cards-opt-in)).
 All are switched on with an environment variable; with Docker, pass it with `-e` (the container sees every card by default).
 
-| | Layer split (`G9_SPLIT`) | Tensor split (`G9_TSPLIT`), opt-in |
-|---|---|---|
-| How | Card A holds the first layers, card B the rest and the output head | Every layer is cut in half: each card holds half of every matrix |
-| Models | Qwen3.8-27B, Qwen4-35B-A3B | Qwen3.8-27B only (not Qwen4 in 2.0, see below) |
-| Replies | The same as one card, byte for byte (checked by the release gate) | Not byte-identical to one card (KLD within the release bound) |
-| Two 16 GB cards | **Yes: the recommended mode** (Qwen4 UD-Q4_K_XL needs both) | Works, but not recommended (below) |
-| Best for | Long prompts and several requests at once | Faster single-chat decode on Qwen3.8-27B |
-| Separate MTP head file (`--mtp-file`) | Yes | No (the built-in head works) |
-| Slots (`SLOTS`) | As on one card | At most 4 |
+| | Layer split (`G9_SPLIT`) | Row split (`G9_RSPLIT`) | Tensor split (`G9_TSPLIT`) |
+|---|---|---|---|
+| How | Card A holds the first layers, card B the rest and head | Both cards split routed experts, heads, KV, and output projections | Every layer is cut in half across both cards |
+| Models | Qwen3.8-27B, Qwen4-35B-A3B | **Qwen4-35B-A3B** (primary dual-MI25 mode) | **Muse Glimmer 1.5 30B**, **Qwen3.8-27B** |
+| Replies | Byte-identical to one card | Bit-identical to solo across 1–4 slots (`G9_RS_KO=0` matches 1-card) | KLD within release bound; graphs bit-identical |
+| Two 16 GB cards | Works (`G9_SPLIT=1,0`) | **Recommended for Qwen4** (`G9_RSPLIT=0,1 G9_KV_HOST=1`, 196K ctx) | **Recommended for Glimmer 1.5 & Qwen3.8-27B** (`G9_TSPLIT=0,1`) |
+| Separate drafter | `--mtp-file` | `--mtp-file` and `--dflash` | `--dflash-file` (Muse Glimmer 1.5); built-in MTP (Qwen3.8-27B) |
+| Check fit first | `G9_SPLIT=1,0 g9-info MODEL --fit gpu` | `G9_RSPLIT=0,1 G9_KV_HOST=1 g9-info MODEL --fit gpu` | `G9_TSPLIT=0,1 g9-info MODEL --fit gpu` |
 
 ## Layer split
 
@@ -98,34 +97,28 @@ enough that reading the prompt again on the other one is faster (`G9_CARDS_SHARE
 - One chat alone runs at one card's speed, and so does reading one long prompt (the layer split reads it faster).
 - Qwen3.8-27B and Qwen4-35B-A3B; only Qwen4 has been tested. Not together with `G9_SPLIT` or `G9_TSPLIT`.
 
-## Row split (`G9_RSPLIT`, opt-in, Qwen4)
+## Row split (`G9_RSPLIT`, recommended for Qwen4-35B-A3B on dual 16 GiB `gfx900`)
 
+```bash
+docker run ... -e G9_RSPLIT=0,1 -e G9_KV_HOST=1 ...   # Qwen4-35B-A3B: both cards work on every token
 ```
-docker run ... -e G9_RSPLIT=0,1 ...         # Qwen4-35B-A3B: both cards work on every token
-```
 
-Both cards run every layer together. Each matrix is cut by its output rows and each card keeps half of the attention and
-GDN heads, so every number is computed on one card with the one-card arithmetic and the halves are exchanged whole. The
-two matrices that read whole rows of heads (`attn_output`, `ssm_out`) are cut by columns instead: each card multiplies
-its own heads' half and the two partial outputs are summed (`G9_RS_KO`, default for Qwen4: decode +5-6 % on two MI25s,
-KLD unchanged within the noise). That is another sum order, so the replies are byte-identical to one card only with
-`G9_RS_KO=0`. The small hyper-connection mixers, the router, the shared experts and the MTP block's experts run on both
-cards. The exchange goes through host memory, no peer-to-peer copies.
+Both cards run every layer together. Each card holds half the attention and GDN heads (and half the KV rows, host-KV ring/cache, and GDN state), half of each routed expert, and half of `attn_output` / `ssm_out` (`G9_RS_KO`, default on for MoE). On dual 16 GiB MI25s with 16 GiB ReBAR, symmetric P2P (`G9_RS_P2P=2`, default) writes partial sums directly into the peer's uncached VRAM; on OCuLink/x4 links or asymmetric BAR setups, pass `G9_RS_P2P=0` to route through pinned host memory.
 
-- Qwen4-35B-A3B only; works with the separate MTP head file and with several slots.
-- Works with the DFlash2 drafter (`--dflash`) too.
+- Works with the separate 12-07 MTP head (`--mtp-file`), `--dflash`, `G9_KV_HOST=1` (196K+ ctx), and 1–4 concurrent slots (`238–239 tok/s` aggregate with host-KV, `220–228 tok/s` with `q8_0` KV + MTP, bit-identical to solo replies).
+- Check exact per-card room with `G9_RSPLIT=0,1 G9_KV_HOST=1 g9-info MODEL.gguf --fit gpu --mtp-file MTP.gguf --slots N`.
 - Not together with `G9_SPLIT`, `G9_TSPLIT` or `--cards`.
 
-## Tensor split (opt-in)
+## Tensor split (`G9_TSPLIT`, Muse Glimmer 1.5 30B & Qwen3.8-27B)
 
-```
-docker run ... -e G9_TSPLIT=0,1 ...         # Qwen3.8-27B: half of every layer on card 0, half on card 1
+```bash
+docker run ... -e G9_TSPLIT=0,1 ...                   # Muse Glimmer 1.5 30B (+ --dflash-file / --mmproj) or Qwen3.8-27B
 ```
 
-Each card reads half of every weight matrix, so a single chat decodes faster on the dense Qwen3.8-27B (UD-IQ3_XXS,
-MTP 1: 55.7 tok/s on one card, 74.7 with the tensor split, 1.34x; same session, 2026-12-09). The two halves are added
-after every layer, so the replies are not byte-identical to one card; the release checks hold it to the same KLD bound
-as one card, MTP equal to plain decode, and concurrent replies equal to solo ones.
+Each card holds half of every layer (`glimmer_ts_slice` / `ts_slice`) and exchanges partial outputs via symmetric P2P (`G9_RS_P2P=2` default; `G9_RS_P2P=0` for host-memory fallback):
+
+- **Muse Glimmer 1.5 30B (`UD-Q4_K_XL`):** fits comfortably on dual 16 GiB cards (`~7.5 GiB` weights/card, up to 1M training context checked by `G9_TSPLIT=0,1 g9-info MODEL.gguf --fit gpu --dflash-file DFLASH.gguf`), with tensor-split **DFlash-2** (`--dflash-file`), default-on HIP decode & draft graphs (`G9_GL_GRAPH=1`, `G9_DFL_GRAPH=1`), sliding-window ring + server checkpoints (`--sys-checkpoint`, `--edit-checkpoint`, `--chat-resume`), and **GPU ViT-G/14 vision** (`--mmproj`, `G9_VISION_GPU=1`).
+- **Qwen3.8-27B (`UD-Q6_K`):** fits dual 16 GiB cards with up to `~103K` f16 KV or `~194K` `q8_0` KV (`G9_TSPLIT=0,1 g9-info MODEL.gguf --fit gpu`). Wave 12 adds grouped FP16 prefill (`G9_GEMM_KCG=1`, `315–324 tok/s` `pp2048`), auto-on packed FP16 MTP matvecs (`G9_MV_PK16`, `41–42 tok/s` `--mtp auto`), symmetric P2P (`+1.4%`), opt-in FlashAttention-2 prefill (`G9_PF_FA2=1`), and opt-in decode graphs (`G9_27B_GRAPH=1`).
 
 **Not on Qwen4 in 2.0.** Ruby refuses `G9_TSPLIT` with Qwen4-35B-A3B. With two or more slots its replies differed from
 solo replies (and with eight, requests failed), and with one slot it was slower than one card (MTP 1: 146.5 vs

@@ -1,4 +1,4 @@
-// MoE prefill MMQ (Inkling expert matrices). Included by mv.hip after mv_fast.inc (uses its helpers).
+// MoE prefill MMQ (Inkling expert matrices). Included by the mv_mmq_*.hip units.
 //
 // One item = (expert e, first row r0, rows nr <= NC) of the rows gathered by expert (inkling.hip). One wave a block,
 // one lane a weight row (a v4 64-row group, blockIdx.x), so a lane's weights are its own registers as in the matvecs.
@@ -13,6 +13,10 @@
 // rounding only (KLD gate, not bit-identity).
 //   NVFP4, a q8_1 block ib (32 weights, halves a / b): acc += (dw_a * float(sum_a) + dw_b * float(sum_b)) * dy
 //   Q8_0,  a q8_1 block ib (one Q8_0 block):            acc += (dw * dy) * float(sum)
+
+#include "mv_fast.inc"   // its helpers
+
+namespace g9 {
 
 #ifndef G9_MMQ_WPE
 #define G9_MMQ_WPE 2   // waves per SIMD the MMQ kernels are built for (2: <= 128 VGPRs; 3 (<= 84) may fit NC <= 32: try it)
@@ -294,8 +298,8 @@ template <> struct Mmqk<GGML_TYPE_IQ4_XS> {
 
 // codebook-grid types: the grid sits in LDS (k_mmqk_items loads it), decode takes it as lds
 template <ggml_type T> constexpr int mmqk_lds = 0;
-template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_XXS> = 256;
-template <> constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
+template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ3_XXS> = 256;
+template <> inline constexpr int mmqk_lds<GGML_TYPE_IQ3_S> = 512;
 
 // IQ3_XXS (98 bytes): d (half) @0, qs[64] @2 (grid indices, 8 a sub-block), aux32[8] @66 (4 x 7 sign bits + 4-bit ls).
 // Sub-block j: 8 grid words (4 weights each), signs from aux_j; scale d (ls + 0.5) / 2 (ggml dequant). No mins.
@@ -381,9 +385,13 @@ static __device__ __forceinline__ void mmqk_load(const uint8_t * sb, int lane, u
         if (w >= A && w < A + NW) wv[w - A] = ((const GAS uint32_t *) (sb + Q * 1024 + (w - 4 * Q) * 256))[lane];
 }
 
+#define G9_R11_MMQ
+#include "qwen4_r11.inc"
+#undef G9_R11_MMQ
+
 // block b of a v4 superblock: decode its 4 chunks, dot each against the nr columns. TAIL: v4's partial superblock of one
 // block (rem 1 of a two-block type: Q6_K rows of 256, the column-cut expert down), a word every 256 bytes (v4_word_offset)
-template <ggml_type T, int NC, int b, int TB = 1, bool TAIL = false>
+template <ggml_type T, int NC, int b, int TB = 1, bool R11 = false, bool TAIL = false>
 static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, const CAS int * yb, int64_t yc, int nr, float (&acc)[NC],
         const uint32_t * lds) {
     constexpr int BS = QT<T>::bs, W = g_of(BS) * BS / 4;
@@ -401,7 +409,8 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
     for (int c = 0; c < 4; ++c) {
         int q[16];
         float s[4];
-        if constexpr (mmqk_lds<T> > 0) Mmqk<T>::decode(wv, b * BS - 4 * A, c, q, s, lds);
+        if constexpr (R11) q4_r11_mmq_decode<T, b>(wv, c, q, s);
+        else if constexpr (mmqk_lds<T> > 0) Mmqk<T>::decode(wv, b * BS - 4 * A, c, q, s, lds);
         else Mmqk<T>::decode(wv, b * BS - 4 * A, c, q, s);
         const CAS int * yj = yb + (b * 8 + 2 * c) * 9;
 #pragma unroll
@@ -427,7 +436,7 @@ static __device__ __forceinline__ void mmqk_block(const uint8_t * sb, int lane, 
 }
 
 // items[blockIdx.y] = (e | nr << 16, r0); out row r0 + t (os floats apart), weight row blockIdx.x * 64 + lane
-template <ggml_type T, int NC, int TB = 1>
+template <ggml_type T, int NC, int TB = 1, bool R11 = false>
 __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK_WPE))) k_mmqk_items(const uint8_t * __restrict__ W0,
         size_t mat_bytes, const int2 * __restrict__ items, const block_q8_1 * __restrict__ y, int64_t ys, float * __restrict__ out, int64_t os,
         int N, int nsb, size_t rg_bytes, int tail) {
@@ -449,12 +458,12 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
     for (int j = 0; j < nsb; ++j) {
         const uint8_t * sb = base + (size_t) j * W * 256;
         const CAS int * yj = y0 + (int64_t) j * G * 8 * 9;
-        mmqk_block<T, NC, 0, TB>(sb, lane, yj, yc, nr, acc, lgrid);
-        if constexpr (G > 1) mmqk_block<T, NC, 1, TB>(sb, lane, yj, yc, nr, acc, lgrid);
+        mmqk_block<T, NC, 0, TB, R11>(sb, lane, yj, yc, nr, acc, lgrid);
+        if constexpr (G > 1) mmqk_block<T, NC, 1, TB, R11>(sb, lane, yj, yc, nr, acc, lgrid);
         static_assert(G <= 2, "K-quant MMQ: at most 2 blocks a v4 superblock");
     }
     if constexpr (G == 2)   // mv_mmq_cols: rem 1 at most
-        if (tail) mmqk_block<T, NC, 0, TB, true>(base + (size_t) nsb * W * 256, lane, y0 + (int64_t) nsb * G * 8 * 9, yc, nr, acc, lgrid);
+        if (tail) mmqk_block<T, NC, 0, TB, R11, true>(base + (size_t) nsb * W * 256, lane, y0 + (int64_t) nsb * G * 8 * 9, yc, nr, acc, lgrid);
     const int row = blockIdx.x * 64 + lane;
     if (row >= N) return;
     float * o = out + (int64_t) r0 * os + row;
@@ -464,3 +473,64 @@ __global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(G9_MMQK
 #pragma unroll
             for (int t = 0; t < 8; ++t) o[(int64_t) (c * 8 + t) * os] = acc[c * 8 + t];
 }
+
+#include "mmq_kq.inc"
+
+// ---- launches
+template <ggml_type T, bool R11>
+void mvk_mmqk(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    const V4Layout & L = W.L;
+    static const int kq_env = getenv("G9_MMQ_KQ") ? atoi(getenv("G9_MMQ_KQ")) : 0;
+    const int tk = tune_get(TUNE_MMQ_K, L.type, L.N, L.K);
+    if constexpr (!R11 && (T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K))
+    if ((tk >= 0 ? tk : kq_env) == 1 && L.rem == 0) {   // k_mmq_kq: 128-row tiles, 256 threads (no partial superblock)
+        for (int i0 = 0; i0 < n; i0 += 65535) {
+            const dim3 grid((unsigned) (L.n_rg + 1) / 2, (unsigned) std::min(65535, n - i0)), blk(64, KQ_NW);
+#define G9_KA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.n_rg, (int) L.nsb_full, L.rg_bytes
+            if (nc == 8) k_mmq_kq<T, 8><<<grid, blk, 0, s>>>(G9_KA);
+            else if (nc == 16) k_mmq_kq<T, 16><<<grid, blk, 0, s>>>(G9_KA);
+            else if (nc == 64) k_mmq_kq<T, 64><<<grid, blk, 0, s>>>(G9_KA);
+            else k_mmq_kq<T, 32><<<grid, blk, 0, s>>>(G9_KA);
+#undef G9_KA
+        }
+        return;
+    }
+    for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
+        const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
+#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes, L.rem
+        // G9_MMQK_TB (K-quants, NC 8 / 16): the activation words of TB tokens loaded behind one wait (default 4; 1: one
+        // a token). Qwen4 35B pp ABBA vs 1: 512 +4.4 %, 1024 +3.5 %, 4K +2.8 %, 16K +1.2 %, 32K +1.6 %; bit-identical
+        static const int tb = getenv("G9_MMQK_TB") ? atoi(getenv("G9_MMQK_TB")) : 4;
+        constexpr bool kq3 = T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q6_K;
+        if (kq3 && tb == 2 && nc == 8) k_mmqk_items<T, 8, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (kq3 && tb == 4 && nc == 8) k_mmqk_items<T, 8, kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (kq3 && tb == 2 && nc == 16) k_mmqk_items<T, 16, kq3 ? 2 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (kq3 && tb == 4 && nc == 16) k_mmqk_items<T, 16, kq3 ? 4 : 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 8) k_mmqk_items<T, 8, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 16) k_mmqk_items<T, 16, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 64) k_mmqk_items<T, 64, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+        else k_mmqk_items<T, 32, 1, R11><<<grid, 64, 0, s>>>(G9_MA);
+#undef G9_MA
+    }
+}
+
+template <ggml_type T>
+void mvk_mmq(const DevMat & W, int nc, const int2 * it, int n, const block_q8_1 * y, int64_t ys, float * out, int64_t os, hipStream_t s) {
+    const V4Layout & L = W.L;
+    for (int i0 = 0; i0 < n; i0 += 65535) {   // grid y <= 65535
+        const dim3 grid((unsigned) L.n_rg, (unsigned) std::min(65535, n - i0));
+#define G9_MA W.d, L.mat_bytes, it + i0, y, ys, out, os, (int) L.N, (int) L.nsb_full, L.rg_bytes
+        if (nc == 8) k_mmq_items<T, 8><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 16) k_mmq_items<T, 16><<<grid, 64, 0, s>>>(G9_MA);
+        else if (nc == 64) k_mmq_items<T, 64><<<grid, 64, 0, s>>>(G9_MA);
+        else k_mmq_items<T, 32><<<grid, 64, 0, s>>>(G9_MA);
+#undef G9_MA
+    }
+}
+
+#define G9_INST_MMQ(T) \
+    template void mvk_mmq<T>(const DevMat &, int, const int2 *, int, const block_q8_1 *, int64_t, float *, int64_t, hipStream_t);
+#define G9_INST_MMQK(T, R11) \
+    template void mvk_mmqk<T, R11>(const DevMat &, int, const int2 *, int, const block_q8_1 *, int64_t, float *, int64_t, hipStream_t);
+
+} // namespace g9

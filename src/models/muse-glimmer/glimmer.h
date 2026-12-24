@@ -6,8 +6,13 @@
 // the same attention kernel, so a forward_n column's logits are decode()'s bit for bit (g9-gen --check-n).
 //
 // KV cache, f16 [row][n_head_kv][128]: a global (NoPE) layer keeps every position (row = position); the sliding-window
-// layers keep a window of n_swa + max(prefill_chunk, NMAX) rows that slides (swa_base(): the position of row 0) when a pass
-// would run past its end. A rewind (set_n_past) is possible down to min_rewind().
+// layers a ring of W = n_swa - 1 + max(prefill_chunk, NMAX) rows, position p in row p % W (nothing is ever moved). The ring
+// holds the last W positions a pass wrote (swa_base(): the oldest of them), committed or not, so a rewind (set_n_past) is
+// possible down to min_rewind(): W - n_swa + 1 tokens (the prefill chunk) below the furthest position once it has wrapped.
+// Further back: state_regions() / set_restored(), a copy of the rings taken at that length (g9-server's checkpoints).
+//
+// Decode graphs (glimmer_graph.inc, G9_GL_GRAPH, default 1; G9_GRAPH=0 turns every engine's off): decode() and forward_n()
+// past position 64 replay their layers and lm head as one hipGraph a card.
 //
 // Hooks for DFlash2 (phase 2) and vision (phase 3):
 //   - set_tap_layers: the residual stream entering the listed layers (llama.cpp's t_layer_inp[il], what dflash2 reads
@@ -39,7 +44,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "ckpt.h"
 #include "config.h"
+#include "dgraph.h"
 #include "gguf_file.h"
 #include "model.h"
 #include "gl_w4.h"
@@ -49,10 +56,22 @@ namespace g9 {
 class Gemm;
 struct GlTsGroup;
 struct GlTsComm;
+struct GlGraphs;
+
+// P2P all-reduce slot pointers for one sequence step (shared with fused DFlash-2 P2P kernels)
+struct GlTsSlot {
+    void * mine = nullptr;
+    const void * other = nullptr;
+    int * f_mine = nullptr;
+    const int * f_other = nullptr;
+    int * err = nullptr;
+    unsigned long long limit = 0;
+    int seq = 0;
+};
 
 struct GlimmerOptions {
     int n_ctx = 4096;
-    int prefill_chunk = 512;   // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
+    int prefill_chunk = 1024;  // tokens a prefill chunk (GEMM); G9_PCHUNK overrides
 };
 
 bool glimmer_is_mat(const TensorInfo & t);   // the tensors Glimmer uploads as matrices (Weights::load is_mat)
@@ -75,7 +94,21 @@ public:
     int pchunk() const { return pm_; }
     hipStream_t stream() const { return st_; }
     bool tsplit() const { return comm_ != nullptr; }
+    bool lm_split() const { return lm_split_; }
     int home_device() const { return dev_; }          // rank 0's card: the logits, taps and lm head live here
+    int peer_device() const;                          // rank 1's card (-1 when not tensor-split)
+    hipStream_t peer_stream() const;                  // rank 1's stream (null when not tensor-split)
+    void ts_sum_rank(int rank, float * x, size_t n, hipStream_t s);   // P2P all-reduce using Glimmer's GlTsComm
+    GlTsSlot ts_next_slot(int rank);                                  // reserve next P2P slot for fused DFlash-2 kernels
+    void ts_exec(const std::function<void()> & f0, const std::function<void()> & f1);   // run f0 on rank 0, f1 on rank 1
+    int64_t lm_local_vocab(int rank) const;
+    int64_t lm_vocab_off(int rank) const;
+    void lm_head_local(int rank, const float * d_h, const void * hq8, int n, float * d_out, int64_t ld, hipStream_t st);
+    void lm_head_local_y(int rank, const uint32_t * ylg, int n, float * d_out, int64_t ld, hipStream_t st);
+    bool lm_w4_ok() const { return all_w4_ && lm_ != nullptr; }
+    const float * tap_buffer_rank(int rank) const;
+    void set_tap_both(bool on);                       // capture taps on rank 1 too (for tensor-split DFlash-2)
+    void set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn);
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
 
     void reset();                     // empty sequence
@@ -84,7 +117,18 @@ public:
     // the longest prefix <= want this state can go back to without throwing: want itself when want >= min_rewind() (or 0),
     // else 0 (reset: the sliding-window rows of shorter prefixes are gone). A server's prefix reuse calls set_n_past on it.
     int rewind_floor(int want) const { return want <= 0 ? 0 : want >= min_rewind() ? want : 0; }
-    int swa_base() const { return sbase_; }
+    int swa_base() const { return sbase_; }   // the oldest position the sliding-window rings hold
+    int swa_rows() const { return W_; }
+
+    // ---- checkpoints (ckpt.h) of a state at n_past(): what a rewind cannot get back, the sliding-window rings. rank: this
+    // card's (1: the peer's, each region with its stream; empty without a tensor split)
+    std::vector<StateRegion> state_regions(int rank) const;
+    std::vector<StateRegion> seq_regions(int rank, int n) const;   // rows [0, n) of the global layers' K and V (chat resume)
+    void set_restored(int n);         // the rings hold a checkpoint taken at length n again, the global layers rows [0, n)
+
+    // ---- decode graphs: off / on for this object (tests, A/B in one process); captured graphs stay
+    void set_graphs(bool on);
+    void graph_stats(int & captured, int64_t & replayed) const;   // this rank's
 
     // multi-card layer split (G9_SPLIT=d0,d1[,d2...]:K0[,K1...], or d0,d1;e0,e1:... for a pair a side - the hybrid);
     // empty: one card
@@ -127,12 +171,15 @@ public:
 
     // ---- DFlash2 feature taps (phase 2)
     void set_tap_layers(std::vector<int> layers);           // <= MAX_TAPS layer indices (input of each), in drafter order
+    void set_tap_enabled(bool on);                          // false: skip tap copies & on_tap (e.g. prefill chunks past drafter window)
     const std::vector<int> & tap_layers() const { return taps_; }
     const float * tap_buffer() const;                       // home card, [tap_rows()][n_taps * n_embd] of the last pass
     int tap_rows() const { return tap_n_; }
     int tap_pos0() const { return tap_p0_; }                // position of tap row 0
     // after each pass is queued on stream(): (device rows, rows, first position). Stream-ordered: read them on stream().
     std::function<void(const float * rows, int n, int pos0)> on_tap;
+    // per-rank tap callback (invoked on rank 0 and, when set_tap_both(true), on rank 1 concurrently on each rank's thread)
+    std::function<void(int rank, const float * rows, int n, int pos0)> on_tap_rank;
 
 private:
     // comm: the side's comm; rank 1's object (peer_of) gets the same sides and cuts, its own cards
@@ -141,16 +188,18 @@ private:
     template <class F> auto ts_run(F f);
     bool ts_fan() const;
     void ts_sum(float * x, size_t n);
+    void ts_sum_h(const void * x_in, float * out, size_t n);
 
     // the pass: nt rows of input embeddings (host) at n_past_ .., n_past_ unchanged; lm: which rows get logits (0 none,
     // 1 the last into row 0, 2 all; host: copied there too). Returns the last row's device logits (rank 0).
     const float * pass(const float * rows, int nt, int lm, float * host);
-    const float * pass_head(int nt, int lm, float * host);
+    const float * pass_head(int nt, int lm, float * host, bool w4y_ready);
     const float * prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits);
     void upload_rows(const float * rows, int nt);
-    void layer(int il, int nt, int p0, bool gemm);   // gemm: the matmuls through gemm_ (attention: attn_pf past NMAX tokens)
-    void attn_dec(int il, int nt, int p0);    // nt <= NMAX: split-K attention (decode / verify)
-    void attn_pf(int il, int nt, int p0);     // prefill chunk: rocBLAS scores, windowed softmax
+    void layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_direct);   // gemm: the matmuls through gemm_ (pf_f16: fused fp16 prefill path)
+    void attn_dec(int il, int nt, int p0, bool w4y_direct);    // nt <= NMAX: split-K attention (decode / verify)
+    void attn_pf(int il, int nt, int p0);     // prefill chunk: K-tiled online-softmax rocBLAS
+    void attn_pf_h(int il, int nt, int p0, const void * q_scaled, const void * fg_gate, int64_t fg_stride, int64_t gate_off, void * ao_h);
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
     // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
@@ -159,7 +208,14 @@ private:
     // those stay on mv_q8 / mv_q8_glu (tools/g9-glw4-bench.cpp)
     bool use_w4_1(const DevMat & W) const { return w4dec_ > 0 && gl_w4_ok(W); }
     void tap(int il, int nt);
-    void swa_slide(int p0, int nt);           // before a pass: keep its window in the SWA buffers
+    void swa_ring(int p0, int nt);            // before a pass: its window is held; where the ring wraps (ring_), what it still holds after
+    int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn for these columns
+    // glimmer_graph.inc
+    bool graph_begin(int nt, int lm, const float * host, bool gemm, bool w4y_direct);
+    void graph_run(const std::function<void()> & body);
+    bool graph_on() const;                    // a pass with a graph form is being launched or recorded
+    DInt gd_p0(int p0) const;                 // the pass's first position / the ring's wrap, as such a pass's kernels take them
+    DInt gd_sb() const;
     const DevMat & M(int il, const char * n) const;
     const float * V(int il, const char * n) const;
 
@@ -195,6 +251,8 @@ private:
     std::unique_ptr<GlTsGroup> ts_;
     GlTsComm * comm_ = nullptr;
     int rank_ = 0, dev_ = 0;
+    bool lm_split_ = false;
+    int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / 2 under lm_split_) and vocab offset
 
     // layer split (G9_SPLIT): cuts_[s] the first layer of side s + 1; sdev_ the card of each side; side_ the side whose
     // buffers are swapped in (home_side() between calls)
@@ -209,9 +267,13 @@ private:
     std::vector<hipEvent_t> ev_out_, ev_in_;
 
     // KV: per layer K, V; SWA layers W_ rows from sbase_
+
+    // KV: per layer K, V; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
-    DevBuf slide_;                            // the shift's scratch
-    int W_ = 0, sbase_ = 0;
+    int W_ = 0, sbase_ = 0;                   // sbase_: the oldest position the rings hold
+    int ring_ = 0;                            // this pass's wrap (gl_row's base)
+    std::unique_ptr<GlGraphs> gg_;
+    bool gr_on_ = true, rec_ok_ = true;
     int64_t kvrow_ = 0;                       // halves a KV row (n_head_kv * head_dim)
 
     // pass buffers, T_ rows
@@ -222,18 +284,30 @@ private:
     float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd)
     hipEvent_t pin_ev_ = nullptr;
     DevBuf as_, ap_, aq_, ao2_;               // prefill attention scratch
+    DevBuf ml_, ao_acc_, tile_w_;             // K-tiled online softmax scratch
     size_t att_budget_ = 0;
+    int attn_bk_ = 1024;                      // G9_GL_ATTN_BK: key tile size for prefill attention
+    bool attn_f16_ = true, pf_f16_ = true, attn_dec_f16_ = true, attn_fa_ = true;
     DevBuf lmq8_;                             // lm_head_raw: q8_1 rows of its input
     int lmq8_rows_ = 0;
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
+    DevBuf rope_inv_;                         // precomputed RoPE inv_freq [2][HD/2] (0: global, 1: swa)
     int w4min_ = 2, vgemm_ = 0, w4dec_ = 1;   // G9_GL_W4, G9_GL_VERIFY_GEMM, G9_GL_W4_DEC (gl_w4 at one column)
-    DevBuf amax_;                             // argmax / top-k scratch
+    bool all_w4_ = false;                     // every layer matrix (and lm_head on rank 0) supports k_gl_w4
+    DevBuf amax_, amax_val_, tkv_, tki_;      // argmax / top-k scratch
     int * amax_h_ = nullptr;                  // pinned
+    float * amax_val_h_ = nullptr;
+    float * tkv_h_ = nullptr;                 // pinned top-k readback (NMAX x 64)
+    int32_t * tki_h_ = nullptr;
+    int tk_nb_ = 0;
     // taps
     std::vector<int> taps_;
     std::vector<int> tap_of_;                 // layer -> tap index (-1)
     DevBuf tapb_;
     int tap_n_ = 0, tap_p0_ = 0;
+    bool tap_on_ = true, tap_both_ = false;
+    void topk_local(const float * src, int nrows, int K, int32_t * ids, float * vals);
+    void argmax_local(int n, int32_t * ids, float * vals);
 };
 
 } // namespace g9

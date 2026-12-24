@@ -55,14 +55,28 @@ set(LCPP ${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp)
 
 # ---- our library ----
 set(G9_SOURCES src/core/gguf_file.cpp src/core/config.cpp src/core/repack.cpp src/core/fit.cpp src/core/mtp_head.cpp)
-foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/mv.hip src/kernels/mv_fast.hip src/kernels/mv_row.hip src/kernels/mv_mmq.hip src/kernels/mv_ids.hip src/kernels/gemm.hip src/core/model.cpp
-          src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip
+foreach(f src/core/planner.cpp src/core/ckpt.cpp src/core/device.hip src/core/dgraph.hip src/kernels/gemm.hip src/core/model.cpp
+          src/models/qwen3.8-27b/qwen35.hip src/models/qwen4-35b-a3b/dflash2.hip src/models/inkling-2-mini/inkling.hip src/models/flint/flint.hip
           src/models/qwen3-embed/embed.hip src/models/muse-glimmer/glimmer.hip src/models/muse-glimmer/dflash2.hip
-          src/models/muse-glimmer/gl_w4.hip src/models/nemochonk/nemochonk.hip)
+          src/models/nemochonk/nemochonk.hip
+          src/models/muse-glimmer/gl_w4.hip)
     if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
         list(APPEND G9_SOURCES ${f})
     endif()
 endforeach()
+# the matvecs: mv.hip (dispatch) and one unit a kernel family and quant type (or a few cheap ones), so that they compile in
+# parallel. A kernel is instantiated in exactly one of them (mv_common.cuh).
+set(G9_MV_UNITS src/kernels/mv.hip src/kernels/mv_wide.hip src/kernels/mv_x4f16.hip)
+foreach(u generic_small generic_k245 generic_iq1 generic_iq2_x generic_iq2_s generic_iq3_s generic_iq3_xxs
+          generic_q3_k generic_q3_k_moe generic_q6_k generic_q6_k_moe
+          fast_iq3_xxs fast_iq3_xxs_moe fast_iq3_s fast_iq3_s_moe fast_iq2_s fast_iq2_s_moe fast_iq2_xxs
+          fast_iq2_xxs_moe fast_iq2_xs fast_iq2_xs_moe fast_wide fast_iq4_xs fast_small
+          mmq_small mmq_iq3 mmq_q4_k mmq_q5_k mmq_q6_k mmq_q6_k_r11
+          row_iq4_nl row_iq4_xs row_r4x row_r4s row_4bit_n row_r42 row_r42h row_q2_k row_q3_k row_q4_k row_q5_k
+          row_q6_k row_iq1_s row_iq2_s row_iq2_xxs row_iq2_xs row_iq3_xxs row_iq3_s row_q1_0_q2_0)
+    list(APPEND G9_MV_UNITS src/kernels/mv/mv_${u}.hip)
+endforeach()
+list(APPEND G9_SOURCES ${G9_MV_UNITS})
 # gfx900 only: matvecs without v_dot4 (mv_gfx900.hip), called where G9_GFX900 is defined
 if (CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900" OR CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900;gfx900")
     set(G9_GFX900 ON)
@@ -70,12 +84,13 @@ if (CMAKE_HIP_ARCHITECTURES STREQUAL "gfx900" OR CMAKE_HIP_ARCHITECTURES STREQUA
 endif()
 find_package(OpenMP REQUIRED)
 add_library(g9core STATIC ${G9_SOURCES})
-target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/qwen3-embed src/models/muse-glimmer src/models/nemochonk src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
+target_include_directories(g9core PUBLIC src/core src/kernels src/models/qwen3.8-27b src/models/qwen4-35b-a3b src/models/inkling-2-mini src/models/flint src/models/qwen3-embed src/models/muse-glimmer src/models/nemochonk src/text ${LCPP}/ggml/include ${LCPP}/include ${LCPP}/common)
 target_include_directories(g9core PRIVATE ${LCPP}/ggml/src ${LCPP}/ggml/src/ggml-cuda)
 target_compile_definitions(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:GGML_USE_HIP>)
 target_compile_options(g9core PRIVATE $<$<COMPILE_LANGUAGE:HIP>:-O3 -Wno-unused-result -Wno-unused-function -Wno-pass-failed>)
 # no fma contraction in the matvecs: fast and generic kernels must give bit-identical results
-set_source_files_properties(src/kernels/mv.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(${G9_MV_UNITS} PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+set_source_files_properties(src/models/nemochonk/nemochonk.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # gfx900: the backend fuses a*b+c differently per kernel there, so decode and forward_n stopped matching bit for bit
 # (g9-gen --check-n: 49 of 51 columns differed); no contraction in the model kernels either
 if (CMAKE_HIP_ARCHITECTURES MATCHES "gfx900")
@@ -85,7 +100,6 @@ endif()
 set_source_files_properties(src/models/muse-glimmer/glimmer.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 # k_gl_w4 (Glimmer's verify / decode with G9_GL_W4=1 and the DFlash-2 drafter): the same bits whichever caller, any launch width
 set_source_files_properties(src/models/muse-glimmer/gl_w4.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-set_source_files_properties(src/models/nemochonk/nemochonk.hip PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 if (G9_GFX900)
     target_compile_definitions(g9core PRIVATE G9_GFX900)
     set_source_files_properties(src/kernels/mv_gfx900.hip PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fopenmp")   # -fopenmp: lm9_pack
@@ -119,6 +133,8 @@ function(g9_tool name)
 endfunction()
 
 g9_tool(g9-info)
+g9_tool(g9-clef-test)
+target_include_directories(g9-clef-test PRIVATE ${LCPP}/vendor)
 g9_tool(g9-loader-test)   # CPU only: crafted / truncated / corrupted GGUF headers, split parts, load checks (tests/lib.sh UNIT)
 g9_tool(g9-checkpoint-test)
 g9_tool(g9-repack-test)
@@ -135,7 +151,9 @@ if (TARGET g9-lab)
 endif()
 g9_tool(g9-vkld g9text)   # image input quality gate vs llama.cpp (CPU reference)
 g9_tool(g9-video-test g9text)   # video layout + encoder rows vs llama.cpp mtmd (CPU)
+target_sources(g9core PRIVATE src/models/clef/clef.hip)
 g9_tool(g9-server g9text cpp-httplib)
+target_sources(g9-server PRIVATE tools/clef-server.cpp)
 if (TARGET g9-server)
     target_include_directories(g9-server PRIVATE ${LCPP}/vendor ${LCPP}/vendor/cpp-httplib)
     target_link_libraries(g9-server PRIVATE vendor::hash)   # Muse Glimmer images: SHA-256 ids (stb_image comes with mtmd)
@@ -149,13 +167,6 @@ add_executable(g9-inktools-test EXCLUDE_FROM_ALL tools/g9-inktools-test.cpp src/
 target_link_libraries(g9-inktools-test PRIVATE llama-common)
 target_include_directories(g9-inktools-test PRIVATE src/text)
 set_target_properties(g9-inktools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-add_executable(g9-mvtools-test EXCLUDE_FROM_ALL tools/g9-mvtools-test.cpp src/text/text.cpp)
-target_link_libraries(g9-mvtools-test PRIVATE llama-common)
-target_include_directories(g9-mvtools-test PRIVATE src/text)
-set_target_properties(g9-mvtools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
-add_executable(g9-mtptest EXCLUDE_FROM_ALL tools/g9-mtptest.cpp)
-target_link_libraries(g9-mtptest PRIVATE g9core)
-set_target_properties(g9-mtptest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 add_executable(g9-stream-test EXCLUDE_FROM_ALL tools/g9-stream-test.cpp)
 target_link_libraries(g9-stream-test PRIVATE llama-common)
 set_target_properties(g9-stream-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
@@ -189,6 +200,18 @@ add_executable(g9-grammar-test EXCLUDE_FROM_ALL tools/g9-grammar-test.cpp src/te
 target_link_libraries(g9-grammar-test PRIVATE llama-common)
 target_include_directories(g9-grammar-test PRIVATE src/text)
 set_target_properties(g9-grammar-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(g9-flint-tools-test EXCLUDE_FROM_ALL tools/g9-flint-tools-test.cpp src/text/text.cpp)
+target_link_libraries(g9-flint-tools-test PRIVATE llama-common)
+
+add_executable(g9-mvtools-test EXCLUDE_FROM_ALL tools/g9-mvtools-test.cpp src/text/text.cpp)
+target_link_libraries(g9-mvtools-test PRIVATE llama-common)
+target_include_directories(g9-mvtools-test PRIVATE src/text)
+set_target_properties(g9-mvtools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+add_executable(g9-mtptest EXCLUDE_FROM_ALL tools/g9-mtptest.cpp)
+target_link_libraries(g9-mtptest PRIVATE g9core)
+set_target_properties(g9-mtptest PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
+target_include_directories(g9-flint-tools-test PRIVATE src/text)
+set_target_properties(g9-flint-tools-test PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 # Muse Glimmer 1.5 unit tests (optional: G9_GLIMMER_TESTS, default ON; built with the default target)
 #   test_glimmer_chat                  CPU only, no model file: the chat template, defer_loading cache, the reply parser
 #   test_dflash2 DRAFTER.gguf          CPU only (no HIP calls): the DFlash-2 drafter's manifest, TQ1 repack, shared kernel math

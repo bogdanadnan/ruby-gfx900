@@ -4,7 +4,7 @@ Two used **AMD Instinct MI25** GPUs cost roughly **$240–$300** on eBay. Togeth
 
 The catch is everything else: AMD dropped official ROCm support for Vega 10 (`gfx900`) years ago, the silicon has no hardware `v_dot4` (`dp4a`) and no matrix cores (`MFMA`), the cards ship as passive datacenter heatsinks, and flashing them to Radeon Pro WX 9100 caps power at 170 W.
 
-Over the past week, we unlocked the hardware, pushed `llama.cpp` Vulkan as far as it would go (~79 tok/s), and then ported [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) (MIT) to `gfx900`. Here is how two 2017 cards ended up running **Qwen4-35B-A3B (`UD-Q4_K_XL`)** at **196K context** with **179–230 tok/s** greedy code (**189–204 tok/s** sampled `t=1`), **~1,670–1,850 tok/s** prefill, and **453–468 tok/s** on Claude Code `Read → Write` file edits (**485 tok/s** on a 28K-token file). `llama.cpp` Vulkan writes greedy code at 79 tok/s on the same cards. All of it passes with **0/2,732** verification diffs, **KLD 0.0265**, and **58/58** API checks passing at 196K context.
+Over the past two weeks, we unlocked the hardware, pushed `llama.cpp` Vulkan as far as it would go (~79 tok/s), and ported [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) (MIT) to `gfx900` through Waves 1–12 (`v0.12-wave12`). Here is how two 2017 cards ended up running **Qwen4-35B-A3B (`UD-Q4_K_XL`)** at **196K context** with **179–230 tok/s** greedy code (**189–204 tok/s** sampled `t=1`), **~1,690–1,965 tok/s** prefill, and **453–468 tok/s** on Claude Code `Read → Write` file edits (**485 tok/s** on a 28K-token file), alongside **Muse Glimmer 1.5 30B** at **111.8 tok/s** edits (**4.4× Vulkan**) with GPU ViT-G/14 vision (**110–160× CPU**) and **Qwen3.8-27B (`UD-Q6_K`)** at **41–42 tok/s** MTP decode (**+46%**) and **324 tok/s** `pp2048`. All of it passes with **0/3,774** verification diffs, **KLD 0.0265**, and **107/107** API checks passing.
 
 ![Decode Progression](../charts/progression.png)
 
@@ -35,7 +35,7 @@ Stock `llama.cpp` HIP on `gfx900`, meanwhile, was actually *slower* than Vulkan 
 
 ---
 
-## 3. Porting `ruby-gfx906` to `gfx900` (Waves 1 → 9)
+## 3. Porting `ruby-gfx906` to `gfx900` (Waves 1 → 12)
 
 [`G0ldd1/ruby-gfx906`](https://github.com/G0ldd1/ruby-gfx906) already proved how fast custom HIP kernels can be on `gfx906` (MI50 / MI60 / Radeon VII). Porting it to `gfx900` meant working around everything Vega 10 lacks compared to Vega 20:
 
@@ -58,6 +58,11 @@ Stock `llama.cpp` HIP on `gfx900`, meanwhile, was actually *slower* than Vulkan 
   * **Lookup and drafting (`5208b68`, `1f45ea1`, `0be2596`):** a long lookup match now picks up again after an edited line and reads `grep -n` and `diff` output; the MTP head drafts on while the whole chain is likely to hold, up to 6 tokens; a lookup pass checks up to 24 tokens.
   * **Decode graphs (`143172f`):** each card captures a decode pass as a HIP graph and replays it. This is worth 1–2%: no-draft decode went from `108.3` to `110.0 tok/s`, and up to 0.8% is lost with the graphs off. Details in [`docs/dev/decode-graphs.md`](dev/decode-graphs.md).
   * **What did not get faster:** one short greedy prompt on our server bench (`182.5` at 32K in Wave 8, `176.1` now). FP16 prefill rounds it onto another answer that drafts less well. On identical text, decode is 7–13% faster.
+* **Waves 10–12 (`w10-integration.txt`, `w12-track1..4.txt`, `w12-gates.txt`) — Muse Glimmer 1.5, Qwen3.8-27B cross-pollination, 51-unit build split & thermal guardrails:**
+  * **Wave 10:** Symmetric P2P all-reduce (`G9_RS_P2P=2`), 64-block GDN decode (`G9_RS_GDN_P4=1`), and spill-free prefill attention (`G9_PF_ATT=1`) added `+3.9%` MTP decode (`196.8 → 204.4 tok/s`), `+2.9%` plain decode (`109.9 → 113.1`), and `+2.2%` `pp8192` (`1,652 → 1,689 tok/s`).
+  * **Muse Glimmer 1.5 30B (`G9_TSPLIT=0,1` + DFlash-2):** Packed FP16 `v_pk_fma_f16` `k_gl_w4_f16` matvecs (`111.8 tok/s` Claude Code edits, **4.4× Vulkan**), SWA ring buffer (`2303` rows, `421.1 tok/s` prefill past wrap), default-on HIP decode/draft graphs (`+2.5%` plain / `+3.5%` DFlash-2, `dgraph_check` 0 diffs), server checkpoints/chat resume past wrap, and **GPU ViT-G/14 vision** (`110–160×` faster than CPU, cos `≥ 0.9994`).
+  * **Qwen3.8-27B (`G9_TSPLIT=0,1`):** Cross-pollinating grouped FP16 prefill GEMMs (`G9_GEMM_KCG=1`), `k_dqt_v4` tiled dequant, and auto-on packed FP16 MTP matvecs (`G9_MV_PK16`) took `pp2048` from `251–261 → 315–324 tok/s` (**+22–24%**) and `--mtp auto` decode from `28.5 → 41.0–42.0 tok/s` (**+32–46%**).
+  * **Build, multi-card fit & safety:** Splitting `src/kernels/mv.hip` into **51 parallel units** cut cold `g9core` builds from **66m 12s → 7m 50s** (3,101/3,101 kernels machine-code identical); `g9-info --fit gpu` now sizes all dual-card split modes (including 4-slot `G9_RSPLIT` via `rs_config`); and `mi25-kit/mi25-thermal.sh` adds live junction/HBM/edge guardrails and verified 200/220/250 W cap sweeps.
 
 Just porting the engine—**with speculative decoding completely turned off (`--mtp 0`)**—jumped decode from `78.7` (Vulkan *with* MTP) to **110.0 tok/s** pure HIP. Turning `--mtp auto` back on takes greedy code to **179–230 tok/s** (**189–204 tok/s** sampled `t=1`) and lookup edits to **453–485 tok/s**.
 
@@ -89,11 +94,11 @@ On real Claude Code `Read → Write` workloads, decode jumped from **216 → 266
 
 ## 5. Correctness Gates (No Broken Quants)
 
-Speed numbers without parity checks are meaningless, so Wave 9 (`143172f`) had to pass:
-* **`g9-gen --check-n --ctx 8192`:** `0 / 2,732` columns differ (`max |diff| = 0`) with `G9_HC_CS=5` and `0`, and with the KV on the host and on the cards
-* **KLD (4×512):** decode `0.0265 ± 0.0032` (`94.90%` same top-1, PPL `5.365` vs `5.298` reference, bit-identical to Waves 7 and 8); prefill, now in FP16, `0.0181 ± 0.0016` (`95.10%`, PPL `5.295`)
-* **Output parity:** 6/6 official Anthropic SDK edit runs match Waves 7 and 8 bit for bit. FP16 prefill rounds differently, so 6 of our 10 server workloads write different text from Wave 8. The decode graphs changed none of the 10. No GPU faults in the kernel log during the gates and benchmarks
-* **API compliance (`g9-api-test`):** `58 / 58` checks passing on `/v1/messages` (including `tool_reference`, `output_config.effort`, and `system`/`developer` roles)
+Speed numbers without parity checks are meaningless. Across Wave 9 (`143172f`) and Wave 12 (`v0.12-wave12`, [`bench/verification/w12-gates.txt`](../bench/verification/w12-gates.txt)):
+* **Wave 12 integrated gates (`w12_gates.sh`):** **0 gate(s) failed** — `3,324` kernels in 53 objects (`0` duplicates; `3,101/3,101` matvec kernels machine-code identical across the 51-unit `mv.hip` split), `g9-loader-test` **69/69**, `mi25-thermal` **15/15**, `g9-mvtest` **21/21** (1 & 4 cols), `g9-dqtest` **491/491**, Qwen4 `check-n` **0/3,774** diffs (`KV_HOST=1` and `KV_HOST=0`), **0 GPU page faults, ring timeouts, resets, or IOMMU errors**.
+* **Multi-model parity (`w12-track1..3.txt`):** Qwen3.8-27B `G9_MV_PK16` `--check-n` **0/61** diffs & `--check-pf` KLD `0.000587` (`99.1%` top-1); Muse Glimmer 1.5 default-on HIP graphs `--check-n` **0/16** diffs, `dgraph_check` **0/90,828** decode + **0/30,396** DFlash-2 differing args, GPU ViT-G/14 vision `0.9994–0.9997` cosine vs CPU, and bit-identical server checkpoints/chat-resume past SWA wrap.
+* **KLD (4×512, Qwen4 vs frozen `llama.cpp` reference):** decode `0.0265 ± 0.0032` (`94.90%` same top-1, PPL `5.365` vs `5.298` reference); prefill (FP16) `0.0181 ± 0.0016` (`95.10%`, PPL `5.295`).
+* **API & test suites:** `g9-api-test` **107 / 107**, `test_glimmer_chat` **179 / 179**, `test_glimmer_api` **13 / 13**, `test_dflash2` **142 / 142**.
 * **Independent third-party verification:** Client-side wall-clock measurements using `llama-benchy 0.4.0` (`177.1 tok/s` prose, `1,845 tok/s` honest `pp2048`), official `openai` & `anthropic` Python SDKs (`230.1 ± 16.2 tok/s` cold greedy code, `452.9–465.9 tok/s` edits w/ 6/6 AST+edits PASS, `178.0 tok/s` @ 19.9K prompt), and ROCm/sysfs hardware snapshots are documented in [`docs/verification.md`](verification.md) with raw logs and JSONs committed under [`bench/verification/`](../bench/verification/).
 
 ---
