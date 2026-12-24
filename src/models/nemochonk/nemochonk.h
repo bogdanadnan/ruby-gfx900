@@ -119,6 +119,7 @@ struct NmMtp {
     DevBuf ht_, ht8_;                               // the trunk's h at the last position: the first draft step's input
     DevBuf hr_;                                     // the chunk's h rows (the prompt's draft rows, the verify's)
     DevBuf hq_, vd_;                                // the verify's h rows as q8_1, the head's rows for them
+    DevBuf emb_;                                    // N4b: the chunk's embeddings (P rows), embedded once a chunk
     float * vh_ = nullptr;                          // host (pinned): the head's rows' stage
 };
 constexpr int NM_MTP_K = 8;                         // the verify's rows at most (drafts + 1)
@@ -191,7 +192,10 @@ public:
     // n columns of the draft layer in one pass (its own KV rows at pos0 .. pos0 + n - 1, its MoE over the columns).
     // hsrc: 0 mtp_h_now, 1 mtp_h, 2 + i row i of hr_ (a chunk's rows), -1 xf_ rows from hrow (the verify's h_n rows).
     // want_logits: the last pair's logits into logits_ (mtp_topk); mtp_h(): the last pair's h.
-    const float * mtp(int hsrc, int hrow, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd = nullptr);
+    // emb_off: the first row of NmMtp::emb_ to read the embeddings from, -1: embed toks on the host
+    // kv_only: the draft's KV rows alone (the prompt's priming): no attention, no MoE, no h, no logits
+    const float * mtp(int hsrc, int hrow, const int32_t * toks, int n, int pos0, bool want_logits, int emb_off = -1,
+                      bool kv_only = false);
     const float * mtp_h() const;              // the draft's h after the last step (the home side's rank 0 card)
     // the last prefill chunk's h rows (the trunk's head read over its streams), n rows: the MTP verify keeps them, so the
     // first draft step after a partial accept starts from the accepted row's h (hsrc 2 + i)
@@ -306,6 +310,9 @@ private:
     std::exception_ptr werr_;               // rank 1's thread failed
     int ffn_g_ = 0;                          // the fused MoE kernel's grid: the least CU count of the slots
     float * lpin_ = nullptr;                // the logits' pinned stage (n_vocab floats)
+    float * mtp_hrow_ = nullptr;            // N4b: the chunk's embeddings, host (pinned), primed once a chunk
+    size_t mtp_hrow_n_ = 0;
+    hipEvent_t mtp_hrow_ev_[2] = {nullptr, nullptr};   // a rank's copy out of mtp_hrow_ is done
     float * lrows_ = nullptr;               // the MTP verify's pinned rows (NM_MTP_K x n_vocab)
     std::vector<NmPf> pf_;                  // the prefill chunk's scratch, a slot
     int pf_pos0_ = 0;                       // the chunk's first position (the attention's rows)

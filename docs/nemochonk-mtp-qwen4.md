@@ -158,6 +158,7 @@ at that row.
 | 2a = N2 (the verify as the decode pass) | **done**, and **verified end to end**: a 200-token greedy reply with `--mtp 3` is byte-identical to `--mtp 0`'s: `forward_n` + the VRAM snapshot + `ksav` + `commit(a)` (decode branch) + `logits_rows` / `h_n(i)` / `logits_n(i)` / `mtp_h_from_xf(i)` + `nm_no_head_`, the server's cycle | **42.8 tok/s** (was 23.1); verify 4 columns **46.1 ms** (= 4 decodes: 45.8), rows **5.3 ms**, commit **0.4 – 1.2 ms** a cycle; the rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4 (`G9_FWDN_TEST=1`) |
 | 2b = N1 (nt columns in the decode kernels) | **done**: `pass_n(toks, nt)` / `pass_impl` with `nm_nt_`, the column counts inside `k_nm_gdp_mix`, `k_nm_ffn`, the attention / indexer / head kernels and `mv`, `sum_nt` / `sum_hc_nt`, graphs keyed on nt; `G9_NM_NT=0` falls back to the per-column pass | verify 4 columns **27.6 ms** (was 46.1), rows 5.3, commit 0.6 - 0.8; rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4, and the pass **deterministic** over 3000 repeats (`G9_FWDN_TEST=1 G9_FWDN_FLAKY=3000`); server: verify+rows **28.4 ms** (enq 21.8), **78.3 tok/s** decode against 70.0 - 70.4 with `--mtp 0` |
 | 3 = N4 | **done**: `mtp(hsrc, hrow, toks, n, pos0, want_logits, embd)` (the draft layer at nt = n on the verify's own layer path), `mtp_prime` a chunk of pairs, the server's consumed pairs (`pt[]`, `np`, `G9_MTP_PAIRS=0` the chained steps) | prompt priming a chunk: a 1696-token prompt **410 tok/s** prefill (was ~307 at 0.82 ms a token: the priming was 1.4 s of its 5.5 s); the draft **6.9 -> 6.6 - 7.4 ms** a cycle (pairs **2.5 ms** for 1-4 columns, the two chained `mtp_step`s **4.2 ms** — the pairs replace one 2.1 ms step, so the draft phase is a wash at K = 3); replies byte-identical to `--mtp 0`, **1.35 - 1.87** drafts accepted a cycle (unchanged) |
+| 3b = N4b/N4c | **done**: kv-only priming (the draft's KV rows alone: no attention, no MoE), the chunk's embeddings hoisted, the two ranks one host thread; `k_nm_attn_ntc<2>` (two columns a block share their key / value rows) | priming **0.6 -> 0.05 ms a prompt token**: a 1705-token prompt 409 -> **554 tok/s** prefill (1705 tokens 4.15 -> 3.08 s; priming off 2.99 s), a 5901-token prompt **572 tok/s**; verify at 5901 keys **30.6 ms** (enq 23.0) against 29.2 at 28 keys — the KV no longer grows the verify (it was 33.7 at 1900 keys before); replies byte-identical to `--mtp 0`; `G9_FWDN_TEST=1` PASS |
 | 4 = N5 tail | | |
 
 The server's cycle with 2b (K = 3, `G9_MTP_TRACE=1`, 5-board split): draft 6.9 ms (3 steps), verify + rows
@@ -383,6 +384,28 @@ replaces `mtp_step`'s one-pair shape (keep `mtp_step` as the `n = 1` path inside
    byte-identical to `--mtp 0`. **Flagged**: the draft phase is now 2 chained steps of 2.1 ms for ~0.6 ms of work
    each — the per-step cost is launches + the `mtp_ranks` spawn + the syncs (the 4.3 #2 item), not the arithmetic;
    `G9_NM_MTP_SYNC=1` showed embed 0.5, `eh_proj` 0.3, attn 0.3, residual 0.2, moe 0.4, h 0.1 ms a step.
+
+**N4b / N4c as built** (priming cheap, the verify's attention):
+
+1. **Priming needs only the draft's KV rows.** `mtp(..., kv_only)`: `eh_proj` → `attn_norm` → the `attn_k` / `attn_v`
+   projections (`mv_q8_pair`) → `k_nm_kv_store_m` → the indexer's key (`indexer.attn_k` + `k_nm_idx_kln`), and nothing
+   else. No attention output, no `attn_q` / `attn_output`, no residual, no MoE, no `shared_head_norm`, no head — the
+   draft's own h is never read (the consumed pairs feed it the trunk's h rows), so a primed draft h would be dead
+   work. 54 pair calls a 426-token chunk went from **255 ms to 6 - 9 ms**.
+2. **The chunk's embeddings once**: `NmMtp::emb_` (P rows) filled by a host loop + one async copy a rank, and
+   `mtp(..., emb_off)` reads them (the per-call `embed_row` + pinned-stage event sync is what kept the host behind
+   the GPU).
+3. **One host thread**: `G9_NM_MTP_SEQ=1` (default) runs the two ranks' bodies one after the other (the two rank
+   threads of `mtp_ranks` contend on the launch path). `G9_NM_MTP_SEQ=0` restores the threads.
+4. **`k_nm_attn_ntc<CG>`**: a block takes a head and a group of CG columns, so a key row and a value row are read
+   once for the group (the verify's nt columns paid nt times the KV traffic). A column's arithmetic is unchanged
+   (its keys w, w + 8, ... in that order, the same 8-warp merge) → bit-identical. **CG = 2**: CG = 4 halved the grid
+   (HQR_ blocks over ~60 CUs: the verify went 29 -> 47 ms at 1900 keys), CG = 2 keeps the parallelism and halves the
+   reads.
+5. Measured: a 1705-token prompt **554 tok/s** prefill (priming off 566), 5901 tokens **572 tok/s**; the verify
+   + rows at 5901 keys **30.6 ms** (enq 23.0) vs 29.2 at 28 keys (it was 33.7 at 1900 keys with the per-column
+   kernel); decode 75.7 / 73.1 / 63.2 tok/s on the three short prompts (unchanged), 64.8 at 5900 keys (was 41 - 57
+   at 1700); acceptance unchanged (1.87 / 1.73 / 1.35 short, 1.28 - 1.52 long).
 
 ### N5. The server cycle (NmEngine, g9-server.cpp)
 

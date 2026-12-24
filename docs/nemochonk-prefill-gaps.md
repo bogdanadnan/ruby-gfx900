@@ -854,6 +854,7 @@ reply (3 prompts) with `--mtp 3` is **byte-identical** to `--mtp 0`'s.
 | MTP cycle before 2b (K = 3, 1.65 accepted → 2.65 tokens) | 52.8: draft 6.8, verify+rows 45.4 (4 columns = 4 decodes), accept 0.0, commit 0.4 | 50.1 |
 | **MTP cycle now** (K = 3, 1.74 - 1.84 accepted → 2.74 - 2.84 tokens) | **35.7: draft 6.9, verify+rows 28.5 (the 4 columns 27.6, rows 5.3), accept 0.0, commit 0.3** | **76.4 - 78.2** |
 | N4 in the tree: the same cycle with the pairs | the draft **6.6 - 7.4** = `pairs(n)` 2.5 for n = 1..4 + 2 chained steps 4.2; verify+rows 29.2 | 76.5 / 73.5 / 63.9 (unchanged) |
+| + N4b/N4c (kv-only priming, 2 columns a block in the attention) | draft 7.0 - 7.5, verify+rows **30.6 at 5901 keys** (29.2 at 28 keys), commit 0.3 - 0.5; prompt 1705 tokens **3.08 s = 554 tok/s** (was 4.15), 5901 tokens **572 tok/s** | 75.7 / 73.1 / 63.2 short; **64.8** at 5900 keys |
 
 The MTP now **beats plain decode** by ~10 %. What is left of the cycle is the draft (6.6 - 7.4 ms: the pairs are
 0.6 ms a column but the 2 extra drafts are still 2.1 ms `mtp_step`s, so **N4's pairs bought the prompt priming, not
@@ -861,8 +862,9 @@ the draft phase**) and the verify's rows (5.3 ms, 4.3 #8): both together ~29 ms 
 cost 6.9 ms a column (against 11.1 for a decode): the weight traffic is shared, the grid barriers (6 a layer in the
 MoE, 3 in the mixer) and the exchanges are not.
 
-Prompt prefill with MTP on (the draft priming a chunk, N4): a 1696-token prompt **410 tok/s** (4.13 s), against
-~307 tok/s while the priming was 0.82 ms a token.
+Prompt prefill with MTP on: **554 - 572 tok/s** with kv-only priming (N4b/N4c), against 566 - 580 for the trunk
+alone — priming is 0.05 ms a prompt token (was 0.6: `mtp` with kv_only skips the attention and the MoE, the chunk's
+embeddings are copied once, and the two ranks run on one host thread).
 
 ### What is left, in order (details in `docs/nemochonk-mtp-qwen4.md` §4-§5)
 
@@ -883,10 +885,12 @@ Prompt prefill with MTP on (the draft priming a chunk, N4): a 1696-token prompt 
      decode (that is exactly what broke `G9_MTP_DEFER_TEST` for a = 1, 2 — 4.3 #9).
    - graphs: `nm_graph_key` mixes nt, and `NmGraphs`' `bar_d`/`seq_d` must be per key (a pass alternates the head and
      no-head graphs).
-2. **N4: the draft head over n pairs — DONE** (the priming a chunk: a 1696-token prompt 307 -> 410 tok/s
-   prefill; the pairs 2.5 ms for 1-4 columns; the consumed pairs keep the draft's KV rows on the trunk's h; the
-   draft phase itself stayed at 6.6 - 7.4 ms because 2 of the 3 drafts are still chained `mtp_step`s of 2.1 ms for
-   ~0.6 ms of work — see `docs/nemochonk-mtp-qwen4.md` N4 "as built").
+2. **N4: the draft head over n pairs — DONE** (the pairs 2.5 ms for 1-4 columns; the consumed pairs keep the
+   draft's KV rows on the trunk's h). **N4b/N4c** then made priming cost 0.05 ms a prompt token (kv-only priming:
+   no attention, no MoE; the chunk's embeddings copied once; one host thread for both ranks) and cut the verify's
+   attention traffic in half (two columns a block share the key / value rows: 30.6 ms at 5901 keys against 29.2 at
+   28). What stayed: the draft phase 6.6 - 7.5 ms, because 2 of the 3 drafts are still chained `mtp_step`s of 2.1 ms
+   for ~0.6 ms of work (4.3 #2) — see `docs/nemochonk-mtp-qwen4.md` N4 "as built".
 3. **N5 tail + the flags**: the cycle's settle shape and the gap rule; 4.3 #2 (`mtp_ranks` spawns a thread 4 times a
    cycle, ~3 ms); 4.3 #4 (the snapshot buffers are live again: 360 MB over 12 cards).
 4. **N6 removals**: the chunk-defer path (G20's `prefill(..., defer_state)`, `NmSlot::gsv`,
