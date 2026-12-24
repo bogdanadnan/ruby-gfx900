@@ -361,10 +361,32 @@ The per-layer `G9_NM_PF_TRACE` of a chunk is flat across the sides except **the 
 bandwidth (the gap is 3x on small launches, 1.5x on big ones).
 
 What it costs: the trunk's layers on that board are ~31 ms of a P=4 verify chunk (45.8 vs the ~14.2 those layers
-would take on a fast board). The natural fix is a rebalanced `G9_SPLIT` (the board gets the cheap recurrent layers),
-but the first attempt (`10,11;2,3;4,5;6,7;8,9;0,1:3,12,21,30,39`) died with `HSA_STATUS_ERROR_MEMORY_FAULT` at the
-first chunk: some buffer or index assumes the home side's layer count, or the cut shape, so the split needs its
-own look. Worth doing: it moves both the MTP verify and plain decode.
+would take on a fast board).
+
+**It is the board, not the split** — a V340 is one card with two dies, so the two slow devices are always the two
+halves of the same board (with its own PCIe uplink, a bifurcated x8/x8 riser) and travel together in any
+`G9_SPLIT`: that is why the slowness "followed the cards". Nothing in the software fixes it; the usable answer is
+to not schedule that board:
+
+| 5 pairs (`0,1;2,3;4,5;6,7;8,9:8,16,24,32`), ctx 64K, mtp 3 | weights a die | VRAM in use a die (of 8.57 GB) |
+|---|---|---|
+| 0,1 layers 0-7 | 3.82 GB | 5.69 GB |
+| 2,3 layers 8-15 | 6.38 GB | 8.17 GB (0.40 free) |
+| 4,5 layers 16-23 | 5.49 GB | 7.31 GB |
+| 6,7 layers 24-31 | 5.50 GB | 7.26 GB |
+| 8,9 layers 32-39 + head + draft | 5.12 + 0.91 GB | 8.07 GB (0.50 free) |
+
+The model is 53.38 GB (40 layers: 8 attention, 32 GDP, 28 MoE; 512 experts top-10, embd 3072, vocab 262144), so 5
+boards carry ~5.4 GB of weights a die. Loaded and served: **44.0 tok/s** against 42.8 on 6 boards (1.65 drafts
+accepted a cycle), i.e. the +20 % weights a die is paid back by dropping the slow board (the 3x was a chunk-width
+number; the verify is `forward_n` now, so the gain is the small one). Cards 10, 11 sit at ~10 MB.
+
+The ceiling: the cut is lopsided (7.64 GB of weights a side for 0-7 against 12.76 for 8-15) and two pairs keep
+0.4-0.5 GB free, so this cut tops out around **~200K ctx**. Balanced it would be ~5.4 GB a die -> ~2.3 GB free ->
+~1M ctx. The first rebalanced attempt (`10,11;2,3;4,5;6,7;8,9;0,1:3,12,21,30,39`) died with
+`HSA_STATUS_ERROR_MEMORY_FAULT` at the first chunk; its first side had layers 0-2, i.e. **no attention layer at
+all** (attention blocks are 3 7 12 17 22 27 32 36), so the suspect is a side without attention in the KV / indexer
+allocation or in the fit check's `na`. That is software, and 4.3 #10 tracks it.
 
 ### 4.3 Flags found on the way (each is a small item, to follow while the big ones are done)
 
@@ -404,6 +426,14 @@ own look. Worth doing: it moves both the MTP verify and plain decode.
    sums cross in fp16 only above 2048 floats a rank (`N * P`; the GDP output's `N = 768`: a = 1, 2 are 768 / 1536 →
    fp32, a = 3, 4 → fp16). Not a regression of the code, a broken premise of the test — and both sides of it are
    chunk-path numbers, none is decode's.
+10. **A rebalanced `G9_SPLIT` (after the MTP work, not before)** — lower priority by decision: the verify's time
+    is the thing to buy first, and the 5-board layout works as it is at ~200K ctx. What it would buy: balanced
+    weights a die (5.4 GB against today's 3.82 / 6.38), so ~2.3 GB free a die and ~1M ctx on 5 boards; and it is
+    the only way to use all 6 boards with the slow one carrying fewer, cheaper layers. The blocker is the
+    `HSA_STATUS_ERROR_MEMORY_FAULT` of the one attempt (4.2): the cut gave a side with no attention layer (0-2),
+    which is the first thing to look at in the KV / indexer allocation and the fit check (`na`); a cut that keeps
+    an attention layer on every side (e.g. `9,17,25,32` on 5 boards, or `7,13,19,25,31,36` on 6) has not been
+    tried. Until then: 5 boards, `G9_SPLIT='0,1;2,3;4,5;6,7;8,9:8,16,24,32'`.
 
 ## 6. Risks and gotchas
 
