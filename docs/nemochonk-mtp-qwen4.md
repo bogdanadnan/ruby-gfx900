@@ -389,6 +389,12 @@ own look. Worth doing: it moves both the MTP verify and plain decode.
    `k_nm_idx_score1<true>` / `k_nm_idx_topk<true>` / `k_nm_attn_sel_ds/dm` per row with a step write a row (N2's
    plan), or the N1 kernels which are column-major already.
 
+8. **The verify's logit rows cost 5.3 ms** for 1 MB a rank (`logits_rows`: two `hipMemcpyAsync` into
+   `hipHostMalloc`'d `B.vh_`, a sync, then a host merge) — 380 MB/s, and 10 % of the cycle at K = 3. With greedy
+   sampling the accept needs one id a row: a device top-K a row (as `mtp_topk`, the home side's two halves merged)
+   or one 4-row contiguous copy into a single pinned stage would take it to ~0.2 ms. Temperature sampling needs the
+   row's distribution, so the cheap shape is a per-row device top-64 (the server's own `topk_rows` already reads
+   such a shape) and the row copy only on the sampling path.
 9. **The chunk-defer path is now dead weight** (step 1's `prefill(..., defer_state)` + `NmSlot::gsv` +
    `k_nm_gdp_p2<..., WST=false>` + `commit`'s chunk branch): the server's verify is `forward_n`, so only
    `G9_MTP_DEFER_TEST` exercises it. It is N6's to remove. Its recurrence is `k_nm_gdp_p2`'s (DPP sums, not the decode
@@ -399,13 +405,6 @@ own look. Worth doing: it moves both the MTP verify and plain decode.
    sums cross in fp16 only above 2048 floats a rank (`N * P`; the GDP output's `N = 768`: a = 1, 2 are 768 / 1536 →
    fp32, a = 3, 4 → fp16). Not a regression of the code, a broken premise of the test — and both sides of it are
    chunk-path numbers, none is decode's.
-
-8. **The verify's logit rows cost 5.3 ms** for 1 MB a rank (`logits_rows`: two `hipMemcpyAsync` into
-   `hipHostMalloc`'d `B.vh_`, a sync, then a host merge) — 380 MB/s, and 10 % of the cycle at K = 3. With greedy
-   sampling the accept needs one id a row: a device top-K a row (as `mtp_topk`, the home side's two halves merged)
-   or one 4-row contiguous copy into a single pinned stage would take it to ~0.2 ms. Temperature sampling needs the
-   row's distribution, so the cheap shape is a per-row device top-64 (the server's own `topk_rows` already reads
-   such a shape) and the row copy only on the sampling path.
 
 ## 6. Risks and gotchas
 
