@@ -157,7 +157,7 @@ at that row.
 | 1 = N3 + the rerun removed | **done**: `prefill(..., state_defer)`, `NmSlot::gsv`, `k_nm_gdp_p2<...,WST=false>`, `k_nm_conv_p(..., wst)`, `k_nm_conv_commit`, `Nemochonk::commit(a)`, the server cycle | `commit` **0.3 ms** a cycle; decode **19.3 – 23.1 tok/s** (was 11.5 – 13.2); the state after a deferred 4-token chunk + `commit(a)` **byte-identical** to a plain chunk of a tokens for a = 1..4 (`g9-mtptest`, `G9_MTP_DEFER_TEST=1`) |
 | 2a = N2 (the verify as the decode pass) | **done**: `forward_n` + the VRAM snapshot + `ksav` + `commit(a)` (decode branch) + `logits_rows` / `h_n(i)` / `logits_n(i)` / `mtp_h_from_xf(i)` + `nm_no_head_`, the server's cycle | **42.8 tok/s** (was 23.1); verify 4 columns **46.1 ms** (= 4 decodes: 45.8), rows **5.3 ms**, commit **0.4 – 1.2 ms** a cycle; the rows and the state after `commit(a)` **bit-identical** to decode for a = 1..4 (`G9_FWDN_TEST=1`) |
 | 2b = N1 (nt columns in the decode kernels) | **not started**: `forward_n` runs the whole pass once a column, so the verify is nt decodes | the amortisation is still open: the verify 46 ms -> the ~15 ms of step 2's estimate |
-| 3 = N4 | | |
+| 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft 6.9 -> ~3.4 ms a cycle (pairs); the draft's KV rows from the trunk's h |
 | 4 = N5 tail | | |
 
 The server's cycle now (K = 3, `G9_MTP_TRACE=1`): draft 6.9 ms (3 steps), verify + rows 51.4 ms (the enqueue 42.0: the
@@ -307,9 +307,10 @@ the matvec path there, that is fine for a prompt tail).
 |---|---|---|
 | 0 (done) | `state_save_vram`, `set_mtp_vocab`/`mtp_topk`, `pf_head_` | snapshot 8.3 -> 0.06 ms; draft step 2.12 -> 1.13 ms at 32768 |
 | 1 = N3 + N5's rerun removal | deferred GDP + `commit(a)`; the verify stays a prefill chunk for now | the rerun (60 – 93 ms, 60 % of cycles) -> ~1 ms; a cycle ~129 -> ~84 ms, i.e. ~1.5x the present rate (~18 – 20 tok/s) |
-| 2 = N1 + N2 | nt columns in the decode kernels; `forward_n`/`logits_n`; graphs keyed on nt | the verify 58.7 -> ~15 ms (decode 12.55 + per-column work: 8 experts a token, no share; the head's nt path, below); greedy text = decode's |
-| 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft's KV rows from the trunk's h |
-| 4 = N5 tail | the server at the settle shape, the gap rule | a cycle ~23 ms (verify 15 + draft pairs 3.4 + commit 1 + accept 2.4): at today's acceptance ~65 – 70 tok/s, i.e. parity with the 67.4 baseline; Qwen4's rate (2.42 tokens a cycle) would put it well above |
+| 2a (done) = N2 | `forward_n`/`logits_n`/`logits_rows`/`commit(a)`; the verify is decode's own kernels | the verify 105 -> 51.4 ms for 4 rows (46.1 the columns = 4 decodes, 5.3 the rows); a cycle ~84 -> ~61 ms; **42.8 tok/s** |
+| 2b = N1 | nt columns *inside* the decode kernels; the per-column tables; graphs keyed on nt | the verify 46 -> ~15 ms (decode 12.55 + per-column work: 8 experts a token, no share; the head's nt path, below): a cycle ~61 -> ~28 ms = **~90 tok/s** |
+| 3 = N4 | `mtp(pairs)`: the draft layer with n columns; prompt chunks; the consumed pairs | prompt priming 419 -> ~2 ms (512 tokens); the draft 6.9 -> ~3.4 ms a cycle (pairs); the draft's KV rows from the trunk's h |
+| 4 = N5 tail + the flags | the server at the settle shape, the gap rule; the rows' copy (4.3 #8), `mtp_ranks`' spawns (4.3 #2) | a cycle ~23 ms (verify 15 + draft pairs 3.4 + commit 1 + accept 2.4): at today's acceptance ~65 - 70 tok/s, i.e. parity with the 67.4 baseline; Qwen4's rate (2.42 tokens a cycle) would put it well above |
 
 Step 1 and 2 are independent; step 2 is the bulk of the work (about 20 kernels and the per-column tables).
 
