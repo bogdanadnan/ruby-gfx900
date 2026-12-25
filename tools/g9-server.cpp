@@ -717,8 +717,8 @@ private:
         j.out.t_gen = j.t_gen0 + std::chrono::duration<double>(clk::now() - S.t1).count();
         const GenOut & o = j.out;
         const double wait = std::max(0.0, std::chrono::duration<double>(S.t1 - j.t_in).count() - o.t_prompt - j.t_gen0);
-        fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), %d generated (%s), %.1f tok/s, %s%s",
-                s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
+        fprintf(stderr, "g9-server: slot %d: waited %.2f s, read %.2f s, wrote %.2f s: prompt %d (%d reused), prefill %.0f tok/s, %d generated (%s), decode %.1f tok/s, %s%s",
+                s, wait, o.t_prompt, o.t_gen, o.n_prompt, o.n_reused, prefill_tps(o), o.n_gen, o.finish.c_str(), o.t_gen > 0 ? o.n_gen / o.t_gen : 0.0,
                 S.mode == 0 ? "plain" : S.mode == 1 ? "greedy" : "sampled", S.mode && !o.cycles ? " (MTP off: shared)" : "");
         if (o.cycles) fprintf(stderr, ", %d MTP cycles (%.2f drafts accepted a cycle)", o.cycles, (double) o.accepted / o.cycles);
         if (prof_ && pf_steps_) fprintf(stderr, "; engine since last: %d plain steps (mean width %.2f), decode %.1f ms, pick %.1f ms, emit %.1f ms a step",
@@ -2457,8 +2457,8 @@ public:
             m.reset(); cur_.clear();
             throw;
         }
-        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
-                out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, prefill %.0f tok/s, %d generated (%s), decode %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
+                prefill_tps(out), out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
         on_text(out.text, true);
         return out;
     }

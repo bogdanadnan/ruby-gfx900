@@ -469,8 +469,8 @@ public:
             reset_state();   // the state is unknown after an error: the next request starts over
             throw;
         }
-        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, %d generated (%s), %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
-                out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
+        fprintf(stderr, "g9-server: prompt %d (%d reused) %.2f s, prefill %.0f tok/s, %d generated (%s), decode %.1f tok/s\n", out.n_prompt, out.n_reused, out.t_prompt,
+                prefill_tps(out), out.n_gen, out.finish.c_str(), out.t_gen > 0 ? out.n_gen / out.t_gen : 0.0);
         if (!r.imgs.empty())
             fprintf(stderr, "g9-server: images %zu, rows %d: encoder cache hits %d, decoder prefix reused %d of %d image rows (%d of %d tokens)\n",
                     r.imgs.size(), out.img_rows, out.enc_hits, out.img_rows_reused, out.img_rows, out.n_reused, out.n_prompt);
