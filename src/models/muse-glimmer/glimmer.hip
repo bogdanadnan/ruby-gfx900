@@ -1292,9 +1292,11 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
                                                                            std::to_string(c.n_ctx_train) + ")");
     // rank 1's half loads on the worker thread while rank 0 loads here
     if (ts_) {
-        ts_->worker = std::make_unique<GlTsWorker>(b);
+        // rank 1's thread: on the other card of every side (a plain tensor split: card b; the hybrid: the home side's pair)
+        const int pdev = sides.empty() ? b : sides[home_side()][1];
+        ts_->worker = std::make_unique<GlTsWorker>(pdev);
         GlTsGroup * g = ts_.get();
-        const RankArg arg{comm_, 1, b};
+        const RankArg arg{comms_all_ ? comms_all_->at(home_side()).get() : comm_, 1, pdev, comms_all_};
         g->worker->post([g, &f, c0, o, arg] { g->peer.reset(new Glimmer(f, c0, o, &arg)); });
     }
     G9_CK(hipStreamCreateWithFlags(&st_, hipStreamNonBlocking));
