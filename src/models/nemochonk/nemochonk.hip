@@ -6051,12 +6051,15 @@ void Nemochonk::head_pf(int P, int r, float * all_out) {
     nm_prof_mark(NM_PF_HEAD, LV().st_);   // closing mark: the section's own time (nm_prof_pf_done)
 }
 
-void Nemochonk::prefill_rank(const int32_t * toks, int P, int pos0, int r, float * all_out) {
+void Nemochonk::prefill_rank(const int32_t * toks, const float * const * rows, int P, int pos0, int r, float * all_out) {
     const auto tr0 = std::chrono::steady_clock::now();
     set_live(slot_of(0, r));
     {
         NmPf & pf = PF();
-        for (int i = 0; i < P; ++i) embed_row(f_, *emb_, toks[i], pf.hrow + (size_t) i * E_);
+        for (int i = 0; i < P; ++i) {
+            if (rows && rows[i]) memcpy(pf.hrow + (size_t) i * E_, rows[i], (size_t) E_ * 4);   // an image row (the encoder's)
+            else embed_row(f_, *emb_, toks[i], pf.hrow + (size_t) i * E_);
+        }
         nm_prof_mark(NM_PF_INIT, LV().st_);
         G9_CK(hipMemcpyAsync(pf.emb.p, pf.hrow, (size_t) P * E_ * 4, hipMemcpyHostToDevice, LV().st_));
         k_nm_init_n<<<dim3((E_ + 255) / 256, P), 256, 0, LV().st_>>>(pf.emb.as<float>(), pf.streams_.as<float>(), E_);
@@ -6122,6 +6125,10 @@ void Nemochonk::prefill_rank(const int32_t * toks, int P, int pos0, int r, float
 }
 
 const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits, bool mtp_prime_on) {
+    return prefill_rows(toks, nullptr, n, all_logits, mtp_prime_on);
+}
+
+const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const * rows, int n, float * all_logits, bool mtp_prime_on) {
     if (n < 1) throw std::runtime_error("nemochonk: prefill of no tokens");
     if (n_past_ + n > o_.n_ctx) throw std::runtime_error("nemochonk: context full");
     if (!idx_on_ && n_past_ + n > c_.idx_topk)
@@ -6146,13 +6153,13 @@ const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits
         if (NG_ > 1) {
             std::thread w;
             werr_ = nullptr;
-            w = std::thread([this, toks, s, P, out] {
+            w = std::thread([this, toks, rows, s, P, out] {
                 nm_worker = true;
-                try { prefill_rank(toks + s, P, n_past_, 1, out); } catch (...) { werr_ = std::current_exception(); }
+                try { prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 1, out); } catch (...) { werr_ = std::current_exception(); }
                 nm_worker = false;
             });
             try {
-                prefill_rank(toks + s, P, n_past_, 0, out);
+                prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 0, out);
             } catch (...) {
                 w.join();
                 throw;
@@ -6160,10 +6167,12 @@ const float * Nemochonk::prefill(const int32_t * toks, int n, float * all_logits
             w.join();
             if (werr_) { const std::exception_ptr e = werr_; werr_ = nullptr; std::rethrow_exception(e); }
         } else {
-            prefill_rank(toks + s, P, n_past_, 0, out);
+            prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 0, out);
         }
         pf_last_P_ = P;
-        if (mtp_on_ && mtp_prime_on) mtp_prime(toks + s, P, n_past_);   // the draft's rows for this chunk's positions
+        bool img_chunk = false;   // the draft's rows pair a position's h with its token's embedding: an image row has neither
+        if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[s + i] != nullptr;
+        if (mtp_on_ && mtp_prime_on && !img_chunk) mtp_prime(toks + s, P, n_past_);   // the draft's rows for this chunk's positions
         n_past_ += P;
         s += P;
     }

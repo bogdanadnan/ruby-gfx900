@@ -47,6 +47,10 @@ Vision::Vision(const std::string & mmproj, llama_model * model, int n_threads) {
             const int64_t k = gguf_find_key(g, "clip.vision.projection_dim");
             if (k >= 0 && (int) gguf_get_val_u32(g, k) != proj_width) proj_width = -1;
         }
+        if (proj_type == "pixtral") {   // the Mistral/Pixtral tower (mmproj pixtral): its projection width is the header's
+            const int64_t k = gguf_find_key(g, "clip.vision.projection_dim");
+            if (k >= 0) proj_width = (int) gguf_get_val_u32(g, k);
+        }
         gguf_free(g);
     }
 }
@@ -142,12 +146,15 @@ std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std:
 
 std::vector<VisionSeg> Vision::segments(const common_chat_params & p, const std::vector<VisionMedia> & media, int n_embd) {
     struct ChFree { void operator()(mtmd_input_chunks * c) const { mtmd_input_chunks_free(c); } };
-    // sequential image rows (Inkling): only the projector whose layout is checked here (inkling2v: one row a 2x2
-    // patch group, raster order, proj_width floats), and only at the decoder's width; refused before anything is
-    // encoded, cached or handed to the decoder
-    if (sequential() && (proj_type != "inkling2v" || proj_width != n_embd))
+    // sequential image rows (a decoder without M-RoPE): the projectors whose layout is checked here (inkling2v: one row a
+    // 2x2 patch group, raster order; pixtral: one row a merged patch, row major), and only at the decoder's width;
+    // refused before anything is encoded, cached or handed to the decoder
+    if (sequential() && proj_type != "inkling2v" && proj_type != "pixtral")
+        throw std::runtime_error("image input: projector " + (proj_type.empty() ? std::string("?") : proj_type) +
+                                 " is not supported on a decoder without M-RoPE (inkling2v, pixtral)");
+    if (sequential() && proj_width != n_embd)
         throw std::runtime_error("image input: projector " + (proj_type.empty() ? std::string("?") : proj_type) + " output width " +
-                                 std::to_string(proj_width) + " does not fit this decoder (inkling2v, width " + std::to_string(n_embd) + ")");
+                                 std::to_string(proj_width) + " does not fit this decoder (width " + std::to_string(n_embd) + ")");
     std::unique_ptr<mtmd_input_chunks, ChFree> ch(chunks(p, media));
     std::vector<VisionSeg> out;
     encode_ms = 0;

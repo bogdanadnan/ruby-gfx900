@@ -2561,7 +2561,6 @@ public:
     GenOut generate(const std::vector<int32_t> & T, const GenReq & r, const std::function<bool(const std::string &, bool)> & on_text) override {
         if (T.empty()) throw std::runtime_error("empty prompt");
         if ((int) T.size() + 8 > n_ctx_) throw std::runtime_error("prompt longer than the context (" + std::to_string(n_ctx_) + ")");
-        if (!r.imgs.empty()) throw std::runtime_error("nemochonk: no image input");
         std::lock_guard<std::mutex> lk(mu_);
         if (dev_) G9_CK(hipSetDevice(dev_));
         Nemochonk & m = *m_;
@@ -2569,40 +2568,72 @@ public:
         const int N = (int) T.size(), V = m.n_vocab();
         out.n_prompt = N;
         const auto t0 = clk::now();
+        for (auto & im : r.imgs) {   // image rows (InkEngine's rules): sequential spans inside the prompt, not its last token
+            if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: NemoChonk takes sequential image rows only");
+            if (im.at < 0 || im.at + im.nx >= N) throw std::runtime_error("internal: an image span outside the prompt");
+            if ((int) im.embd->size() != im.nx * mc_.nmc.n_embd) throw std::runtime_error("internal: image rows are not the decoder width");
+            if (im.id.empty()) throw std::runtime_error("internal: an image span without its identity");
+        }
         try {
             // the state's longest prefix that is a prefix of this prompt; else the longest checkpoint at or below it.
-            // The last prompt token is always fed (it makes the logits): a full match restores at most N - 1 tokens
+            // The last prompt token is always fed (it makes the logits): a full match restores at most N - 1 tokens.
+            // An image span is reused whole (positions, rows, image SHA-256) or recomputed (InkEngine's rules).
+            auto uncut = [&](size_t n) {
+                for (auto & im : r.imgs) if ((size_t) im.at < n && n < (size_t) (im.at + im.nx)) return (size_t) im.at;
+                return n;
+            };
+            std::vector<ImgKey> req;
+            for (auto & im : r.imgs) req.push_back({im.at, im.nx, im.id});
             size_t L = 0;
             while (L < cur_.size() && L < (size_t) N && cur_[L] == T[L]) ++L;
+            L = std::min(L, img_agree(cur_imgs_, req, L));
+            if (!r.imgs.empty()) L = uncut(L);
             if (L < cur_.size() || L >= (size_t) N || m.n_past() != (int) cur_.size()) {
                 const std::vector<int32_t> pre(T.begin(), T.begin() + std::min<size_t>(L, (size_t) N - 1));
-                const size_t rr = ck_->restore_longest(pre, m.stream());
+                size_t rr = ck_->restore_longest(pre, m.stream(), [&](const std::vector<int32_t> & p, const std::string & id) { return id == img_ident(req, p.size()); });
+                if (rr > 0 && uncut(rr) != rr) rr = 0;   // never inside an image: cold
                 if (rr == 0) m.reset();
                 m.set_n_past((int) rr);
                 cur_.assign(T.begin(), T.begin() + rr);
                 L = rr;
             }
             out.n_reused = (int) L;
+            out.enc_hits = r.enc_hits;
+            for (auto & im : r.imgs) {
+                out.img_rows += im.nx;
+                out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
+            }
             if (ckpt_drop_past()) ck_->drop_after(L);
-            auto feed = [&](int a, int e) {
-                if (e > a) {
-                    m.prefill(T.data() + a, e - a, nullptr);   // the last row fed is the next token's logits
-                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + e);
+            cur_imgs_.clear();   // the state's spans: below L now, the request's as the prefill goes (whole spans)
+            for (auto & k : req) if ((size_t) k.at < L) cur_imgs_.push_back(k);
+            std::vector<const float *> rows;   // a range's image rows (null: a text token)
+            auto feed = [&](int a, int e) {   // the last row fed is the next token's logits
+                if (e <= a) return;
+                if (r.imgs.empty()) m.prefill(T.data() + a, e - a, nullptr);
+                else {
+                    rows.assign((size_t) (e - a), nullptr);
+                    for (auto & im : r.imgs)
+                        for (int t = std::max(a, im.at); t < std::min(e, im.at + im.nx); ++t)
+                            rows[(size_t) (t - a)] = im.embd->data() + (size_t) (t - im.at) * mc_.nmc.n_embd;
+                    m.prefill_rows(T.data() + a, rows.data(), e - a, nullptr);
                 }
+                cur_.insert(cur_.end(), T.begin() + a, T.begin() + e);
             };
+            auto ck_save = [&](const std::vector<int32_t> & p) { ck_->save(p, m.stream(), img_ident(req, p.size())); };
             // as the Qwen slots: a checkpoint every ckpt_every() tokens along a long read, and one at the end of the
             // system prompt and tools (--sys-checkpoint), so a prompt that diverges mid-history restores at the nearest
             // one instead of from 0
             const int sys_cut = sys_checkpoint ? r.sys_end : 0;
             const int every = ckpt_every(ck_->bytes_per_checkpoint(), n_ctx_, 1);
             if (edit_checkpoint || sys_cut > (int) L || (every > 0 && (int) L < N - 1))
-                ck_->prefill(T, (int) L, m.stream(), feed, [] {}, {}, sys_cut, edit_checkpoint, every);
+                ck_->prefill(T, (int) L, m.stream(), feed, [] {}, [&](size_t n) { return img_ident(req, n); }, sys_cut, edit_checkpoint, every);
             else if ((int) L < N - 1) {
                 feed((int) L, N - 1);
-                ck_->save(std::vector<int32_t>(T.begin(), T.end() - 1), m.stream());   // the editable end
+                ck_save(std::vector<int32_t>(T.begin(), T.end() - 1));   // the editable end
             }
+            cur_imgs_ = req;
             feed(std::max((int) L, N - 1), N);   // the prompt's last token
-            ck_->save(T, m.stream());            // the prompt's end: the next turn's prompt shares it
+            ck_save(T);                          // the prompt's end: the next turn's prompt shares it
             out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
             Sampler smp(r.sp, V);
             if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
@@ -2786,6 +2817,7 @@ public:
         } catch (...) {
             m.reset();   // the state is unknown after an error: the next request starts over
             cur_.clear();
+            cur_imgs_.clear();
             throw;
         }
         fprintf(stderr, "g9-server: nemochonk: prompt %d (%d reused) %.2f s, prefill %.0f tok/s, %d generated (%s), decode %.1f tok/s\n",
@@ -2799,7 +2831,8 @@ private:
     ModelConfig mc_;
     std::unique_ptr<Nemochonk> m_;
     std::unique_ptr<CheckpointStore> ck_;
-    std::vector<int32_t> cur_;   // the tokens the state holds
+    std::vector<int32_t> cur_;      // the tokens the state holds
+    std::vector<ImgKey> cur_imgs_;  // the image spans it holds (InkEngine's rules)
     int n_ctx_ = 0, dev_ = 0;
     int mtp_d_ = 0;              // the MTP depth (drafts a cycle); 0: off
     std::mutex mu_;
@@ -3410,7 +3443,6 @@ int main(int argc, char ** argv) {
             if (kv_q8) fprintf(stderr, "g9-server: NemoChonk has an f16 KV cache only: --kv q8_0 is not used\n");
             kv_q8 = false;
             if (!cards_arg.empty()) fprintf(stderr, "g9-server: NemoChonk: --cards is not used (G9_SPLIT=d0,d1,...:K0,... or d0,d1;e0,e1:...)\n");
-            if (!mmproj.empty()) throw std::runtime_error("NemoChonk has no image projector (--mmproj)");
             // the model card's sampling (the command line's own flags win); a reply is bounded by the context, not a cap
             if (!sp_temp_given) sp_def.temp = 1.0f;
             if (!sp_topp_given) sp_def.top_p = 1.0f;

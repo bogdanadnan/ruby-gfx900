@@ -139,6 +139,8 @@ public:
     // host. Returns the device logits of the last token (a pair splits the vocabulary: logits_to_host / topk_to_host
     // have the row).
     const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr, bool mtp_prime = true);
+    // rows: host embedding rows a position (the vision encoder's output); a null entry takes the token's row (toks[i])
+    const float * prefill_rows(const int32_t * toks, const float * const * rows, int n, float * all_logits = nullptr, bool mtp_prime = true);
     // the accepted prefix of forward_n's columns: the state is restored to its start and the accepted prefix's
     // recurrent layers re-run; n_past_ becomes the chunk's first position + a
     void commit(int a);
@@ -221,7 +223,7 @@ private:
     // ---- prefill: a chunk of P tokens (see NmPf)
     int nm_pchunk() const;
     void nm_pf_alloc(int si, int P);
-    void prefill_rank(const int32_t * toks, int P, int pos0, int r, float * all_out);
+    void prefill_rank(const int32_t * toks, const float * const * rows, int P, int pos0, int r, float * all_out);
     void layer_pf(int il, int P);
     bool run_attn_pf(int il, int P);
     bool run_gdp_pf(int il, int P);
