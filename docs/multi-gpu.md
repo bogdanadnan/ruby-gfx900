@@ -78,6 +78,13 @@ lm head on card a), and the layer split and the hybrid work on it the same way a
   15 tok/s, and the same text as the plain layer split.
 - The layer split hops the residual stream through pinned host memory at every cut, so decode does not speed up (the
   cards take turns); the hybrid is where the speed is.
+- The hop orders its two copies from the host (`hipEventSynchronize`), not with a cross-card `hipStreamWaitEvent`: that
+  puts a barrier packet in the waiting card's queue which its command processor keeps polling until the other card's
+  event completes, and on this driver such a queue stops for good - preemption fails and the card is reset
+  (`amdgpu: qcm fence wait loop timeout expired`, `unsuccessful queues preemption`, `device lost from bus`). An 8192-token
+  prefill on the four-pair hybrid wedged within a chunk or two whenever an all-reduce ran; it did not with no
+  all-reduce in the pass, nor with the streams drained at every side (`G9_GL_SYNC=2`). A device-side flag wait in the
+  hop (`k_gl_hop_wait`) wedges the same way, so the host has to be the one that orders the copies.
 - DFlash-2 works under a layer split and a hybrid. Its five taps are the target's residual rows entering layers 2, 14,
   26, 38 and 50, which on a 4-side hybrid live on four different cards: each side fills the slots of the tap layers it
   owns and hands them on at the cut through the same pinned hop the residual takes (`hop_taps`), so the home card ends

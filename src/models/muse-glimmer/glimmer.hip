@@ -1568,16 +1568,20 @@ void Glimmer::sync_sides() {
 }
 
 // the rows of b (the residual stream) to the next side's b through pinned host memory; that side becomes current
+// A cross-card hipStreamWaitEvent (an event recorded on one card's stream, waited on by another card's stream) does not
+// work on this driver: the waiting queue's CP stops on the barrier, preemption fails and the card is reset
+// (amdgpu: "qcm fence wait loop timeout expired", "unsuccessful queues preemption", then "device lost from bus").
+// So the host orders the two copies: it waits for the download, then starts the upload. The last hop's upload from
+// xfer_ (the hop before this one in program order: from side_ - 1, or the last side for side 0, whose own ev_in_ is never
+// recorded) must have read xfer_ before this download overwrites it.
 void Glimmer::hop(DevBuf & b, size_t bytes) {
     const int next = side_ + 1;
     if (next >= nside()) throw std::runtime_error("glimmer: hop past the last side (" + std::to_string(nside()) + ")");
-    // the last hop's upload from xfer_ (the hop before this one in program order: from side_ - 1, or the last side for
-    // side 0, whose own ev_in_ is never recorded) must have read xfer_ before this download overwrites it
-    G9_CK(hipStreamWaitEvent(st_, ev_in_[side_ ? side_ : nside() - 1], 0));
+    G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_out_[side_], st_));
+    G9_CK(hipEventSynchronize(ev_out_[side_]));
     go_side(next);
-    G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
     if (b.n < bytes) throw std::runtime_error("glimmer: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_in_[side_], st_));
@@ -1598,19 +1602,19 @@ void Glimmer::hop_taps(int nt) {
         const size_t off = j * row;
         if (any) {   // back on the source side: the last upload must have read xfer_ first
             go_side(from);
-            G9_CK(hipStreamWaitEvent(st_, ev_tap_[next], 0));
+            G9_CK(hipEventSynchronize(ev_tap_[next]));
         }
         any = true;
         G9_CK(hipMemcpy2DAsync(xfer_, row, (const uint8_t *) tapb_.p + off, pitch, row, (size_t) nt, hipMemcpyDeviceToHost, st_));
         G9_CK(hipEventRecord(ev_tap_[from], st_));
         go_side(next);
-        G9_CK(hipStreamWaitEvent(st_, ev_tap_[from], 0));
+        G9_CK(hipEventSynchronize(ev_tap_[from]));
         G9_CK(hipMemcpy2DAsync((uint8_t *) tapb_.p + off, pitch, xfer_, row, row, (size_t) nt, hipMemcpyHostToDevice, st_));
         G9_CK(hipEventRecord(ev_tap_[next], st_));
     }
     if (any) {   // the residual's hop downloads into xfer_ next: wait for the last upload
         go_side(from);
-        G9_CK(hipStreamWaitEvent(st_, ev_tap_[next], 0));
+        G9_CK(hipEventSynchronize(ev_tap_[next]));
     }
 }
 
@@ -2571,7 +2575,7 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         [&] { lm_head_local(0, d_h, hq8, n, d_out, ld, st); },
         [&] {
             G9_CK(hipSetDevice(p->dev_));
-            G9_CK(hipStreamWaitEvent(p->st_, ev0, 0));
+            G9_CK(hipEventSynchronize(ev0));   // cross-card stream waits deadlock (see hop)
             if (n > p->lmq8_rows_) { p->lmq8_.alloc(qbytes); p->lmq8_rows_ = n; }
             G9_CK(hipMemcpyPeerAsync(p->lmq8_.p, p->dev_, hq8, dev_, qbytes, p->st_));
             p->lm_head_local(0, nullptr, p->lmq8_.p, n, p->logits_.as<float>(), p->v_loc_, p->st_);
@@ -2580,7 +2584,7 @@ void Glimmer::lm_head_raw(const float * d_h, const void * hq8, int n, float * d_
         }
     );
     G9_CK(hipSetDevice(dev_));
-    G9_CK(hipStreamWaitEvent(st, ev1, 0));
+    G9_CK(hipEventSynchronize(ev1));
     G9_CK(hipMemcpy2DAsync(d_out + v_loc_, (size_t) ld * 4, p->logits_.p, (size_t) p->v_loc_ * 4,
                            (size_t) p->v_loc_ * 4, n, hipMemcpyDefault, st));
     G9_CK(hipEventDestroy(ev0));
