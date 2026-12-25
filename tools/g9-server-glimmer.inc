@@ -611,9 +611,29 @@ private:
 };
 
 // --mmproj with a Muse Glimmer projector (clip.vision.projector_type muse-glimmer-1.5): GlimmerVisionEncoder on the CPU, or with
-// G9_VISION_GPU=1 its tower on the home card (glimmer_vision_gpu.inc; the CPU when the card has no room), an
+// G9_VISION_GPU=1 its tower on a card of its own (glimmer_vision_gpu.inc; the CPU when no card has the room), an
 // encoder cache keyed by the image file's SHA-256 (G9_GL_VCACHE_MB, default 1024: Claude Code sends every image of a chat
 // with every turn). Encoding is serialised (each call already uses every OpenMP thread).
+// the card the tower goes on: G9_VISION_DEV=n, else the one with the most VRAM free (the engine's cards hold the model
+// and its KV: under G9_SPLIT the idle cards, or a side with room, take the encoder), as the Qwen path picks its card
+inline int glimmer_vision_dev() {
+    int nd = 0;
+    if (hipGetDeviceCount(&nd) != hipSuccess || nd < 1) return 0;
+    if (const char * de = getenv("G9_VISION_DEV")) if (*de) return std::max(0, std::min(nd - 1, atoi(de)));
+    int cur = 0;
+    (void) hipGetDevice(&cur);
+    int pick = cur;
+    size_t best = 0;
+    for (int d = 0; d < nd; ++d) {
+        if (hipSetDevice(d) != hipSuccess) continue;
+        size_t fr = 0, tot = 0;
+        if (hipMemGetInfo(&fr, &tot) != hipSuccess) continue;
+        if (fr > best) { best = fr; pick = d; }
+    }
+    (void) hipSetDevice(cur);
+    return pick;
+}
+
 struct GlimmerImages {
     std::unique_ptr<g9::GlimmerVisionEncoder> enc;
     std::mutex mu;
@@ -628,10 +648,9 @@ struct GlimmerImages {
         if (const char * e = getenv("G9_GL_IMAGE_MAX_TOKENS")) o.max_tokens = std::max(16, std::min(4096, atoi(e)));
         enc = std::make_unique<g9::GlimmerVisionEncoder>(path, o);
         std::string where = "CPU";
-        if (getenv("G9_VISION_GPU") && atoi(getenv("G9_VISION_GPU")) != 0) {   // made after the engine: the first card's room is what is left
-            const char * ts = getenv("G9_TSPLIT");
+        if (getenv("G9_VISION_GPU") && atoi(getenv("G9_VISION_GPU")) != 0) {   // made after the engine: a card with room is free by now
             where = "";
-            if (enc->enable_gpu(ts && *ts ? atoi(ts) : 0, where)) where = "GPU: " + where;
+            if (enc->enable_gpu(glimmer_vision_dev(), where)) where = "GPU: " + where;
             else where = "CPU, as the GPU encoder is not possible: " + where;
         }
         fprintf(stderr, "g9-server: Muse Glimmer vision: %s (%zu tensors, %.2f GB, %s, at most %d rows an image)\n", path.c_str(),

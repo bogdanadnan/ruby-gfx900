@@ -92,6 +92,9 @@ lm head on card a), and the layer split and the hybrid work on it the same way a
   tensor-split across the home pair, like the model's layers (half its Q4_K weights a card, the two selector tables
   on both), and both cards get the same tap rows. It wants the `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` drafter; the
   Q8_0 one published next to the model is not loadable (its matrices are q8_0, the manifest wants Q4_K).
+  The pair's candidate merge is host-ordered too (`hipEventSynchronize(peer_->ev_r1_)` instead of a cross-card
+  `hipStreamWaitEvent` — the hop's hazard, and the drafter ran it every draft). The all-reduce watchdog now checks
+  every side's comm, not only side 0's: on a hybrid a diverged pair on sides 1-3 used to go unnoticed.
 - Measured on the four-card hybrid (`G9_SPLIT="0,1;2,3;4,5;6,7:13,26,39"`) with `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`:
   greedy decode **125 tok/s against 34.8** plain (`--temp 0`, one 96-token reply, the same text), 89 of 105 drafts kept
   (13.7 tokens a pass), the drafter 10.2 ms a draft; 0.97 GiB of the drafter on the home pair's first card and 792 MiB

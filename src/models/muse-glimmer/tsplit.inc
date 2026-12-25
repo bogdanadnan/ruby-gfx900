@@ -619,6 +619,7 @@ struct GlTsGroup {
     }
     GlTsGroup(int a, int b) : GlTsGroup(std::vector<std::pair<int, int>>{{a, b}}) {}
     GlTsComm & comm0() { return *comms[0]; }   // a plain tensor split (one pair): upstream's single comm
+    void check() { for (const auto & c : comms) if (c) c->check(); }   // the hybrid has a comm a side: check every pair
     ~GlTsGroup() {   // the teardown order: the worker, then the peer with the remote cards current, both synced
         worker.reset();
         int prev = -1;

@@ -1522,7 +1522,7 @@ template <class F> auto Glimmer::ts_run(F f) {
                 try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: glimmer tensor split: card 2: %s\n", x.what()); }
                 abort();
             }
-            g.comm0().check();
+            g.check();
         }
     } join{g};
     g.inside = true;
@@ -1646,7 +1646,7 @@ void Glimmer::ts_exec(const std::function<void()> & f0, const std::function<void
                 try { std::rethrow_exception(e); } catch (const std::exception & x) { fprintf(stderr, "g9: glimmer ts_exec card 2: %s\n", x.what()); }
                 abort();
             }
-            g.comm0().check();
+            g.check();
         }
     } join{g};
     g.worker->post(f1);

@@ -1922,7 +1922,12 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
     if (ts_) {
         tgt_.peer.ts_exec([&] { run_body(*this, c.ring); }, [&] { run_body(*peer_, c.ring1); });
         G9_CK(hipSetDevice(dev_));
-        G9_CK(hipStreamWaitEvent(st_, peer_->ev_r1_, 0));
+        // rank 1's copies into cand_peer_ / cval_peer_ must be done before the merge below. A cross-card
+        // hipStreamWaitEvent (an event recorded on one card's stream, waited on by the other card's stream) does not
+        // work on this driver: the waiting queue's command processor stops on the barrier and the card is reset
+        // (amdgpu "qcm fence wait loop timeout expired", then "device lost from bus"; see glimmer.hip hop). The host
+        // waits for the event instead.
+        G9_CK(hipEventSynchronize(peer_->ev_r1_));
         k_topk_merge<<<P, 2 * TOP, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), cand_peer_.as<int>(), cval_peer_.as<float>());
     } else {
         run_body(*this, c.ring);
