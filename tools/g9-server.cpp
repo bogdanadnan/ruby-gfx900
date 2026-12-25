@@ -3314,7 +3314,6 @@ int main(int argc, char ** argv) {
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     bool sp_temp_given = false, sp_topp_given = false, sp_topk_given = false, sp_minp_given = false;
-    int max_tokens_def = 8192;   // a request without max_tokens: the context bounds a reply (NemoChonk)
     g9rag::Rag rag;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -3417,7 +3416,6 @@ int main(int argc, char ** argv) {
             if (!sp_topp_given) sp_def.top_p = 1.0f;
             if (!sp_minp_given) sp_def.min_p = 0.005f;
             if (!sp_topk_given) sp_def.top_k = 0;   // off: top_p 1.0 with min_p 0.005 is the truncation
-            max_tokens_def = n_ctx;
             fprintf(stderr, "g9-server: nemochonk: sampling defaults temperature %.2f, top_p %.2f, min_p %.3f, top_k %d; "
                             "a reply is capped by the context (%d)\n", sp_def.temp, sp_def.top_p, sp_def.min_p, sp_def.top_k, n_ctx);
         }
@@ -3685,7 +3683,7 @@ int main(int argc, char ** argv) {
     });
 
     // ---- an OpenAI chat body -> Prep (throws on a bad request: the caller answers 400)
-    auto sampler_from = [&sp_def, max_tokens_def](const json & body, GenReq & g) {
+    auto sampler_from = [&sp_def, n_ctx](const json & body, GenReq & g) {
         g.sp.temp = body.value("temperature", sp_def.temp);
         g.sp.top_p = body.value("top_p", sp_def.top_p);
         g.sp.top_k = body.value("top_k", sp_def.top_k);
@@ -3699,7 +3697,8 @@ int main(int argc, char ** argv) {
             throw std::invalid_argument("presence_penalty and frequency_penalty must be between -2 and 2");
         if (body.contains("seed") && body["seed"].is_number_integer()) g.sp.seed = (uint32_t) body["seed"].get<int64_t>();
         auto mk = [&](const char * k, int d) { return body.contains(k) && !body[k].is_null() ? body[k].get<int>() : d; };
-        g.max_tokens = mk("max_completion_tokens", mk("max_tokens", max_tokens_def));
+        // without one the context bounds the reply (n_ctx less the prompt and 8 tokens): no cap of the server's
+        g.max_tokens = mk("max_completion_tokens", mk("max_tokens", n_ctx));
         if (g.max_tokens < 1) throw std::invalid_argument("max_tokens must be at least 1");
         if (body.contains("stop")) {
             if (body["stop"].is_string()) g.stop.push_back(body["stop"].get<std::string>());
