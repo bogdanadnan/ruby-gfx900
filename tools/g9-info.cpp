@@ -193,6 +193,16 @@ static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, cons
     fit_extra_ts = a.dflash.empty() ? 0 : dflash2_fit_bytes(a.dflash_size(), c.n_vocab, true);
     printf("  fit (estimate: the engine's own formula, one sequence, %s, prefill chunk %d%s)%s%s:\n", a.what().c_str(), chunk, split_env().c_str(),
            a.dflash.empty() ? "" : ": drafter ", a.dflash.c_str());
+    if (const char * sp = getenv("G9_SPLIT"); sp && *sp) {   // our N-way layer split / hybrid: fit_glimmer_ctx prints the sides
+        const int taps = a.dflash.empty() ? 0 : dfl2::NTAP;
+        if (!a.gpu) { printf("    G9_SPLIT needs --fit gpu (the sides' free memory is read from the cards)\n"); return; }
+        try {
+            printf("    G9_SPLIT=%s, %d taps: fits --ctx %d\n", sp, taps, fit_glimmer_ctx(f, c, chunk, taps, c.n_ctx_train, false, f.path()));
+        } catch (const std::exception & e) {
+            printf("    G9_SPLIT=%s, %d taps: %s\n", sp, taps, e.what());
+        }
+        return;
+    }
     const char * ts = getenv("G9_TSPLIT");
     const bool both = !(ts && *ts);
     for (int split = 0; split < (both ? 2 : 1); ++split) {
