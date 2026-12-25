@@ -1406,16 +1406,17 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         // every side but the home one (the current one, whose buffers are the members): a copy of each reg_ buffer, its
         // own stream, GEMM, rocBLAS handle and pinned input rows
         reg_ = {&xres_[0], &xres_[1], &xn_, &t_, &q8_, &q_, &k_, &v_, &g_, &ao_, &fg_, &fu_, &part_, &as_, &ap_, &aq_, &ao2_,
-                &ml_, &ao_acc_, &tile_w_, &w4y_, &amax_, &amax_val_, &rope_inv_};
+                &ml_, &ao_acc_, &tile_w_, &w4y_, &amax_, &amax_val_, &rope_inv_, &tapb_};
         const int ns = nside();
         sides_.resize(ns);
         for (int s = 0; s < ns; ++s) sides_[s].reg.resize(reg_.size());
-        ev_out_.assign(ns, nullptr); ev_in_.assign(ns, nullptr);
+        ev_out_.assign(ns, nullptr); ev_in_.assign(ns, nullptr); ev_tap_.assign(ns, nullptr);
         const bool ownq = env_int("G9_GL_GEMM_OWNQ", 1) != 0;
         for (int s = 0; s < ns; ++s) {   // a HIP event belongs to the device it was created on
             G9_CK(hipSetDevice(sdev_[s]));
             G9_CK(hipEventCreateWithFlags(&ev_out_[s], hipEventDisableTiming));
             G9_CK(hipEventCreateWithFlags(&ev_in_[s], hipEventDisableTiming));
+            G9_CK(hipEventCreateWithFlags(&ev_tap_[s], hipEventDisableTiming));
         }
         for (int s = 0; s < ns - 1; ++s) {
             G9_CK(hipSetDevice(sdev_[s]));
@@ -1435,9 +1436,11 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         {   // the RoPE table is read by every side's kernels: each side its copy
             float inv[HD];
             gl_rope_inv(c, inv);
+            size_t ri = 0;
+            for (size_t i = 0; i < reg_.size(); ++i) if (reg_[i] == &rope_inv_) ri = i;
             for (int s = 0; s < ns - 1; ++s) {
                 G9_CK(hipSetDevice(sdev_[s]));
-                G9_CK(hipMemcpy(sides_[s].reg[reg_.size() - 1].p, inv, sizeof(inv), hipMemcpyHostToDevice));
+                G9_CK(hipMemcpy(sides_[s].reg[ri].p, inv, sizeof(inv), hipMemcpyHostToDevice));
             }
         }
         G9_CK(hipHostMalloc((void **) &xfer_, (size_t) T_ * E * 4, hipHostMallocDefault));   // a hop's rows
@@ -1486,6 +1489,7 @@ Glimmer::~Glimmer() {
             G9_CK(hipSetDevice(sdev_[s]));
             if (ev_out_[s]) (void) hipEventDestroy(ev_out_[s]);
             if (ev_in_[s]) (void) hipEventDestroy(ev_in_[s]);
+            if (ev_tap_[s]) (void) hipEventDestroy(ev_tap_[s]);
         }
         if (xfer_) (void) hipHostFree(xfer_);
         G9_CK(hipSetDevice(dev_));
@@ -1577,6 +1581,37 @@ void Glimmer::hop(DevBuf & b, size_t bytes) {
     if (b.n < bytes) throw std::runtime_error("glimmer: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_in_[side_], st_));
+}
+
+// the tap slots filled so far (the tap layers on the sides before the next one) ride to the next side through pinned host
+// memory as the residual does: one slot at a time (its rows of this pass, a row of nj * E floats at the slot's offset),
+// and the home side ends the pass with them all. Returns with the same side current: the residual's hop follows.
+void Glimmer::hop_taps(int nt) {
+    if (!tap_on_ || taps_.empty() || (rank_ != 0 && !tap_both_)) return;
+    const int next = side_ + 1;
+    if (next >= nside()) return;
+    const size_t E = c_.n_embd, nj = taps_.size(), row = E * 4, pitch = nj * E * 4;
+    const int from = side_;
+    bool any = false;
+    for (size_t j = 0; j < nj; ++j) {
+        if (side_of_layer(taps_[j]) >= next) continue;   // this side's and the later sides' slots are not filled yet
+        const size_t off = j * row;
+        if (any) {   // back on the source side: the last upload must have read xfer_ first
+            go_side(from);
+            G9_CK(hipStreamWaitEvent(st_, ev_tap_[next], 0));
+        }
+        any = true;
+        G9_CK(hipMemcpy2DAsync(xfer_, row, (const uint8_t *) tapb_.p + off, pitch, row, (size_t) nt, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipEventRecord(ev_tap_[from], st_));
+        go_side(next);
+        G9_CK(hipStreamWaitEvent(st_, ev_tap_[from], 0));
+        G9_CK(hipMemcpy2DAsync((uint8_t *) tapb_.p + off, pitch, xfer_, row, row, (size_t) nt, hipMemcpyHostToDevice, st_));
+        G9_CK(hipEventRecord(ev_tap_[next], st_));
+    }
+    if (any) {   // the residual's hop downloads into xfer_ next: wait for the last upload
+        go_side(from);
+        G9_CK(hipStreamWaitEvent(st_, ev_tap_[next], 0));
+    }
 }
 
 void Glimmer::ts_sum_h(const void * x_in, float * out, size_t n) {
@@ -1713,7 +1748,15 @@ void Glimmer::set_tap_layers(std::vector<int> layers) {
         tap_of_[taps_[j]] = (int) j;
     }
     tap_n_ = 0;
-    if (rank_ == 0 || tap_both_) tapb_.alloc(taps_.empty() ? 0 : (size_t) T_ * taps_.size() * c_.n_embd * 4);
+    if (rank_ == 0 || tap_both_) {
+        const size_t need = taps_.empty() ? 0 : (size_t) T_ * taps_.size() * c_.n_embd * 4;
+        if (cuts_.empty()) tapb_.alloc(need);
+        else {   // a layer split: a copy on every side's card; the slots ride the hops (hop_taps)
+            const int keep = side_;
+            for (int s = 0; s < nside(); ++s) { go_side(s); tapb_.alloc(need); }
+            go_side(keep);
+        }
+    }
 }
 
 const float * Glimmer::tap_buffer() const { return tapb_.as<float>(); }
@@ -2249,6 +2292,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     auto layers = [&] {
         for (int il = 0; il < c.n_layer; ++il) {
             if (!cuts_.empty() && side_of_layer(il) != side_) {   // a cut: the residual to the next side's card
+                hop_taps(nt);
                 hop(xres_[cur_], (size_t) nt * c.n_embd * 4);
                 if (gemm) gemm_->begin();
             }

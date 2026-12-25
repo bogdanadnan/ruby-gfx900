@@ -173,6 +173,7 @@ bool ckpt_split_host() {
 int fit_ckpt_vram(int n_slots) { return ckpt_split_host() ? 0 : ckpt_vram_per_slot(n_slots); }
 
 size_t fit_extra = 0;
+size_t fit_extra_ts = 0;
 // FitCard::role is a const char *: the strings of a run's sides outlive the FitCards
 static const char * role_str(const std::string & t) {
     static std::deque<std::string> pool;
@@ -673,7 +674,8 @@ FitPlan fit_ink(const GGUFFile & f, const InklingConfig & c, int n_ubatch, int c
 
 // one side of a layer split: the layers [lo, hi), and (head) the globals (output.weight, output_norm); the KV rows are
 // that side's layers' only
-static FitPlan fit_glimmer_part(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int lo, int hi, bool head) {
+static FitPlan fit_glimmer_part(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank, int lo, int hi,
+                                bool head, bool dfl_ts) {
     FitPlan p;
     p.ink = true;   // one sequence, no MTP head, no q8_0 KV: the hints that fit
     const bool tied = f.find("output.weight") == nullptr;
@@ -706,12 +708,14 @@ static FitPlan fit_glimmer_part(const GGUFFile & f, const GlimmerConfig & c0, in
     const size_t lg_bytes = !head ? 0 : lm_split ? NMAX * (size_t) (c.n_vocab / 2) * 4 : NMAX * (size_t) c.n_vocab * 4;
     p.fixed = T * (4 * E * 4 + q8 + 3 * HQ * 4 + 2 * HK * 4 + 2 * F * 4) + lg_bytes +
               T * (size_t) n_taps * E * 4 + (size_t) 1024 * 16 * 130 * 4 + ((size_t) 256 << 20) + 2 * (big * 3 / 2) + SPARE + MISC;
-    if (head && rank != 1) p.weights += fit_extra;   // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch)
+    // beside it on the home card: g9-server's DFlash2 drafter (weights, ring, scratch); tensor-split over the side's pair
+    // (the hybrid) it is half of that a card
+    if (head && rank != 1) p.weights += dfl_ts && fit_extra_ts ? fit_extra_ts : fit_extra;
     return p;
 }
 
 FitPlan fit_glimmer_est(const GGUFFile & f, const GlimmerConfig & c0, int chunk, int n_taps, int rank) {
-    return fit_glimmer_part(f, c0, chunk, n_taps, rank, 0, c0.n_layer, true);
+    return fit_glimmer_part(f, c0, chunk, n_taps, rank, 0, c0.n_layer, true, false);
 }
 
 FitCards fit_glimmer_cards(const GGUFFile & f, const GlimmerConfig & c, int chunk, int n_taps, int n_dev, const FitRoom & room) {
@@ -736,8 +740,6 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
         // layer split: sides of consecutive layers (G9_SPLIT=d0,d1[,d2...][:K0,K1...]), the last side (home) with the head.
         // No cuts: chosen to hold the most context (ties: the most even weights), as the qwen layer split does.
         if (tse && *tse) throw std::runtime_error("G9_SPLIT and G9_TSPLIT exclude each other");
-        if (n_taps > 0 || fit_extra > 0)
-            throw std::runtime_error("Muse Glimmer: the DFlash-2 drafter (--dflash-file / --mtp-file) is not supported with the layer split G9_SPLIT yet");
         int nd = 0;
         G9_CK(hipGetDeviceCount(&nd));
         const std::string s(sp);
@@ -777,7 +779,7 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
             const double kvw = ctx_given ? (double) n_ctx : 0.0;
             std::vector<double> cum(c.n_layer + 1, 0.0);
             for (int il = 0; il < c.n_layer; ++il) {
-                const FitPlan p1 = fit_glimmer_part(f, c, chunk, 0, hybrid ? 0 : -1, il, il + 1, false);
+                const FitPlan p1 = fit_glimmer_part(f, c, chunk, 0, hybrid ? 0 : -1, il, il + 1, false, hybrid);
                 cum[il + 1] = cum[il] + (double) p1.weights + kvw * (double) p1.per_token;
             }
             const double total = cum[c.n_layer];
@@ -807,7 +809,7 @@ int fit_glimmer_ctx(const GGUFFile & f, const GlimmerConfig & c, int chunk, int 
         G9_CK(hipGetDevice(&prev));
         for (int si = 0; si < ns; ++si) {
             const int lo = si ? cut[si - 1] : 0, hi = si < (int) cut.size() ? cut[si] : c.n_layer;
-            FitPlan p = fit_glimmer_part(f, c, chunk, n_taps, hybrid ? 0 : -1, lo, hi, si == ns - 1);
+            FitPlan p = fit_glimmer_part(f, c, chunk, n_taps, hybrid ? 0 : -1, lo, hi, si == ns - 1, hybrid);
             G9_CK(hipSetDevice(sides[si][0]));
             p.free = device_free_bytes();
             p.total = device_total_bytes();

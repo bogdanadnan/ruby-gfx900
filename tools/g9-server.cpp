@@ -3438,7 +3438,8 @@ int main(int argc, char ** argv) {
             struct stat sd;
             if (!dflash_path.empty()) {
                 if (stat(dflash_path.c_str(), &sd) != 0) throw std::runtime_error("cannot read the DFlash-2 drafter " + dflash_path);
-                fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(mc.glim.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
+                fit_extra = dflash2_fit_bytes((size_t) sd.st_size, mc.glim.n_vocab, false);
+                fit_extra_ts = dflash2_fit_bytes((size_t) sd.st_size, mc.glim.n_vocab, true);
             }
             const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
             n_ctx = fit_glimmer_ctx(ff, mc.glim, chunk, dflash_path.empty() ? 0 : dfl2::NTAP, n_ctx, ctx_given, argv[1]);

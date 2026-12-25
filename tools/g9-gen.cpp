@@ -95,7 +95,8 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         if (!dflash.empty()) {   // the drafter beside the model on the home card
             struct stat sd;
             if (stat(dflash.c_str(), &sd) != 0) { fprintf(stderr, "g9-gen: cannot read %s\n", dflash.c_str()); return 1; }
-            fit_extra = (size_t) sd.st_size + DFlash2Drafter::scratch_bytes(gc.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
+            fit_extra = dflash2_fit_bytes((size_t) sd.st_size, gc.n_vocab, false);
+            fit_extra_ts = dflash2_fit_bytes((size_t) sd.st_size, gc.n_vocab, true);
         }
         go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path);
         Glimmer m(f, gc, go);

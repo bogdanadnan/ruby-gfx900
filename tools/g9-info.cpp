@@ -189,7 +189,8 @@ static void fit_report(const char * path, const GGUFFile & f, const QwenConfig &
 // the 5 of a DFlash-2 drafter (its own memory not counted). Neither set: what a G9_TSPLIT=0,1 would fit, too
 static void fit_report_glimmer(const GGUFFile & f, const GlimmerConfig & c, const FitArgs & a) {
     const int chunk = getenv("G9_PCHUNK") ? std::max(Glimmer::NMAX + 1, atoi(getenv("G9_PCHUNK"))) : GlimmerOptions().prefill_chunk;
-    fit_extra = a.dflash.empty() ? 0 : a.dflash_size() + DFlash2Drafter::scratch_bytes(c.n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
+    fit_extra = a.dflash.empty() ? 0 : dflash2_fit_bytes(a.dflash_size(), c.n_vocab, false);
+    fit_extra_ts = a.dflash.empty() ? 0 : dflash2_fit_bytes(a.dflash_size(), c.n_vocab, true);
     printf("  fit (estimate: the engine's own formula, one sequence, %s, prefill chunk %d%s)%s%s:\n", a.what().c_str(), chunk, split_env().c_str(),
            a.dflash.empty() ? "" : ": drafter ", a.dflash.c_str());
     const char * ts = getenv("G9_TSPLIT");

@@ -235,6 +235,7 @@ private:
     };
     void go_side(int s);
     void hop(DevBuf & b, size_t bytes);       // b (nt rows of the residual) to the next side's b, that side becomes current
+    void hop_taps(int nt);                    // the tap slots filled so far to the next side (the home side ends with them all)
     void sync_sides();                        // every side's stream
 
     const GGUFFile & f_;
@@ -264,7 +265,7 @@ private:
     std::vector<DevBuf *> reg_;               // the scratch buffers that go_side() exchanges
     std::vector<GlSide> sides_;
     float * xfer_ = nullptr;                  // pinned: the residual rows of a hop
-    std::vector<hipEvent_t> ev_out_, ev_in_;
+    std::vector<hipEvent_t> ev_out_, ev_in_, ev_tap_;
 
     // KV: per layer K, V; SWA layers W_ rows from sbase_
 

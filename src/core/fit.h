@@ -74,6 +74,8 @@ FitCards fit_qwen_cards(const GGUFFile & f, const QwenConfig & c, bool load_mtp,
 // fit_ctx over fit_qwen_cards with the cards' own free memory: the card with the least room decides. A layer split without
 // K writes the K it picked back into G9_SPLIT for the model constructor.
 extern size_t fit_extra;   // VRAM fit_qwen_ctx keeps free on one card for what is loaded beside the model (the DFlash2 drafter)
+// the same drafter tensor-split over a side's pair (the hybrid's home side): its share of one card
+extern size_t fit_extra_ts;
 // gb_free > 0: that much free memory on every card, read from no device (g9-info --fit)
 int fit_qwen_ctx(const GGUFFile & f, const QwenConfig & c, bool load_mtp, bool kv_q8, int ckpt_per_slot, const std::string & mtp_path,
                  int n_ctx, bool ctx_given, int n_slots, const std::string & model_path, double gb_free = 0);

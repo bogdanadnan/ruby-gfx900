@@ -411,4 +411,13 @@ private:
     int last_anchor_ = -1, pending_ = 0;
 };
 
+// what the drafter keeps on the cards beside the model: on one card, or on each card of a tensor-split pair (half the
+// weights a card, both selector tables on each). file_bytes: the drafter GGUF's size; n_vocab: the target's vocabulary
+inline size_t dflash2_fit_bytes(size_t file_bytes, int64_t n_vocab, bool tsplit) {
+    const size_t rest = DFlash2Drafter::scratch_bytes(n_vocab) + DFlash2Ctx::bytes() + ((size_t) 64 << 20);
+    if (!tsplit) return file_bytes + rest;
+    const size_t sel = 2 * (size_t) dfl2::RK * (size_t) n_vocab * 2;   // selector_predecessor / _successor (bf16), both ranks
+    return (file_bytes > sel ? (file_bytes - sel) / 2 + sel : file_bytes) + rest;
+}
+
 } // namespace g9

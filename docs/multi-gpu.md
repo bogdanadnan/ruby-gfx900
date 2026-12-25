@@ -78,8 +78,12 @@ lm head on card a), and the layer split and the hybrid work on it the same way a
   15 tok/s, and the same text as the plain layer split.
 - The layer split hops the residual stream through pinned host memory at every cut, so decode does not speed up (the
   cards take turns); the hybrid is where the speed is.
-- The DFlash-2 drafter is refused with a layer split or a hybrid for now: its taps are read on the home card and the
-  tap layers' residuals are on other cards. It wants the `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` drafter; the
+- DFlash-2 works under a layer split and a hybrid. Its five taps are the target's residual rows entering layers 2, 14,
+  26, 38 and 50, which on a 4-side hybrid live on four different cards: each side fills the slots of the tap layers it
+  owns and hands them on at the cut through the same pinned hop the residual takes (`hop_taps`), so the home card ends
+  the pass with all five, in the drafter's fc order. On a pair (`G9_SPLIT="0,1;..."`) the drafter itself is
+  tensor-split across the home pair, like the model's layers (half its Q4_K weights a card, the two selector tables
+  on both), and both cards get the same tap rows. It wants the `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` drafter; the
   Q8_0 one published next to the model is not loadable (its matrices are q8_0, the manifest wants Q4_K).
 
 ## The whole model on each card (`--cards`, opt-in)
