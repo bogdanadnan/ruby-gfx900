@@ -612,20 +612,22 @@ private:
 
 // what rank 0 owns. Destroyed cleanly: stop worker, drain & destroy peer on card 1, drain card 0, then free comm
 struct GlTsGroup {
-    GlTsComm comm;
+    std::vector<std::unique_ptr<GlTsComm>> comms;   // one comm a side: a plain tensor split has one, the hybrid one a side
+    void check() { for (const auto & c : comms) c->check(); }
     std::unique_ptr<Glimmer> peer;
     std::unique_ptr<GlTsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> pass ..) stay local
-    GlTsGroup(int a, int b) : comm(a, b) {}
-    ~GlTsGroup() {
+    GlTsGroup(int a, int b) : GlTsGroup(std::vector<std::pair<int, int>>{{a, b}}) {}
+    explicit GlTsGroup(const std::vector<std::pair<int, int>> & pairs) {
+        for (const auto & p : pairs) comms.push_back(std::make_unique<GlTsComm>(p.first, p.second));
+    }
+    ~GlTsGroup() {   // the worker (joined) first, then rank 1 with the remote cards current, then the comms
         worker.reset();
         int prev = -1;
         (void) hipGetDevice(&prev);
-        (void) hipSetDevice(comm.dev[1]);
-        (void) hipDeviceSynchronize();
+        for (const auto & c : comms) { (void) hipSetDevice(c->dev[1]); (void) hipDeviceSynchronize(); }
         peer.reset();
-        (void) hipSetDevice(comm.dev[0]);
-        (void) hipDeviceSynchronize();
-        if (prev >= 0 && prev != comm.dev[0]) (void) hipSetDevice(prev);
+        for (const auto & c : comms) { (void) hipSetDevice(c->dev[0]); (void) hipDeviceSynchronize(); }
+        if (prev >= 0 && !comms.empty() && prev != comms[0]->dev[0]) (void) hipSetDevice(prev);
     }
 };

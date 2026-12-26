@@ -110,6 +110,14 @@ public:
     void set_on_tap_rank(std::function<void(int rank, const float * rows, int n, int pos0)> fn);
     Gemm * gemm_ptr() { return gemm_.get(); }         // rank 0's prefill GEMM (on stream()); a drafter on this card may share it
 
+    // multi-card layer split (G9_SPLIT=d0,d1;e0,e1:K0[,K1...]): sides of consecutive layers, here a tensor-split pair a
+    // side (the hybrid). owner(): the card of this rank that holds a layer. Empty cuts: one card, or one tensor-split pair
+    bool lsplit() const { return !cuts_.empty(); }
+    int nside() const { return (int) cuts_.size() + 1; }
+    int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
+    int home_side() const { return (int) cuts_.size(); }
+    int owner(int il) const { return cuts_.empty() ? dev_ : sdev_[side_of_layer(il)]; }
+
     void reset();                     // empty sequence
     void set_n_past(int n);           // rewind (or confirm) to n tokens; throws below min_rewind()
     int min_rewind() const;           // the shortest prefix whose sliding-window rows are all still held (0: any)
@@ -173,10 +181,13 @@ public:
     std::function<void(int rank, const float * rows, int n, int pos0)> on_tap_rank;
 
 private:
-    struct RankArg { GlTsComm * comm; int rank, dev; };
+    struct RankArg { GlTsComm * comm; int rank, dev; const std::vector<std::unique_ptr<GlTsComm>> * comms;
+                     const std::vector<int> * cuts; const std::vector<int> * sdev; };
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o, const RankArg * peer_of);
     template <class F> auto ts_run(F f);
     bool ts_fan() const;
+    GlTsComm * home_comm() const;   // the home side's comm: the drafter's slots (comm_ moves with the side during a pass)
+    void sync_sides();              // every side's stream to the host
     void ts_sum(float * x, size_t n);
     void ts_sum_h(const void * x_in, float * out, size_t n);
 
@@ -203,6 +214,8 @@ private:
     DInt gd_p0(int p0) const;                 // the pass's first position / the ring's wrap, as such a pass's kernels take them
     DInt gd_sb() const;
     const DevMat & M(int il, const char * n) const;
+    const DevMat * find_mat(const std::string & n) const;   // a tensor of any side
+    const float * find_vec(const std::string & n) const;
     const float * V(int il, const char * n) const;
 
     const GGUFFile & f_;
@@ -218,9 +231,31 @@ private:
     // tensor split: rank 0 owns ts_ (the comm, rank 1's object, its worker); comm_ is set on both
     std::unique_ptr<GlTsGroup> ts_;
     GlTsComm * comm_ = nullptr;
+    const std::vector<std::unique_ptr<GlTsComm>> * comms_all_ = nullptr;   // every side's comm (the hybrid)
     int rank_ = 0, dev_ = 0;
     bool lm_split_ = false;
     int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / 2 under lm_split_) and vocab offset
+
+    // layer split: the sides but the home one keep their own buffers (reg_), stream, GEMM, rocBLAS handle and pinned rows;
+    // go_side() exchanges a side's set with the members, and hipSetDevice() the card
+    struct GlSide {
+        hipStream_t st = nullptr;
+        std::unique_ptr<Gemm> gemm;
+        void * blas = nullptr;
+        float * pin = nullptr;
+        hipEvent_t pin_ev = nullptr;
+        std::vector<DevBuf> reg;
+    };
+    std::vector<int> cuts_, sdev_, sdev_peer_;    // cuts (the first layer of sides 1 .. n-1); each side's card: this rank's, the other
+    std::vector<GlSide> sides_;                   // nside() entries; the home side's live in the members
+    std::vector<Weights> wsides_;                 // sides 0 .. home_side() - 1 (the home side's weights are w_)
+    std::vector<DevBuf *> reg_;                   // the members each side keeps a copy of
+    int side_ = 0;
+    std::vector<hipEvent_t> ev_out_, ev_in_, ev_tap_;
+    float * xfer_ = nullptr;                      // pinned: a hop's rows (T_ x n_embd)
+    void go_side(int s);
+    void hop(DevBuf & b, size_t bytes);
+    void hop_taps(int nt);
 
     // KV: per layer K, V; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
