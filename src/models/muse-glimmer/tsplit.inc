@@ -23,6 +23,10 @@ constexpr size_t GTS_FLOATS = (size_t) 1 << 22;   // floats a launch (16 MiB); c
 constexpr size_t GTS_HALVES = GTS_FLOATS * 2;     // halves a launch in the same 16 MiB slot (prefill fp16 all-reduce)
 static_assert(GLTS_SLOT_BYTES == GTS_FLOATS * 4 && GLTS_SLOT_FLAGS == GTS_NB * GTS_FS, "the slots as dflash2.hip finds them");
 
+// the peer's flag has not reached sum seq yet. Sequence numbers wrap: the difference is taken unsigned (a signed one that overflows
+// is undefined, and the compiler may turn have - seq < 0 into have < seq)
+static __device__ __forceinline__ bool gl_ts_behind(int have, int seq) { return (int32_t) ((uint32_t) have - (uint32_t) seq) < 0; }
+
 __global__ void __launch_bounds__(256) k_gl_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
         int n, int * f_mine, const int * f_other, DInt seq_, int * err, unsigned long long limit) {
     const int seq = seq_.get(dint_base(g_gl_step.seq)), sl = seq & 1;
@@ -38,7 +42,7 @@ __global__ void __launch_bounds__(256) k_gl_ts_sum(float * __restrict__ x, float
         __threadfence_system();
         const volatile int * fo = f_other + blockIdx.x * GTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (gl_ts_behind(*fo, seq)) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
         }
@@ -70,7 +74,7 @@ __global__ void __launch_bounds__(256) k_gl_ts_sum_h(const __half * __restrict__
         __threadfence_system();
         const volatile int * fo = f_other + blockIdx.x * GTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (gl_ts_behind(*fo, seq)) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }   // never hang the card
         }
@@ -139,7 +143,7 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_row4(
         __threadfence_system();
         const volatile int * fo = f_other + tk * GTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (gl_ts_behind(*fo, seq)) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
         }
@@ -252,7 +256,7 @@ __global__ void __launch_bounds__(MBS) k_gl_ts_mix_h(
         __threadfence_system();
         const volatile int * fo = f_other + b * GTS_FS;
         const unsigned long long t0 = wall_clock64();
-        while (*fo - seq < 0) {
+        while (gl_ts_behind(*fo, seq)) {
             __builtin_amdgcn_s_sleep(2);
             if (wall_clock64() - t0 > limit) { *(volatile int *) err = seq; break; }
         }
@@ -420,7 +424,6 @@ struct GlTsComm {
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
             limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
-            fprintf(stderr, "g9: glts dev %d: wall clock rate %d kHz, spin limit %llu ticks (30 s)\n", dev[r], khz, limit[r]);
         }
         p2p_init();
         G9_CK(hipSetDevice(prev));
@@ -607,27 +610,22 @@ private:
     std::thread th_;   // last: starts after the members above exist
 };
 
-// what rank 0 owns. Destroyed in reverse: the worker (joined) first, then rank 1, then the comms. A plain tensor split
-// has one comm (the two cards); the hybrid (G9_SPLIT with card pairs) one a side: each side its own pair, the layer split
-// runs on both cards of a side alike.
+// what rank 0 owns. Destroyed cleanly: stop worker, drain & destroy peer on card 1, drain card 0, then free comm
 struct GlTsGroup {
-    std::vector<std::unique_ptr<GlTsComm>> comms;
+    GlTsComm comm;
     std::unique_ptr<Glimmer> peer;
     std::unique_ptr<GlTsWorker> worker;
     bool inside = false;   // a fanned-out call is running: its inner calls (prefill -> pass ..) stay local
-    explicit GlTsGroup(const std::vector<std::pair<int, int>> & pairs) {
-        for (const auto & p : pairs) comms.push_back(std::make_unique<GlTsComm>(p.first, p.second));
-    }
-    GlTsGroup(int a, int b) : GlTsGroup(std::vector<std::pair<int, int>>{{a, b}}) {}
-    GlTsComm & comm0() { return *comms[0]; }   // a plain tensor split (one pair): upstream's single comm
-    void check() { for (const auto & c : comms) if (c) c->check(); }   // the hybrid has a comm a side: check every pair
-    ~GlTsGroup() {   // the teardown order: the worker, then the peer with the remote cards current, both synced
+    GlTsGroup(int a, int b) : comm(a, b) {}
+    ~GlTsGroup() {
         worker.reset();
         int prev = -1;
         (void) hipGetDevice(&prev);
-        for (const auto & c : comms) if (c) { (void) hipSetDevice(c->dev[1]); (void) hipDeviceSynchronize(); }
+        (void) hipSetDevice(comm.dev[1]);
+        (void) hipDeviceSynchronize();
         peer.reset();
-        for (const auto & c : comms) if (c) { (void) hipSetDevice(c->dev[0]); (void) hipDeviceSynchronize(); }
-        if (prev >= 0 && prev != (comms.empty() ? 0 : comms[0]->dev[0])) (void) hipSetDevice(prev);
+        (void) hipSetDevice(comm.dev[0]);
+        (void) hipDeviceSynchronize();
+        if (prev >= 0 && prev != comm.dev[0]) (void) hipSetDevice(prev);
     }
 };

@@ -32,18 +32,15 @@
 //                             not decode()'s bits, and 52 layers of q8_1 re-quantisation grow the last-bit gap to ~0.2 in the
 //                             logits. n = 1: decode runs every Q4_K product there too (no mv_q8_glu / mv_q8_pair), and since a
 //                             k_gl_w4 column's sum does not depend on the launch's width, forward_n == decode() bit for bit
-//                             again (g9-gen --check-n). 0: off (mv_q8 everywhere). Default 1 (measured on a V340 die: the
-//                             lm head at one column 10 -> 4 ms, 14.7 -> 17.4 tok/s decode, the first prompt 1.3 s quicker).
+//                             again (g9-gen --check-n), at whatever decode speed k_gl_w4<1> has. 0: off (mv_q8 everywhere).
 //   G9_GL_VERIFY_GEMM=n (0)   forward_n of >= n columns through the prefill GEMM (fp16 dequant + rocBLAS) instead.
 //   G9_GL_GEMM_F16 (1)        set G9_GEMM_F16=1 (unless already set): fp16 products for every K (Glimmer's 6656 / 9984 are
 //                             past gemm.hip's 4096 default, which ran them at half rate in fp32).
 //   G9_GL_GEMM_OWNQ (1)       the prefill GEMM's dequantising stream on a hardware queue of its own (overlaps rocBLAS).
 //   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc).
 #pragma once
-#include <atomic>
 #include <functional>
 #include <memory>
-#include <thread>
 #include <string>
 #include <vector>
 #include "ckpt.h"
@@ -132,14 +129,6 @@ public:
     void set_graphs(bool on);
     void graph_stats(int & captured, int64_t & replayed) const;   // this rank's
 
-    // multi-card layer split (G9_SPLIT=d0,d1[,d2...]:K0[,K1...], or d0,d1;e0,e1:... for a pair a side - the hybrid);
-    // empty: one card
-    bool lsplit() const { return !cuts_.empty(); }
-    int nside() const { return (int) cuts_.size() + 1; }
-    int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
-    int home_side() const { return (int) cuts_.size(); }
-    int owner(int il) const { return cuts_.empty() ? dev_ : sdev_[side_of_layer(il)]; }
-
     // ---- decode: one token at n_past; returns its device logits (home card; n_vocab floats), n_past + 1
     const float * decode(int32_t token);
     const float * step_embd(const float * embd);   // one input row (host, n_embd floats) instead of a token
@@ -184,12 +173,10 @@ public:
     std::function<void(int rank, const float * rows, int n, int pos0)> on_tap_rank;
 
 private:
-    // comm: the side's comm; rank 1's object (peer_of) gets the same sides and cuts, its own cards
-    struct RankArg { GlTsComm * comm; int rank, dev; const std::vector<std::unique_ptr<GlTsComm>> * comms; };
+    struct RankArg { GlTsComm * comm; int rank, dev; };
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o, const RankArg * peer_of);
     template <class F> auto ts_run(F f);
     bool ts_fan() const;
-    GlTsComm * home_comm() const;   // the home side's comm: the drafter's slots (comm_ moves with the side during a pass)
     void ts_sum(float * x, size_t n);
     void ts_sum_h(const void * x_in, float * out, size_t n);
 
@@ -206,10 +193,6 @@ private:
     void mv(const DevMat & W, const float * x, const void * xq, float * out, int nt);   // xq: x's q8_1 (null: quantise x)
     // k_gl_w4 (gl_w4.h: gl_w4_mv, one launch for up to 4 Q4_K matrices on the same q8_1 rows) for this Q4_K product of nt columns
     bool use_w4(const DevMat & W, int nt) const { return w4min_ > 0 && nt >= w4min_ && gl_w4_ok(W); }
-    // one column (decode): gl_w4 is faster than mv_q8 for the q / k / v / gate group and the lm head (measured on a V340
-    // die: 300-313 GB/s against 191-201, 181 against 76), slower for the FFN and attn_output (170 against 254-278), so
-    // those stay on mv_q8 / mv_q8_glu (tools/g9-glw4-bench.cpp)
-    bool use_w4_1(const DevMat & W) const { return w4dec_ > 0 && gl_w4_ok(W); }
     void tap(int il, int nt);
     void swa_ring(int p0, int nt);            // before a pass: its window is held; where the ring wraps (ring_), what it still holds after
     int dec_nch(int nt, int p0, int swa) const;   // key chunks of k_gl_attn for these columns
@@ -221,25 +204,6 @@ private:
     DInt gd_sb() const;
     const DevMat & M(int il, const char * n) const;
     const float * V(int il, const char * n) const;
-
-    // ---- multi-card layer split (G9_SPLIT). Weights, KV and the per-layer state live on the card that runs the layer;
-    // every scratch buffer in reg_ has a copy on each side and go_side() exchanges them (with the stream, the GEMM, the
-    // rocBLAS handle and the pinned input rows); the residual crosses the cuts through pinned host memory (hop). The last
-    // side (home) is the current one between calls: the logits, the lm head and the taps live there.
-    Weights & Wof(int il) { const int s = side_of_layer(il); return s == home_side() ? w_ : wsides_[s]; }
-    const Weights & Wof(int il) const { const int s = side_of_layer(il); return s == home_side() ? w_ : wsides_[s]; }
-    struct GlSide {                           // a side's resources; the active side's are the members
-        std::vector<DevBuf> reg;              // the copies of reg_
-        hipStream_t st = nullptr;
-        std::unique_ptr<Gemm> gemm;
-        void * blas = nullptr;
-        float * pin = nullptr;
-        hipEvent_t pin_ev = nullptr;
-    };
-    void go_side(int s);
-    void hop(DevBuf & b, size_t bytes);       // b (nt rows of the residual) to the next side's b, that side becomes current
-    void hop_taps(int nt);                    // the tap slots filled so far to the next side (the home side ends with them all)
-    void sync_sides();                        // every side's stream
 
     const GGUFFile & f_;
     GlimmerConfig c0_, c_;
@@ -257,20 +221,6 @@ private:
     int rank_ = 0, dev_ = 0;
     bool lm_split_ = false;
     int64_t v_loc_ = 0, v_off_ = 0;           // this rank's lm_head rows (n_vocab / 2 under lm_split_) and vocab offset
-
-    // layer split (G9_SPLIT): cuts_[s] the first layer of side s + 1; sdev_ the card of each side; side_ the side whose
-    // buffers are swapped in (home_side() between calls)
-    std::vector<int> cuts_, sdev_;
-    int side_ = 0;
-    std::vector<Weights> wsides_;             // sides 0 .. nside() - 2 (the home side's weights are w_)
-    const std::vector<std::unique_ptr<GlTsComm>> * comms_all_ = nullptr;   // the side comms (the hybrid: one a side)
-    std::vector<int> sdev_peer_;              // the other rank's card of each side (a plain tensor split: empty)
-    std::vector<DevBuf *> reg_;               // the scratch buffers that go_side() exchanges
-    std::vector<GlSide> sides_;
-    float * xfer_ = nullptr;                  // pinned: the residual rows of a hop
-    std::vector<hipEvent_t> ev_out_, ev_in_, ev_tap_;
-
-    // KV: per layer K, V; SWA layers W_ rows from sbase_
 
     // KV: per layer K, V; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
@@ -296,7 +246,7 @@ private:
     int lmq8_rows_ = 0;
     DevBuf w4y_, lmw4y_;                      // k_gl_w4 activations: the passes', lm_head_raw's (its own stream)
     DevBuf rope_inv_;                         // precomputed RoPE inv_freq [2][HD/2] (0: global, 1: swa)
-    int w4min_ = 2, vgemm_ = 0, w4dec_ = 1;   // G9_GL_W4, G9_GL_VERIFY_GEMM, G9_GL_W4_DEC (gl_w4 at one column)
+    int w4min_ = 1, vgemm_ = 0;               // G9_GL_W4, G9_GL_VERIFY_GEMM
     bool all_w4_ = false;                     // every layer matrix (and lm_head on rank 0) supports k_gl_w4
     DevBuf amax_, amax_val_, tkv_, tki_;      // argmax / top-k scratch
     int * amax_h_ = nullptr;                  // pinned
@@ -310,15 +260,6 @@ private:
     DevBuf tapb_;
     int tap_n_ = 0, tap_p0_ = 0;
     bool tap_on_ = true, tap_both_ = false;
-    // G9_GL_MARK: a 1-thread kernel after each kernel group of a layer writes a mapped host int (no host sync, so the
-    // pass keeps its own timing); a watchdog thread prints the last step a stuck pass reached
-    int * mark_h_ = nullptr, * mark_d_ = nullptr;
-    int mark_nt_ = 0, mark_p0_ = 0;
-    const char * volatile at_ = nullptr;   // G9_GL_MARK: where the host thread is (printed by the stall watchdog)
-    std::atomic<bool> mark_stop_{false};
-    std::thread mark_th_;
-    void mark(int id, int nt, int p0);
-    void mark_watch();
     void topk_local(const float * src, int nrows, int K, int32_t * ids, float * vals);
     void argmax_local(int n, int32_t * ids, float * vals);
 };

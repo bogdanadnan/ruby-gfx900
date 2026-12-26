@@ -98,7 +98,10 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
             fit_extra = dflash2_fit_bytes((size_t) sd.st_size, gc.n_vocab, false);
             fit_extra_ts = dflash2_fit_bytes((size_t) sd.st_size, gc.n_vocab, true);
         }
-        go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path);
+        if (getenv("G9_GL_FIT") && atoi(getenv("G9_GL_FIT")) == 0)   // G9_GL_FIT=0: skip the VRAM fit estimate
+            fprintf(stderr, "g9-gen: G9_GL_FIT=0: --ctx %d without the fit check\n", go.n_ctx);
+        else
+            go.n_ctx = fit_glimmer_ctx(f, gc, go.prefill_chunk, dflash.empty() ? 0 : dfl2::NTAP, go.n_ctx, true, path);
         Glimmer m(f, gc, go);
         G9_CK(hipSetDevice(m.home_device()));
         std::unique_ptr<DFlash2Drafter> dft;
