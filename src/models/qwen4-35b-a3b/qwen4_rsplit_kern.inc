@@ -24,6 +24,7 @@ struct FfnArgs {
     float * shx; unsigned * shf;            // one column: the shared expert's down rows, computed by idle blocks, and their flags
     int oc0, oc1;                           // G9_HC_OWN: this card's columns, the only ones whose output it needs (0, 0: all of them)
     const uint4 * Wb;                       // Wr's rows, then ws, as BF16 (k_bf16_pack; the published weights are BF16), null: they are not
+    int dbg_il;                             // G9_KMARK: the layer, for the marker
 };
 // phase timers, through LDS (a global load here would wait behind the weights in flight): tsl[15] is the last stamp
 #define RS_TS(ph) if (A.ts) { const uint32_t n_ = (uint32_t) wall_clock64(); if (threadIdx.x == 0) { tsl[ph] += n_ - tsl[15]; tsl[15] = n_; } }
@@ -171,6 +172,7 @@ static __device__ __forceinline__ float q6k_blk_r(uint32_t (&w)[53], const int *
 // FP32 rows whose low halves are all zero as BF16: row n is 4 x 64 uint4, a lane's values of two float4 steps in each. *bad |= 1
 // if a low half is set (the copy is not used then)
 __global__ void __launch_bounds__(64) k_bf16_pack(const float * W, const float * ws, int nr, uint4 * dst, int * bad) {
+    G9_KM_IN(8);
     const int n = blockIdx.x, lane = threadIdx.x;
     const uint32_t * r = (const uint32_t *) (n < nr ? W + (size_t) n * Q4_E : ws);
     uint32_t lo = 0u;
@@ -250,8 +252,16 @@ static __device__ __forceinline__ void ffn_route(const FfnArgs & A, int C) {
                     const unsigned long long msk = __ballot(bv == m && bj == j);
                     if (msk) { const int ln = __ffsll((long long) msk) - 1; bi = ln + 64 * j; if (e == ln) kv[j] = -INFINITY; break; }
                 }
-                if (e == k) { myid = bi; myw = m; }
+                if (e == k) { myid = bi; myw = m; if (k == 0 && g9_kmp) { g9_kmp[6] = (unsigned long long) (unsigned) bi; g9_kmp[7] = (unsigned long long) __float_as_uint(A.lg[t * NE]); } }
                 s += m;
+            }
+            if (myid < 0 || myid >= NE) {   // G9_KMARK: a NaN logit leaves 0x7fffffff (it would fault)
+                if (g9_kmp) {
+                    g9_kmp[10]++;
+                    const unsigned long long v = (unsigned long long) A.dbg_il | (A.Wb ? (1ull << 32) : 0ull);
+                    if (g9_kmp[15] == 0 || (v & 0xffffffffull) < (g9_kmp[15] & 0xffffffffull)) g9_kmp[15] = v;
+                }
+                myid = 0;
             }
             if (e < KX) { A.ids[t * KX + e] = myid; A.wts[t * KX + e] = myw / fmaxf(s, 6.103515625e-5f) * A.scale; }
         }
@@ -261,6 +271,23 @@ template <ggml_type TG, ggml_type TD>
 __global__ void __launch_bounds__(BT) k_ffn(FfnArgs A, int C, QInt<&Q4Step::gen> gen_, QInt<&Q4Step::seq2> seq_) {
     unsigned gen = (unsigned) gen_.get();
     int seq = seq_.get();
+    if (g9_kmp) {   // G9_KMARK
+        if (threadIdx.x == 0) g9_kmp[2] = (unsigned long long) blockIdx.x;
+        if (blockIdx.x == 0 && threadIdx.x == 0) { g9_kmp[0] = 1; g9_kmp[5] = (unsigned long long) gen; g9_kmp[11] = (unsigned long long) A.dbg_il; }
+    }
+    if (g9_kmp && blockIdx.x == 0) {   // G9_KMARK: is the FFN input (the router input) NaN, and at which layer
+        __shared__ int shx;
+        if (threadIdx.x == 0) shx = 0;
+        __syncthreads();
+        int bad = 0;
+        for (int i = threadIdx.x; i < C * Q4_E; i += blockDim.x) { const float v = A.x[i]; bad |= (v - v) != 0.0f; }
+        if (bad) atomicOr(&shx, 1);
+        __syncthreads();
+        if (threadIdx.x == 0 && shx) {
+            g9_kmp[14]++;
+            if (g9_kmp[13] == 0 || (unsigned long long) A.dbg_il < g9_kmp[13]) g9_kmp[13] = (unsigned long long) A.dbg_il;
+        }
+    }
     const int tid = threadIdx.x, wave = tid / 64, lane = tid % 64, G = gridDim.x, b = blockIdx.x;
     const uint32_t cpf = g9_code_pf<28>(b * 64 + tid);
     RS_TS0

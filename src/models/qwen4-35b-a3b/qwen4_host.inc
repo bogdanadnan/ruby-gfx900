@@ -71,6 +71,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         const int m = q4_hc_dm();
         const int64_t ps = (int64_t) nt * NL;
         float * io = q4_inj(), * inw = hinj_.as<float>() + (size_t) (hinj_p_ ^ 1) * (hinj_.n / 8);
+        const int dbgx = dbg_il_ < 0 ? -1 : dbg_il_ * 2 + (p.find("attn") != std::string::npos ? 0 : 1);   // G9_KMARK: layer * 2 + phase
         const float * nw = Vv(p + "norm.weight");
         // hcc_ (decode_batch): columns a block (weights read once for them); 1 everywhere else
         const int Cw = nt > 1 ? std::min(hcc_, nt) : 1, C = Cw >= 8 ? 8 : Cw >= 4 ? 4 : Cw >= 2 ? 2 : 1, nz = (nt + C - 1) / C;
@@ -80,7 +81,7 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
         float * inn = inject ? inw : nullptr;
 #define Q4_HC_CASE(M_, C_) \
             k_q4_hcdown<M_, C_><<<gd, 256, 0, st_>>>(Wd.mat(0), Wd.L.rg_bytes, R, bo, io, nw, hl, ps, NL, sc, c.eps, nt); \
-            k_q4_hcup<4 * M_, C_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            k_q4_hcup<4 * M_, C_><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt, dbgx);
 #define Q4_HC_M(M_) case M_: if (C >= 8) { Q4_HC_CASE(M_, 8) } else if (C >= 4) { Q4_HC_CASE(M_, 4) } else if (C >= 2) { Q4_HC_CASE(M_, 2) } \
                              else { Q4_HC_CASE(M_, 1) } break;
         // G9_HC_P=2: nt > 1 columns side by side, 2 a block (k_q4_hcdown_p / k_q4_hcup_p; each column's numbers are C = 1's)
@@ -274,10 +275,10 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
                 if (nc == 8) k_hc_up_h<12, 8><<<gh, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
                 else if (nc == 4) k_hc_up_h<12, 4><<<gh, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
                 else k_hc_up_h<12, 2><<<gh, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
-            } else if (C >= 8) k_q4_hcup<12, 8><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
-            else if (C >= 4) k_q4_hcup<12, 4><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
-            else if (C >= 2) k_q4_hcup<12, 2><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
-            else k_q4_hcup<12, 1><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt);
+            } else if (C >= 8) k_q4_hcup<12, 8><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt, dbgx);
+            else if (C >= 4) k_q4_hcup<12, 4><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt, dbgx);
+            else if (C >= 2) k_q4_hcup<12, 2><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt, dbgx);
+            else k_q4_hcup<12, 1><<<gu, 256, 0, st_>>>(Wu.mat(0), Wu.L.rg_bytes, hl, ps, NL, R, bo, io, inn, nw, sc, xo, qo, nt, dbgx);
         } else if (hp == 2 && nt > 1) {
             const unsigned nz2 = (unsigned) ((nt + 1) / 2);
             const dim3 gd2((unsigned) Wd.L.n_rg, 4 * m, nz2), gu2(E / 64, nz2);
@@ -576,6 +577,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
     // layers [l0, l1) of the pass, and what follows the last one. A decode graph's pass (q4g_on) is cut at ple_layer, the graph starts there
     auto run = [&](int l0, int l1) {
     for (int il = l0; il < l1; ++il) {
+        dbg_il_ = il;
         if (il && mode == 2) pf_yield(true);
         if (g_q4_ple_due && (il == 1 || il == c.ple_layer)) want();
         if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
@@ -601,15 +603,20 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
             m9_att_ = 0;
         }
         part(c.is_recr[il] ? PGDN : PATT);
+        dbg_ph_ = il * 2;
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
+        dbg_ph_ = -1;
         hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
         part(PMIX);
         if (il == c.n_layer - 1 && hc_own_) hc_own_ = false;   // the final mixer combines every column: the last output whole
         layer_moe(il, nt);
         part(PFFN);
+        dbg_ph_ = il * 2 + 1;
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
+        dbg_ph_ = -1;
         pend = t_.as<float>();
     }
+    dbg_il_ = -1;
     if (l1 < c.n_layer) { if (pend) hc_post(nt); pend = nullptr; return; }   // the PLE layer needs the combine first
     if (own) {   // R's columns of the other card
         const int n0 = (nt + 1) / 2, r = ts_rank_;

@@ -1,4 +1,4 @@
-// g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think]
+// g9-server MODEL.gguf [--host H] [--port P] [--ctx N] [--mtp D] [--mtp-file F] [--alias NAME] [--no-think] [--effort E]
 //                 [--kv f16|q8_0] [--api-key KEY | --api-key-file F] [--slots N] [--batch-max B] [--mmproj F]
 //                 [--video-fps F] [--video-max-frames N] [--video-dir DIR]
 // Listens on 127.0.0.1 unless --host says otherwise; with an API key every route but /health needs "Authorization: Bearer KEY".
@@ -77,6 +77,7 @@
 #include <sys/resource.h>
 #include <random>
 
+namespace g9 { void g9_kmark_dump(const char * f, int ln, const char * what); }
 using namespace g9;
 using json = nlohmann::ordered_json;
 using clk = std::chrono::steady_clock;
@@ -727,6 +728,7 @@ private:
             fprintf(stderr, "; %ld %s: %.1f columns, lookup %.3f, head %.2f, verify %.2f, accept + commit + emit %.2f ms", p.n,
                     r ? "lookup runs" : "MTP cycles", (double) p.cols / p.n, p.t[0] / p.n, p.t[1] / p.n, p.t[2] / p.n, p.t[3] / p.n);
         fprintf(stderr, "\n");
+        if (getenv("G9_KMARK_OUT")) g9::g9_kmark_dump("request done", 0, "");
         pf_steps_ = pf_cols_ = 0; pf_dec_ = pf_pick_ = pf_emit_ = 0;
         pf_mtp_[0] = pf_mtp_[1] = MtpProf();
         publish(j, "", true);
@@ -3345,6 +3347,7 @@ int main(int argc, char ** argv) {
     int vocab_arg = -1, dfl_n_max = -1;
     float gap_arg = -1;
     bool think_default = true, kv_q8 = false, ctx_given = false, bmax_given = false;
+    std::string effort_def;   // --effort: the reasoning_effort a request that names none gets (none..max)
     SamplerParams sp_def;   // --temp ... --repeat-last-n: what a request gets for the fields it leaves out
     bool sp_temp_given = false, sp_topp_given = false, sp_topk_given = false, sp_minp_given = false;
     g9rag::Rag rag;
@@ -3380,6 +3383,14 @@ int main(int argc, char ** argv) {
         else if (a == "--no-warmup") setenv("G9_WARMUP", "0", 1);   // no load-time warm-up (Engine / InkEngine warmup)
         else if (a == "--alias") alias = next();
         else if (a == "--no-think") think_default = false;
+        else if (a == "--effort" || a == "--reasoning-effort") {   // a default reasoning_effort for requests that name none
+            effort_def = next();
+            std::string w = effort_def;
+            for (auto & ch : w) ch = (char) tolower((unsigned char) ch);
+            bool ok = false;
+            for (const char * k : {"none", "off", "minimal", "low", "medium", "high", "xhigh", "max"}) if (w == k) ok = true;
+            if (!ok) throw std::runtime_error("--effort " + effort_def + ": one of none, minimal, low, medium, high, xhigh, max");
+        }
         else if (a == "--temp") { sp_def.temp = std::stof(next()); sp_temp_given = true; }
         else if (a == "--top-p") { sp_def.top_p = std::stof(next()); sp_topp_given = true; }
         else if (a == "--top-k") { sp_def.top_k = std::stoi(next()); sp_topk_given = true; }
@@ -3798,6 +3809,7 @@ int main(int argc, char ** argv) {
             json re;
             if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
             if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
+            if (re.is_null() && !think_set && !effort_def.empty()) re = effort_def;   // --effort: the server's default thinking
             if (re.is_number()) {   // the Inkling 0 .. 0.99 scale: 0 off, above 0 medium
                 const double v = re.get<double>();
                 if (!(v >= 0 && v < 1)) throw std::invalid_argument("reasoning_effort as a number must be from 0 to 0.99");
@@ -3919,6 +3931,7 @@ int main(int argc, char ** argv) {
         json re;
         if (body.contains("reasoning_effort")) re = body["reasoning_effort"];
         if (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].contains("reasoning_effort")) re = body["chat_template_kwargs"]["reasoning_effort"];
+        if (re.is_null() && !think_set && !effort_def.empty()) re = effort_def;   // --effort: the server's default thinking
         if (ink_chat) {   // the Inkling template reads reasoning_effort (none .. max or 0 .. 0.99), not enable_thinking
             if (re.is_null() && !think) re = 0;
             if (!re.is_null()) in.chat_template_kwargs["reasoning_effort"] = re.dump();

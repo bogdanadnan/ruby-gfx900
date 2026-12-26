@@ -402,6 +402,8 @@ private:
     std::vector<int> cuts_;                // cuts_[s]: the first layer of side s + 1 (empty: one card)
     std::vector<int> sdev_;                // the device of each side
     int side_ = 0;                         // the side whose buffers are swapped in (nside() - 1 = home between calls)
+    int dbg_ph_ = -1;                      // G9_KMARK: layer * 2 + phase of the ts_sum being queued
+    int dbg_il_ = -1;                      // G9_KMARK: the layer whose kernels are being queued
     std::vector<Weights> wsides_;          // sides 0 .. nside() - 2 (the home side's weights are w_)
     std::vector<DevBuf> cls_;              // the commit table of each side
     std::vector<int> nrs_;                 // rows of each side's commit table

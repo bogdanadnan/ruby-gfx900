@@ -9,7 +9,9 @@
 #include <stdexcept>
 #include <string>
 
+inline void (*g9_ck_hook)(const char *, int, const char *) = nullptr;   // G9_KMARK: called before a G9_CK abort
 #define G9_CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
+    if (g9_ck_hook) g9_ck_hook(__FILE__, __LINE__, #x); \
     fprintf(stderr, "HIP error %s at %s:%d: %s\n", hipGetErrorString(e_), __FILE__, __LINE__, #x); abort(); } } while (0)
 
 // ROCm sends a host-device copy over 16 KB through the SDMA engine, which stalls a busy stream ~2 ms (the PLE rows of a

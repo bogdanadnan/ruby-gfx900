@@ -15,9 +15,11 @@ constexpr int TS_FS = 16;                       // ints between flags (a cache l
 constexpr size_t TS_FLOATS = (size_t) 1 << 18;  // floats a launch (1 MiB); longer sums take several
 
 __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * __restrict__ mine, const float * __restrict__ other,
-        int n, int * f_mine, const int * f_other, QInt<&Q4Step::seq> sq, int * err, unsigned long long limit) {
+        int n, int * f_mine, const int * f_other, QInt<&Q4Step::seq> sq, int * err, unsigned long long limit, int dbg = -1) {
     const CodePf<10> cpf_(threadIdx.x, blockIdx.x == 0);
     const int seq = sq.get();
+    G9_KM_IN(3);
+    if (blockIdx.x == 0 && threadIdx.x == 0 && g9_kmp) g9_kmp[3] = (unsigned long long) seq;
     const int sl = seq & 1;
     mine += sl * TS_FLOATS; other += sl * TS_FLOATS; f_mine += sl * (TS_NB * TS_FS); f_other += sl * (TS_NB * TS_FS);
     const int gt = blockIdx.x * 256 + threadIdx.x, gn = gridDim.x * 256, n4 = n / 4;
@@ -42,6 +44,21 @@ __global__ void __launch_bounds__(256) k_ts_sum(float * __restrict__ x, float * 
         ((float4 *) x)[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
     }
     if (gt < n - 4 * n4) x[4 * n4 + gt] += other[4 * n4 + gt];
+    if (dbg >= 0 && blockIdx.x == 0 && g9_kmp) {   // G9_KMARK: the first NaN in the residual of a layer, by layer and phase
+        __shared__ int shb;
+        if (threadIdx.x == 0) shb = 0;
+        __syncthreads();
+        int bad = 0;
+        for (int i = threadIdx.x; i < n; i += blockDim.x) bad |= (x[i] - x[i]) != 0.0f;
+        if (bad) atomicOr(&shb, 1);
+        __syncthreads();
+        if (threadIdx.x == 0 && shb) {
+            const unsigned long long v = (unsigned long long) dbg;
+            if (g9_kmp[8] == 0 || v < g9_kmp[8]) g9_kmp[8] = v;
+            g9_kmp[9]++;
+        }
+    }
+    G9_KM_OUT(3);
 }
 
 // k_ts_sum where each card keeps only its own columns: ns floats at xs (this card's partial of the other card's columns) go out, the other
@@ -324,7 +341,7 @@ struct TsComm {
         }
     }
     // half: cross as fp16 (long sums only)
-    void sum(int r, float * x, size_t n, hipStream_t s, bool half = false) {
+    void sum(int r, float * x, size_t n, hipStream_t s, bool half = false, int dbg = -1) {
         if (spt[r] && n == spt[r]) {
             const size_t own = spo[r], oth = n - own;
             xch(r, x + (r ? 0 : own), oth, x + (r ? oth : 0), own, s, half, true);
@@ -347,7 +364,7 @@ struct TsComm {
             const int nb = std::max(1, std::min(TS_NB, (m + g - 1) / g));
             int * fm = fl(r, r), * fo = fl(r, r ^ 1);
             k_ts_sum<<<nb, 256, 0, s>>>(x + o, dbuf[r][r], dbuf[r][r ^ 1], m, fm, fo, sq<&Q4Step::seq>(r, q),
-                                        derr[r], limit[r]);
+                                        derr[r], limit[r], dbg);
         }
     }
     // sum() of nt rows of E where rank r keeps its own columns only (rank 0 the first (nt + 1) / 2): sends its partial of the other card's

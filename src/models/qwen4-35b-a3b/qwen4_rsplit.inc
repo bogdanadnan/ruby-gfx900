@@ -97,6 +97,7 @@ bool Qwen35::q4_moe_rs(int il, int nt) {
     static const int ord = getenv("G9_RS_ORD") ? atoi(getenv("G9_RS_ORD")) : 1;
     A.ord = ord;
     A.Sg = Sg.mat(0); A.Su = Su.mat(0); A.Sd = Sd.mat(0);
+    A.dbg_il = il;
     A.x = x; A.y = (const block_q8_1 *) q8_.p; A.lg = mlog_.as<float>();
     A.ids = msel_.as<int>(); A.wts = (float *) (A.ids + (size_t) mnb_ * K); A.sg = A.wts + (size_t) mnb_ * K;
     A.hq = (block_q8_1 *) mhq_.p; A.shq = (block_q8_1 *) q8b_.p; A.out = t_.as<float>();

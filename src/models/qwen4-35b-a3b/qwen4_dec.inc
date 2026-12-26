@@ -130,6 +130,7 @@ template <int m, int C = 1>
 __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ Wd, size_t rg_bytes, const float * __restrict__ R,
         const float * __restrict__ bo, const float * __restrict__ inj, const float * __restrict__ w, float * __restrict__ part, int64_t ps,
         int NL, float * __restrict__ scb, float eps, int nt = 1) {
+    G9_KM_IN(4);
     __shared__ float sh[4];
     constexpr int NSB = Q4_E / 64, NI = (NSB + 4 * m - 1) / (4 * m);   // superblocks of one stream; a wave's count (max)
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
@@ -202,7 +203,45 @@ __global__ void __launch_bounds__(256) k_q4_hcdown(const uint8_t * __restrict__ 
 template <int ks, int C = 1>
 __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu, size_t rg_bytes, const float * __restrict__ part,
         int64_t ps, int NL, float * __restrict__ R, const float * __restrict__ bo, const float * __restrict__ inj_old, float * __restrict__ inj_new,
-        const float * __restrict__ w, const float * __restrict__ scb, float * __restrict__ xo, block_q8_1 * __restrict__ qo, int nt = 1) {
+        const float * __restrict__ w, const float * __restrict__ scb, float * __restrict__ xo, block_q8_1 * __restrict__ qo, int nt = 1,
+        int dbg = -1) {
+    G9_KM_IN(5);
+    if (dbg >= 0 && blockIdx.x == 0 && g9_kmp) {   // G9_KMARK: the residual before the mixer: non-finite, or huge
+        __shared__ int shr;
+        if (threadIdx.x == 0) shr = 0;
+        __syncthreads();
+        int bad = 0, big = 0;
+        for (int i = threadIdx.x; i < nt * Q4_HC * Q4_E; i += blockDim.x) {
+            const float v = R[i];
+            if ((v - v) != 0.0f) bad = 1;
+            else if (fabsf(v) > 1e15f) big = 1;
+        }
+        if (bad) atomicOr(&shr, 1);
+        else if (big) atomicOr(&shr, 2);
+        __syncthreads();
+        if (threadIdx.x == 0 && shr) {
+            if (shr & 1) { g9_kmp[17]++; if (g9_kmp[16] == 0 || (unsigned long long) dbg < g9_kmp[16]) g9_kmp[16] = dbg; }
+            if (shr & 2) { g9_kmp[19]++; if (g9_kmp[18] == 0 || (unsigned long long) dbg < g9_kmp[18]) g9_kmp[18] = dbg; }
+        }
+    }
+    if (dbg >= 0 && blockIdx.x == 0 && g9_kmp) {   // G9_KMARK: the other mixer inputs: part (hcdown out), inj_old, scb
+        __shared__ int shp;
+        if (threadIdx.x == 0) shp = 0;
+        __syncthreads();
+        int bp = 0, bi = 0, bs = 0;
+        for (int i = threadIdx.x; i < (int) ps; i += blockDim.x) { const float v = part[i]; if ((v - v) != 0.0f) bp = 1; }
+        if (inj_old) for (int i = threadIdx.x; i < nt * Q4_HC; i += blockDim.x) { const float v = inj_old[i]; if ((v - v) != 0.0f) bi = 1; }
+        for (int i = threadIdx.x; i < nt * Q4_HC; i += blockDim.x) { const float v = scb[i]; if ((v - v) != 0.0f) bs = 1; }
+        if (bp) atomicOr(&shp, 1);
+        if (bi) atomicOr(&shp, 2);
+        if (bs) atomicOr(&shp, 4);
+        __syncthreads();
+        if (threadIdx.x == 0 && shp) {
+            if (shp & 1) { g9_kmp[21]++; if (g9_kmp[20] == 0 || (unsigned long long) dbg < g9_kmp[20]) g9_kmp[20] = dbg; }
+            if (shp & 2) { g9_kmp[23]++; if (g9_kmp[22] == 0 || (unsigned long long) dbg < g9_kmp[22]) g9_kmp[22] = dbg; }
+            if (shp & 4) { g9_kmp[25]++; if (g9_kmp[24] == 0 || (unsigned long long) dbg < g9_kmp[24]) g9_kmp[24] = dbg; }
+        }
+    }
     __shared__ block_q8_1 yl[Q4_RK / 32];
     __shared__ float gs[Q4_HC][64];
     const int tid = threadIdx.x;
@@ -244,6 +283,7 @@ __global__ void __launch_bounds__(256) k_q4_hcup(const uint8_t * __restrict__ Wu
         const float wi = 2.0f * (1.0f / (1.0f + expf(-inj_old[t * Q4_HC + s])));
         x += bov * wi;
         *xr = x;
+        if (dbg >= 0 && g9_kmp && (x - x) != 0.0f) { g9_kmp[26]++; if (g9_kmp[27] == 0 || (unsigned long long) dbg < g9_kmp[27]) g9_kmp[27] = dbg; }
     }
     const float xn = scb[t * Q4_HC + s] * x * wc;
     gs[s][lane] = xn * (1.0f / (1.0f + expf(-g)));

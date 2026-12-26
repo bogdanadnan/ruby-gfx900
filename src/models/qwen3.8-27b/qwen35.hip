@@ -95,6 +95,41 @@ static __device__ __forceinline__ float block_sum(float v, float * sh) {
 // GDN output gate of the gated norm: silu(z) (qwen35 / qwen35moe) or sigmoid(z) (qwen4exp, build_norm_gated). Set once
 // by the constructor (hipMemcpyToSymbol); k_gated_norm, k_gdn_head, k_gdn_head_n, k_gdn_pf_post read it.
 __constant__ int g9_gdn_sig;
+
+// G9_KMARK (temporary debug): a host-pinned marker the decode kernels write (block 0, thread 0), so that a fault names the
+// kernel it happened in: HIP reports the error at the next sync, when the kernel is long gone.
+//  [0] last kernel started   [1] last kernel finished   [2] last k_ffn block started   [3] the last k_ts_sum seq
+//  [4] the last hop (side * 10 + next, host written)   [5] last k_ffn gen   [6] last k_ffn router pick (0x7fffffff: none)
+//  [7] the first router logit of that column (bits; NaN is 7fc00000 / ffc00000)
+__device__ unsigned long long * g9_kmp = nullptr;
+#define G9_KM_IN(id)  do { if (blockIdx.x == 0 && threadIdx.x == 0 && g9_kmp) g9_kmp[0] = (id); } while (0)
+#define G9_KM_OUT(id) do { if (blockIdx.x == 0 && threadIdx.x == 0 && g9_kmp) g9_kmp[1] = (id); } while (0)
+static unsigned long long * g9_kmark_base() {
+    static unsigned long long * p = [] {
+        void * q = nullptr;
+        if (hipHostMalloc(&q, 16 * 32 * sizeof(unsigned long long), hipHostMallocDefault) != hipSuccess) return (unsigned long long *) nullptr;
+        memset(q, 0, 16 * 32 * sizeof(unsigned long long));
+        return (unsigned long long *) q;
+    }();
+    return p;
+}
+void g9_kmark_dump(const char * f, int ln, const char * what) {
+    unsigned long long * b = g9_kmark_base();
+    if (!b) return;
+    fprintf(stderr, "g9 kmark: at %s:%d (%s)\n", f, ln, what);
+    for (int d = 0; d < 16; ++d) {
+        const unsigned long long * r = b + (size_t) d * 32;
+        if (!r[0] && !r[1] && !r[4] && !r[5]) continue;
+        fprintf(stderr, "g9 kmark: card %d: started %llu finished %llu ffn-block %llu ts-seq %llu hop %llu ffn-gen %llu pick %llu logit0 %08llx"
+                " | first-nan %llu (layer %llu phase %llu) nan-count %llu clamped %llu ffn-layer %llu ts-dbg %llu"
+                " | first-x-nan %llu x-nan-count %llu first-clamp-layer %llu wb %llu"
+                " | R-nan %llu/%llu R-huge %llu/%llu | part-nan %llu/%llu inj-nan %llu/%llu scb-nan %llu/%llu out-R-nan %llu/%llu (dbg = layer*2+phase)\n",
+                d, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[8] / 2, r[8] % 2, r[9], r[10], r[11], r[12],
+                r[13], r[14], r[15] & 0xffffffffull, r[15] >> 32, r[16], r[17], r[18], r[19], r[20], r[21], r[22], r[23], r[24], r[25], r[26], r[27]);
+    }
+}
+struct KmEnd { ~KmEnd() { if (getenv("G9_KMARK_OUT")) g9_kmark_dump("exit", 0, "at exit"); } };
+static KmEnd g9_km_end;
 static __device__ __forceinline__ float gdn_gate(float z) { return g9_gdn_sig ? 1.0f / (1.0f + expf(-z)) : z / (1.0f + expf(-z)); }
 
 // y = x * rsqrt(mean(x^2) + eps) * w; one block per row
@@ -422,8 +457,10 @@ __global__ void __launch_bounds__(512) k_gdn_head(const block_q8_1 * __restrict_
         int KC, int key_dim, float * __restrict__ S, const float * __restrict__ z, const float * __restrict__ nw,
         float * __restrict__ y, block_q8_1 * __restrict__ yq, int Hk, float eps, float scale, QInt<&Q4Step::conv> par = 0, int64_t half = 0) {
     // half > 0 (a decode graph): sin and sout are the conv state's first half, par (0 / 1) the half that holds the window
+    G9_KM_IN(2);
     { const int p = par.get(); sin += p * half; sout += (p ^ 1) * half; }
     gdn_head_body<SV, BF, PF>(blockIdx.x, xq, xf, wa, wb, nbE, rowb, dt, sa, qkv, sin, sout, cw, KC, key_dim, S, z, nw, y, yq, Hk, eps, scale);
+    G9_KM_OUT(2);
 }
 
 // k_gdn_head for B sequences at once (qwen4 decode_batch, ruby): grid (H, B); block (h, b) is k_gdn_head's block h on
@@ -2380,7 +2417,7 @@ template <class F> auto Qwen35::ts_run(F f) {
 
 void Qwen35::ts_sum(float * x, size_t n) {
     if (!comm_ || rs_) return;   // row split: x is whole already
-    comm_->sum(ts_rank_, x, n, st_);
+    comm_->sum(ts_rank_, x, n, st_, false, dbg_ph_);
     q8_src_ = nullptr;
 }
 
@@ -2690,6 +2727,19 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
         DevScope ds(s < 0 ? -1 : sdev_[s]);
         const int sig = c.qwen4 ? 1 : 0;
         G9_CK(hipMemcpyToSymbol(HIP_SYMBOL(g9_gdn_sig), &sig, sizeof(int)));
+    }
+    if (unsigned long long * kb = g9_kmark_base()) {   // G9_KMARK: each card its own row of the markers
+        int devs[16]; int nd = 0;
+        for (size_t s = 0; s < sdev_.size() && nd < 16; ++s) if (sdev_[s] >= 0) devs[nd++] = sdev_[s];
+        for (size_t s = 0; s < sdev_peer_.size() && nd < 16; ++s) if (sdev_peer_[s] >= 0) devs[nd++] = sdev_peer_[s];
+        if (!nd) { int d = 0; if (hipGetDevice(&d) == hipSuccess) devs[nd++] = d; }
+        for (int i = 0; i < nd; ++i) {
+            if (devs[i] > 15) continue;
+            DevScope ds(devs[i]);
+            unsigned long long * q = kb + (size_t) devs[i] * 32;
+            G9_CK(hipMemcpyToSymbol(HIP_SYMBOL(g9_kmp), &q, sizeof(q)));
+        }
+        g9_ck_hook = g9_kmark_dump;
     }
     if (c.qwen4) {
         for (int il = 0; il < c.n_layer; ++il) {   // merged GDN tensors -> the names layer_gdn* read (row views, no copy)
@@ -3016,14 +3066,28 @@ void Qwen35::set_img_pos(const void * host, size_t bytes) {
 
 void Qwen35::hop(DevBuf & b, size_t bytes) {
     const int next = side_ + 1;
+    if (unsigned long long * kb = g9_kmark_base())
+        if (side_ < (int) sdev_.size() && sdev_[side_] >= 0 && sdev_[side_] < 16) kb[(size_t) sdev_[side_] * 32 + 4] = (unsigned long long) (side_ * 10 + next);
     if (next >= nside()) throw std::runtime_error("qwen35: hop past the last side (" + std::to_string(nside()) + ")");
-    // the last hop's upload from xfer_ (the hop before this one in program order: from side_ - 1, or the last side for
-    // side 0, whose own ev_in_ is never recorded) must have read xfer_ before this download overwrites it
-    G9_CK(hipStreamWaitEvent(st_, ev_in_[side_ ? side_ : nside() - 1], 0));
-    G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
-    G9_CK(hipEventRecord(ev_out_[side_], st_));
+    // The host orders the two copies: it waits for the last hop's upload from xfer_ (the hop before this one in program
+    // order: from side_ - 1, or the last side for side 0, whose own ev_in_ is never recorded) and for this hop's
+    // download, then starts the upload on the next side's stream. These were two hipStreamWaitEvents, both across cards
+    // (the next side's stream waiting on this card's ev_out_, side 0's stream on the last side's ev_in_): a cross-card
+    // hipStreamWaitEvent does not work on this driver - the waiting queue's CP stops on the barrier, preemption fails
+    // and the card is reset (see Glimmer::hop, where the same waits were replaced the same way)
+    static const bool hop_host = !getenv("G9_HOP_HOST") || atoi(getenv("G9_HOP_HOST")) != 0;   // 0: the old async cross-card waits
+    if (hop_host) {
+        G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
+        G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipEventRecord(ev_out_[side_], st_));
+        G9_CK(hipEventSynchronize(ev_out_[side_]));
+    } else {
+        G9_CK(hipStreamWaitEvent(st_, ev_in_[side_ ? side_ : nside() - 1], 0));
+        G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipEventRecord(ev_out_[side_], st_));
+        G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
+    };
     go_side(next);
-    G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
     if (b.n < bytes) throw std::runtime_error("qwen35: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_in_[side_], st_));
