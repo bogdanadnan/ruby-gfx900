@@ -307,8 +307,11 @@ public:
             };
             if (ck_ && N - 1 >= ck_min_ && (int) L < N - 1) {   // the last token on its own, behind the checkpoint
                 const int sys_cut = sys_checkpoint ? sys_end(T, r.sys_end) : 0;
+                // periodic checkpoints, as the main engine keeps them (G9_CKPT_EVERY): the sliding-window rings of a long
+                // prompt wrap past the next turn's shared prefix, so a rewind needs one below it, not only the one at the end
+                const int every = r.imgs.empty() ? ckpt_every(ck_->bytes_per_checkpoint(), n_ctx_, 1) : 0;
                 ck_->prefill(T, (int) L, m.stream(), feed, [&] { m.set_tap_enabled(true); put_bounds(); },
-                             [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint);
+                             [&](size_t n) { return img_ident(req, n); }, sys_cut >= ck_min_ ? sys_cut : 0, edit_checkpoint, every);
                 feed(N - 1, N);
             } else feed((int) L, N);
             m.set_tap_enabled(true);

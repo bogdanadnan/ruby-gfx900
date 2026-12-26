@@ -187,7 +187,6 @@ private:
     template <class F> auto ts_run(F f);
     bool ts_fan() const;
     GlTsComm * home_comm() const;   // the home side's comm: the drafter's slots (comm_ moves with the side during a pass)
-    void sync_sides();              // every side's stream to the host
     void ts_sum(float * x, size_t n);
     void ts_sum_h(const void * x_in, float * out, size_t n);
 

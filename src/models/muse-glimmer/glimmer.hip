@@ -1553,15 +1553,6 @@ void Glimmer::ts_sum_h(const void * x_in, float * out, size_t n) {
 // is inside a pass, where comm_ moves with the side. So the drafter's slots come from the home side's comm
 GlTsComm * Glimmer::home_comm() const { return comms_all_ ? comms_all_->at(home_side()).get() : comm_; }
 
-void Glimmer::sync_sides() {
-    for (int sd = 0; sd < nside(); ++sd) {
-        DevScope ds(cuts_.empty() ? -1 : sdev_[sd]);
-        hipStream_t st = sd == side_ ? st_ : sides_[sd].st;
-        if (st) G9_CK(hipStreamSynchronize(st));
-    }
-    G9_CK(hipSetDevice(cuts_.empty() ? dev_ : sdev_[side_]));   // back on the side the pass is on
-}
-
 // make side s current: exchange the members (stream, GEMM, rocBLAS handle, pinned rows, every reg_ buffer) with that
 // side's, and its card
 void Glimmer::go_side(int s) {
@@ -1577,31 +1568,19 @@ void Glimmer::go_side(int s) {
     G9_CK(hipSetDevice(sdev_[s]));
 }
 
-// the rows of b (the residual) to the next side's b through pinned host memory; that side becomes current. Both copies
-// are ordered by events, as Qwen35::hop does: the download waits for the previous upload to have read xfer_, the upload
-// for this download to have written it
+// the rows of b (the residual) to the next side's b through pinned host memory; that side becomes current. The host
+// orders the copies: ev_in_ of the previous hop's upload, then this hop's download, then its upload. (A cross-card
+// hipStreamWaitEvent, one card's stream waiting on the other's event, wedges the waiting queue on this driver.)
 void Glimmer::hop(DevBuf & b, size_t bytes) {
     const int next = side_ + 1;
     if (next >= nside()) throw std::runtime_error("glimmer: hop past the last side (" + std::to_string(nside()) + ")");
-    if (getenv("G9_GL_SYNC")) fprintf(stderr, "g9dbg: hop %d -> %d bytes %zu\n", side_, next, bytes);
-    if (getenv("G9_GL_HOPWAIT")) {   // the cross-card stream waits (Qwen35::hop's form)
-        G9_CK(hipStreamWaitEvent(st_, ev_in_[side_ ? side_ : nside() - 1], 0));
-        G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipEventRecord(ev_out_[side_], st_));
-        go_side(next);
-        G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
-    } else {   // the host orders the two copies
-        G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
-        if (getenv("G9_GL_SYNC")) fprintf(stderr, "g9dbg:  hop in-sync ok\n");
-        G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
-        G9_CK(hipEventRecord(ev_out_[side_], st_));
-        G9_CK(hipEventSynchronize(ev_out_[side_]));
-        if (getenv("G9_GL_SYNC")) fprintf(stderr, "g9dbg:  hop d2h ok\n");
-        go_side(next);
-    }
+    G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
+    G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipEventRecord(ev_out_[side_], st_));
+    G9_CK(hipEventSynchronize(ev_out_[side_]));
+    go_side(next);
     if (b.n < bytes) throw std::runtime_error("glimmer: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
-    if (getenv("G9_GL_SYNC")) { G9_CK(hipStreamSynchronize(st_)); fprintf(stderr, "g9dbg:  hop h2d ok\n"); }
     G9_CK(hipEventRecord(ev_in_[side_], st_));
 }
 
@@ -2310,7 +2289,6 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     swa_ring(p0, nt);
     const bool gr = graph_begin(nt, lm, host, gemm, w4y_direct);   // its kernels take their positions and counts from g_gl_step
     upload_rows(rows, nt);
-    if (getenv("G9_GL_SYNC")) { G9_CK(hipStreamSynchronize(st_)); fprintf(stderr, "g9dbg: upload_rows ok, side %d\n", side_); }
     // x = rms(embd) (no weight); xn = rms(x) * attn_norm of layer 0
     if (pf_f16) {
         launch_mix<0, false, true, false>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
@@ -2328,20 +2306,8 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     else
         launch_mix<0, false, false, true>(nt, c.n_embd, t_.as<float>(), nullptr, nullptr, c.eps, xres_[cur_].as<float>(),
             V(0, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, w4y_direct ? w4y_.as<uint32_t>() : nullptr);
-    static const int gl_dbg = getenv("G9_GL_SYNC") ? atoi(getenv("G9_GL_SYNC")) : 0;   // 1: after every layer, 2: only at the hops
     auto layers = [&] {
         for (int il = 0; il < c.n_layer; ++il) {
-            if (gl_dbg == 1) { G9_CK(hipStreamSynchronize(st_)); fprintf(stderr, "g9dbg: il %d side %d\n", il, side_); }
-            if ((gl_dbg == 2 || gl_dbg == 3) && !cuts_.empty() && il == cuts_[side_]) { sync_sides(); fprintf(stderr, "g9dbg: pre-hop barrier il %d side %d\n", il, side_); }
-            if ((gl_dbg == 5 || gl_dbg == 6) && !cuts_.empty() && il == cuts_[side_]) {
-                if (gl_dbg == 5) { G9_CK(hipStreamSynchronize(st_)); fprintf(stderr, "g9dbg: pre-hop sender sync il %d side %d\n", il, side_); }
-                else {   // the home side only
-                    DevScope dsd(sdev_[home_side()]);
-                    hipStream_t hs = side_ == home_side() ? st_ : sides_[home_side()].st;
-                    if (hs) G9_CK(hipStreamSynchronize(hs));
-                    fprintf(stderr, "g9dbg: pre-hop home sync il %d side %d\n", il, side_);
-                }
-            }
             if (!cuts_.empty() && il == cuts_[side_]) {   // a cut: the residual (and the taps) to the next side's card
                 hop_taps(nt);
                 hop(xres_[cur_], (size_t) nt * c.n_embd * 4);
@@ -2358,10 +2324,7 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
                     launch_mix<0, false, false, true>(nt, c.n_embd, xres_[cur_].as<float>(), nullptr, nullptr, c.eps, t_.as<float>(),
                         V(il, "attn_norm.weight"), c.eps, xn_.p, (gl_q8_1 *) q8_.p, st_, w4y_direct ? w4y_.as<uint32_t>() : nullptr);
             }
-            if (gl_dbg == 1) { G9_CK(hipStreamSynchronize(st_)); fprintf(stderr, "g9dbg: il %d cut-norm ok, side %d\n", il, side_); }
-            if (gl_dbg == 2 || gl_dbg == 4) { sync_sides(); fprintf(stderr, "g9dbg: post-hop barrier il %d side %d\n", il, side_); }
             layer(il, nt, p0, gemm, pf_f16, w4y_direct);
-            if (gl_dbg == 1) { G9_CK(hipStreamSynchronize(st_)); fprintf(stderr, "g9dbg: il %d done side %d\n", il, side_); }
         }
     };
     auto taps = [&] {

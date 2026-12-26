@@ -81,10 +81,14 @@ lm head on card a), and the layer split and the hybrid work on it the same way a
 - The hop orders its two copies from the host (`hipEventSynchronize`), not with a cross-card `hipStreamWaitEvent`: that
   puts a barrier packet in the waiting card's queue which its command processor keeps polling until the other card's
   event completes, and on this driver such a queue stops for good - preemption fails and the card is reset
-  (`amdgpu: qcm fence wait loop timeout expired`, `unsuccessful queues preemption`, `device lost from bus`). An 8192-token
-  prefill on the four-pair hybrid wedged within a chunk or two whenever an all-reduce ran; it did not with no
-  all-reduce in the pass, nor with the streams drained at every side (`G9_GL_SYNC=2`). A device-side flag wait in the
-  hop (`k_gl_hop_wait`) wedges the same way, so the host has to be the one that orders the copies.
+  (`amdgpu: qcm fence wait loop timeout expired`, `unsuccessful queues preemption`, `device lost from bus`). The taps hop
+  (`hop_taps`) is host-ordered the same way.
+- A pass drains the home side's stream before it starts: the previous pass ended on the home card (its last layers, the
+  head, the argmax) and nothing syncs between passes, so the next pass's layer 0 ran on another card while that tail was
+  still in flight. Long prefills on four sides hung at the first cut without it (`G9_SPLIT="0,1;2,3;4,5;6,7:13,26,39"`,
+  chunks of 1024 plus a partial tail); with a sync after every kernel they passed, as did a two-card tensor split at any
+  chunk size (there the tail and the next chunk share one stream).
+- On Muse Glimmer a side is a tensor-split pair (`d0,d1;e0,e1:K0,...`): a side of one card is refused.
 - DFlash-2 works under a layer split and a hybrid. Its five taps are the target's residual rows entering layers 2, 14,
   26, 38 and 50, which on a 4-side hybrid live on four different cards: each side fills the slots of the tap layers it
   owns and hands them on at the cut through the same pinned hop the residual takes (`hop_taps`), so the home card ends
