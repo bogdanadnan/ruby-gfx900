@@ -23,6 +23,8 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -407,6 +409,15 @@ private:
     DevBuf cand_peer_, cval_peer_;           // rank 0: receives rank 1's top-TOP candidates (P * TOP)
     DevBuf gate_;
     float * erow_h_ = nullptr;               // pinned: the anchor's embedding row
+    // G9_GL_MARK: the ingest's progress as a mapped host int (a 1-thread kernel after each stage), a watchdog thread
+    int * mark_h_ = nullptr, * mark_d_ = nullptr;
+    bool mark_tried_ = false;
+    int mark_n_ = 0, mark_p0_ = 0;
+    const char * volatile at_ = nullptr;
+    std::atomic<bool> mark_stop_{false};
+    std::thread mark_th_;
+    void mark(int id, int n = 0, int p0 = 0);
+    void mark_watch();
     dfl2::LatticeRow * lat_h_ = nullptr;     // pinned: the lattice of the last draft
     int last_anchor_ = -1, pending_ = 0;
 };

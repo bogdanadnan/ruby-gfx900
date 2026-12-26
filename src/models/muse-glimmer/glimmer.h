@@ -40,8 +40,10 @@
 //   G9_GL_GEMM_OWNQ (1)       the prefill GEMM's dequantising stream on a hardware queue of its own (overlaps rocBLAS).
 //   G9_RS_P2P (2)             tensor split all-reduce buffers in the reading card's VRAM, written over P2P (tsplit.inc).
 #pragma once
+#include <atomic>
 #include <functional>
 #include <memory>
+#include <thread>
 #include <string>
 #include <vector>
 #include "ckpt.h"
@@ -187,6 +189,7 @@ private:
     Glimmer(const GGUFFile & f, const GlimmerConfig & c, const GlimmerOptions & o, const RankArg * peer_of);
     template <class F> auto ts_run(F f);
     bool ts_fan() const;
+    GlTsComm * home_comm() const;   // the home side's comm: the drafter's slots (comm_ moves with the side during a pass)
     void ts_sum(float * x, size_t n);
     void ts_sum_h(const void * x_in, float * out, size_t n);
 
@@ -307,6 +310,15 @@ private:
     DevBuf tapb_;
     int tap_n_ = 0, tap_p0_ = 0;
     bool tap_on_ = true, tap_both_ = false;
+    // G9_GL_MARK: a 1-thread kernel after each kernel group of a layer writes a mapped host int (no host sync, so the
+    // pass keeps its own timing); a watchdog thread prints the last step a stuck pass reached
+    int * mark_h_ = nullptr, * mark_d_ = nullptr;
+    int mark_nt_ = 0, mark_p0_ = 0;
+    const char * volatile at_ = nullptr;   // G9_GL_MARK: where the host thread is (printed by the stall watchdog)
+    std::atomic<bool> mark_stop_{false};
+    std::thread mark_th_;
+    void mark(int id, int nt, int p0);
+    void mark_watch();
     void topk_local(const float * src, int nrows, int K, int32_t * ids, float * vals);
     void argmax_local(int n, int32_t * ids, float * vals);
 };

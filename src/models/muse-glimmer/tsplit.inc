@@ -420,6 +420,7 @@ struct GlTsComm {
             int khz = 0;
             G9_CK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev[r]));
             limit[r] = (unsigned long long) (khz > 0 ? khz : 100000) * 1000ull * 30ull;   // 30 s
+            fprintf(stderr, "g9: glts dev %d: wall clock rate %d kHz, spin limit %llu ticks (30 s)\n", dev[r], khz, limit[r]);
         }
         p2p_init();
         G9_CK(hipSetDevice(prev));

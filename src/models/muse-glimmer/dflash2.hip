@@ -1227,6 +1227,8 @@ void DFlash2Drafter::pmark(int cat) {
 // ---------------------------------------------------------------------------------------------------------------------
 // the drafter
 
+__global__ void k_dfl_mark(int * p, int v) { *(volatile int *) p = v; __threadfence_system(); }
+
 // Q4_K slice mode for two-card tensor split: 1 = dim-1 rows (q/k/v/gate/up), 2 = dim-0 cols (output/down/fc)
 static int dfl_q4k_cut(const std::string & name) {
     if (name.find("attn_q.weight") != std::string::npos || name.find("attn_k.weight") != std::string::npos ||
@@ -1467,6 +1469,10 @@ DFlash2Drafter::DFlash2Drafter(const std::string & path, int64_t n_vocab, DFlash
 }
 
 DFlash2Drafter::~DFlash2Drafter() {
+    mark_stop_.store(true);
+    if (mark_th_.joinable()) mark_th_.join();
+    if (mark_h_) (void) hipHostFree(mark_h_);
+    mark_h_ = mark_d_ = nullptr;
     peer_.reset();
     gg_.reset();
     if (ev_r1_) { (void) hipSetDevice(dev_); (void) hipEventDestroy(ev_r1_); }
@@ -1583,12 +1589,55 @@ void DFlash2Drafter::trim(DFlash2Ctx & c, int n_keep) {
     if (c.lo1 > c.hi1) c.lo1 = c.hi1;
 }
 
+static const char * const dfl_mark_stage[] = {"ingest start", "fc+norm", "kv", "store", "", "taps_q8", "fc mvq", "", "", "", "kv mvq done", "pre k_store"};
+
+void DFlash2Drafter::mark(int id, int n, int p0) {
+    if (!mark_tried_) {
+        mark_tried_ = true;
+        if (getenv("G9_GL_MARK") && !mark_th_.joinable()) {
+            const unsigned mf = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
+            (void) hipSetDevice(dev_);
+            if (hipHostMalloc((void **) &mark_h_, 64, mf) == hipSuccess) {
+                *mark_h_ = -1;
+                void * md = nullptr;
+                if (hipHostGetDevicePointer(&md, mark_h_, 0) == hipSuccess) mark_d_ = (int *) md;
+                mark_th_ = std::thread([this] { mark_watch(); });
+            }
+        }
+    }
+    if (!mark_d_) return;
+    if (n && !mark_n_) {
+        fprintf(stderr, "g9: dfladdr r%d c%d stream %p fo %p fx %p fk %p fv %p tap_copy %p\n", rank_, dev_,
+                (void *) st_, (void *) fo_.p, (void *) fx_.p, (void *) fk_.p, (void *) fv_.p, (void *) tap_copy_.p);
+    }
+    if (n) { mark_n_ = n; mark_p0_ = p0; }
+    k_dfl_mark<<<1, 1, 0, st_>>>(mark_d_, id);
+}
+
+void DFlash2Drafter::mark_watch() {
+    int last = -1, stuck = 0;
+    auto t = std::chrono::steady_clock::now();
+    while (!mark_stop_.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const int v = *(volatile int *) mark_h_;
+        if (v != last) { last = v; t = std::chrono::steady_clock::now(); stuck = 0; continue; }
+        if (v < 0 || stuck) continue;
+        if (std::chrono::steady_clock::now() - t < std::chrono::seconds(10)) continue;
+        stuck = 1;
+        fprintf(stderr, "g9: dflmark r%d c%d STUCK at id %d (%s) of a %d-row slice at p0 %d; host at %s\n", rank_, dev_, v,
+                (v >= 2000 && v < 2012 && dfl_mark_stage[v - 2000][0]) ? dfl_mark_stage[v - 2000] : "slice/other",
+                mark_n_, mark_p0_, at_ ? at_ : "(none)");
+        fflush(stderr);
+    }
+}
+
 void DFlash2Drafter::ingest_rows(DevBuf & ring, const float * taps, int n, int pos0) {
     // fc + enc.output_norm, then each layer's K (k_norm + rope at the position) and V, into the ring
     float * fo = fo_.as<float>(), * fx = fx_.as<float>(), * fk = fk_.as<float>(), * fv = fv_.as<float>();
     const size_t kr = (size_t) ING * nkv_ * HD;
     if (prof_) { ++prof_->ingests; prof_->ing_rows += n; }
     pmark(-1);
+    mark(2000, n, pos0);
     const int fc_k = ts_ ? TW / 2 : TW;
     const int fc_off = (ts_ && rank_ == 1) ? TW / 2 : 0;
     if (gemm_ && n >= 16 && !pk_ && !w4_ && !ts_) {   // the GEMM dequantises each matrix to fp16 a call: only without the packed kernels
@@ -1613,7 +1662,9 @@ void DFlash2Drafter::ingest_rows(DevBuf & ring, const float * taps, int n, int p
                     taps, fc_off, fc_k, TW, (block_q8_1 *) fq_.p);
             else
                 quantize_q8_1(taps, fq_.p, TW, n, st_);
+            mark(2101, n, pos0);
             mvq("fc.weight", fq_.p, fc_k, fo, n);
+            mark(2102);
         }
         const bool fuse_ts = ts_ && (bool) tgt_.peer.ts_next_slot && n <= 64;
         if (fuse_ts) {
@@ -1632,6 +1683,8 @@ void DFlash2Drafter::ingest_rows(DevBuf & ring, const float * taps, int n, int p
                 k_norm_f4<1><<<n, RMBS, 0, st_>>>(fo, V("enc.output_norm.weight"), spec_.eps, nullptr, nullptr, (block_q8_1 *) fq_.p, nullptr, n, 0);
         }
         pmark(Prof::FC);
+        mark(2001);
+        mark(2104);
         // every layer's K and V read the same rows: two layers a launch on k_gl_w4 (k0 v0 k1 v1 | k2 v2 k3 v3 | k4 v4)
         for (int l = 0; l < NL; l += 2) {
             const int nl = std::min(2, NL - l);
@@ -1645,11 +1698,15 @@ void DFlash2Drafter::ingest_rows(DevBuf & ring, const float * taps, int n, int p
             else     mvq_n(nm, 2 * nl, fq_.p, E, out, n);
         }
     }
+    mark(2105);
     pmark(Prof::KV);
+    mark(2002);
     KNorms kn{};
     for (int l = 0; l < NL; ++l) kn.w[l] = V(B(l, "attn_k_norm.weight"));
+    mark(2106);
     k_store<<<dim3(NL * nkv_, n), 64, 0, st_>>>(fk, fv, kn, ring.as<__half>(), pos0, spec_.eps, rope_inv_.as<float>(), nkv_);
     pmark(Prof::ST);
+    mark(2003);
 }
 
 static int plan_bounds(int & lo, int & hi, int & n, int & pos0) {
@@ -1693,9 +1750,16 @@ void DFlash2Drafter::ingest_rank(int rank, DFlash2Ctx & c, const float * taps, i
     int & hi = rank_ == 0 ? c.hi : c.hi1;
     const size_t rbytes = (size_t) NL * nkv_ * 2 * CAP * HD * 2;
     if (ring.n < rbytes) { ring.alloc(rbytes); lo = hi = 0; }
+    at_ = "ingest_rank: plan";
     const int skip = plan_bounds(lo, hi, n, pos0);
     taps += (size_t) skip * TW;
-    for (int i = 0; i < n; i += ING) ingest_rows(ring, taps + (size_t) i * TW, std::min(ING, n - i), pos0 + i);
+    mark(2010, n, pos0);
+    for (int i = 0; i < n; i += ING) {
+        at_ = "ingest_rank: slice loop";
+        mark(2020 + i / ING, n, pos0);
+        ingest_rows(ring, taps + (size_t) i * TW, std::min(ING, n - i), pos0 + i);
+    }
+    at_ = "ingest_rank: done";
 }
 
 void DFlash2Drafter::ingest(DFlash2Ctx & c, const float * taps, int n, int pos0) {

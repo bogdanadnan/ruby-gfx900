@@ -19,6 +19,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -1135,6 +1136,8 @@ __global__ void __launch_bounds__(1024) k_gl_topk(const float * __restrict__ x, 
 }
 
 // a tap: nt rows of E floats into column block j of rows of nj blocks (hipMemcpy2DAsync's work, as a launch a graph can hold)
+__global__ void k_gl_mark(int * p, int v) { *(volatile int *) p = v; __threadfence_system(); }
+
 __global__ void __launch_bounds__(256) k_gl_tap(const float4 * __restrict__ x, float4 * __restrict__ d, int E4, int nj) {
     const int tk = blockIdx.y;
     for (int i = blockIdx.x * 256 + threadIdx.x; i < E4; i += gridDim.x * 256) d[(int64_t) tk * nj * E4 + i] = x[(int64_t) tk * E4 + i];
@@ -1456,6 +1459,28 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
         G9_CK(hipSetDevice(dev_));
         gr_on_ = false;   // the decode graphs record one side's pointers: no graph form on a layer split
     }
+    if (getenv("G9_GL_MARK")) {
+        const unsigned mf = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
+        G9_CK(hipHostMalloc((void **) &mark_h_, 64, mf));
+        *mark_h_ = -1;
+        void * md = nullptr;
+        G9_CK(hipHostGetDevicePointer(&md, mark_h_, 0));
+        mark_d_ = (int *) md;
+        mark_th_ = std::thread([this] { mark_watch(); });
+        fprintf(stderr, "g9: gladdr r%d c%d xfer %p (%zu B) pin %p tapb %p mark_d %p\n", rank_, dev_, (void *) xfer_,
+                (size_t) T_ * E * 4, (void *) pin_, (void *) tapb_.p, (void *) mark_d_);
+        if (comms_all_) for (size_t si = 0; si < comms_all_->size(); ++si) {
+            const GlTsComm * cc = comms_all_->at(si).get();
+            fprintf(stderr, "g9: gladdr r%d c%d side %zu comm host: buf %p %p flags %p err %p | dev: dbuf %p %p %p %p dfl00 %p dfl01 %p dfl10 %p dfl11 %p derr %p %p | p2p %d %d\n",
+                    rank_, dev_, si, (void *) cc->buf[0], (void *) cc->buf[1], (void *) cc->flags, (void *) cc->err,
+                    (void *) cc->dbuf[0][0], (void *) cc->dbuf[0][1], (void *) cc->dbuf[1][0], (void *) cc->dbuf[1][1],
+                    (void *) cc->dfl[0][0], (void *) cc->dfl[0][1], (void *) cc->dfl[1][0], (void *) cc->dfl[1][1],
+                    (void *) cc->derr[0], (void *) cc->derr[1], (int) cc->p2p[0], (int) cc->p2p[1]);
+        }
+        if (!sides_.empty()) for (size_t si = 0; si < sides_.size(); ++si)
+            fprintf(stderr, "g9: gladdr r%d c%d side %zu stream %p\n", rank_, dev_, si, (void *) sides_[si].st);
+        fprintf(stderr, "g9: gladdr r%d c%d home stream %p\n", rank_, dev_, (void *) st_);
+    }
     G9_CK(hipStreamSynchronize(st_));
     if (ts_) {
         std::exception_ptr e = ts_->worker->wait();
@@ -1465,6 +1490,10 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
 }
 
 Glimmer::~Glimmer() {
+    mark_stop_.store(true);
+    if (mark_th_.joinable()) mark_th_.join();
+    if (mark_h_) (void) hipHostFree(mark_h_);
+    mark_h_ = mark_d_ = nullptr;
     if (!sides_.empty()) sync_sides();
     if (st_) (void) hipStreamSynchronize(st_);
     gg_.reset();   // the graphs, before what they point to
@@ -1574,17 +1603,76 @@ void Glimmer::sync_sides() {
 // So the host orders the two copies: it waits for the download, then starts the upload. The last hop's upload from
 // xfer_ (the hop before this one in program order: from side_ - 1, or the last side for side 0, whose own ev_in_ is never
 // recorded) must have read xfer_ before this download overwrites it.
+static bool gl_ltr() { static const bool v = getenv("G9_GL_LTRACE") != nullptr; return v; }
+
+static const char * const gl_mark_step[] = {"entry", "qkvg", "qk_h", "attn", "wo", "sum_attn", "ffn_up", "wfd", "sum_ffn"};
+
+void Glimmer::mark(int id, int nt, int p0) {
+    if (!mark_d_) return;
+    if (nt) { mark_nt_ = nt; mark_p0_ = p0; }
+    k_gl_mark<<<1, 1, 0, st_>>>(mark_d_, id);
+}
+
+void Glimmer::mark_watch() {
+    int last = -1, stuck = 0, rep = -1, tick = 0;
+    auto t = std::chrono::steady_clock::now();
+    while (!mark_stop_.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const int v = *(volatile int *) mark_h_;
+        if (++tick % 10 == 0 && v != rep) {   // every 2 s: where the pass is
+            rep = v;
+            fprintf(stderr, "g9: glprog r%d c%d mark %d at %s\n", rank_, dev_, v, at_ ? at_ : "(none)");
+            fflush(stderr);
+        }
+        if (v != last) { last = v; t = std::chrono::steady_clock::now(); stuck = 0; continue; }
+        if (v < 0 || stuck) {
+            if (stuck == 1 && std::chrono::steady_clock::now() - t > std::chrono::seconds(40)) {
+                fflush(stderr);
+                _exit(3);   // do not leave the box with a wedged process
+            }
+            continue;
+        }
+        if (std::chrono::steady_clock::now() - t < std::chrono::seconds(10)) continue;
+        stuck = 1;
+        fprintf(stderr, "g9: glmark r%d c%d host at: %s\n", rank_, dev_, at_ ? at_ : "(none)");
+        if (comms_all_) for (size_t si = 0; si < comms_all_->size(); ++si) {
+            const GlTsComm * cc = comms_all_->at(si).get();
+            fprintf(stderr, "g9: glmark r%d c%d side %zu all-reduce sequences: rank0 %u, rank1 %u%s\n", rank_, dev_, si,
+                    cc->seq[0], cc->seq[1], cc->seq[0] == cc->seq[1] ? "" : "  <-- DIVERGED");
+            fprintf(stderr, "g9: glmark r%d c%d side %zu all-reduce err word: %d (0 = no spin timed out)\n", rank_, dev_, si,
+                    cc->err ? *(volatile int *) cc->err : -1);
+        }
+        if (v >= 3000)
+            fprintf(stderr, "g9: glmark r%d c%d STUCK after hop_taps %s copy of slot %d (nt %d at p0 %d)\n", rank_, dev_,
+                    v >= 3100 ? "D2H" : "H2D", v % 100, mark_nt_, mark_p0_);
+        else if (v >= 1000)
+            fprintf(stderr, "g9: glmark r%d c%d STUCK at id %d (pass step %d, chunk of nt %d at p0 %d)\n", rank_, dev_, v, v - 1000,
+                    mark_nt_, mark_p0_);
+        else if (v >= 5000)
+            fprintf(stderr, "g9: glmark r%d c%d STUCK at id %d: decode layer %d group %d (nt %d at p0 %d)\n", rank_, dev_, v,
+                    (v - 5000) / 16, (v - 5000) & 15, mark_nt_, mark_p0_);
+        else
+            fprintf(stderr, "g9: glmark r%d c%d STUCK at id %d: layer %d step %s (chunk of nt %d at p0 %d)\n", rank_, dev_, v, v / 16,
+                    gl_mark_step[(v & 15) < 9 ? (v & 15) : 0], mark_nt_, mark_p0_);
+        fflush(stderr);
+    }
+}
+
 void Glimmer::hop(DevBuf & b, size_t bytes) {
     const int next = side_ + 1;
     if (next >= nside()) throw std::runtime_error("glimmer: hop past the last side (" + std::to_string(nside()) + ")");
+    at_ = "hop: ev_in sync";
     G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_out_[side_], st_));
+    at_ = "hop: ev_out sync (d2h)";
     G9_CK(hipEventSynchronize(ev_out_[side_]));
+    if (gl_ltr()) fprintf(stderr, "ltrace r%d c%d hop %d->%d bytes %zu d2h-ok\n", rank_, dev_, side_, next, bytes);
     go_side(next);
     if (b.n < bytes) throw std::runtime_error("glimmer: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_in_[side_], st_));
+    if (gl_ltr()) fprintf(stderr, "ltrace r%d c%d hop %d->%d bytes %zu h2d-queued\n", rank_, dev_, next - 1, next, bytes);
 }
 
 // the tap slots filled so far (the tap layers on the sides before the next one) ride to the next side through pinned host
@@ -1596,24 +1684,31 @@ void Glimmer::hop_taps(int nt) {
     if (next >= nside()) return;
     const size_t E = c_.n_embd, nj = taps_.size(), row = E * 4, pitch = nj * E * 4;
     const int from = side_;
+    if (gl_ltr()) fprintf(stderr, "ltrace r%d c%d hop_taps %d->%d nt %d nj %zu\n", rank_, dev_, from, next, nt, nj);
     bool any = false;
     for (size_t j = 0; j < nj; ++j) {
         if (side_of_layer(taps_[j]) >= next) continue;   // this side's and the later sides' slots are not filled yet
         const size_t off = j * row;
         if (any) {   // back on the source side: the last upload must have read xfer_ first
             go_side(from);
+            at_ = "hop_taps: upload sync";
             G9_CK(hipEventSynchronize(ev_tap_[next]));
         }
         any = true;
         G9_CK(hipMemcpy2DAsync(xfer_, row, (const uint8_t *) tapb_.p + off, pitch, row, (size_t) nt, hipMemcpyDeviceToHost, st_));
+        mark(3100 + (int) j, 0, 0);   // G9_GL_MARK: this D2H copy completed (on the source side's stream)
         G9_CK(hipEventRecord(ev_tap_[from], st_));
         go_side(next);
+        at_ = "hop_taps: d2h sync";
         G9_CK(hipEventSynchronize(ev_tap_[from]));
         G9_CK(hipMemcpy2DAsync((uint8_t *) tapb_.p + off, pitch, xfer_, row, row, (size_t) nt, hipMemcpyHostToDevice, st_));
+        mark(3000 + (int) j, 0, 0);   // G9_GL_MARK: this copy completed (a mark kernel after it, on the next side's stream)
         G9_CK(hipEventRecord(ev_tap_[next], st_));
+        if (gl_ltr()) fprintf(stderr, "ltrace r%d c%d hop_taps %d->%d slot %zu nt %d queued\n", rank_, dev_, from, next, j, nt);
     }
     if (any) {   // the residual's hop downloads into xfer_ next: wait for the last upload
         go_side(from);
+        at_ = "hop_taps: final upload sync";
         G9_CK(hipEventSynchronize(ev_tap_[next]));
     }
 }
@@ -1625,12 +1720,20 @@ void Glimmer::ts_sum_h(const void * x_in, float * out, size_t n) {
 int Glimmer::peer_device() const { return ts_ ? ts_->peer->dev_ : -1; }
 hipStream_t Glimmer::peer_stream() const { return ts_ ? ts_->peer->st_ : nullptr; }
 
+// the drafter lives on the home pair, and its rank-1 thread calls ts_sum_rank / ts_next_slot while the other
+// rank's thread is still inside the pass: comm_ is swapped by go_side() at every hop (it is a side's comm, not
+// the home pair's), so the drafter's slots must come from the home side's comm, never from comm_
+GlTsComm * Glimmer::home_comm() const {
+    return comms_all_ ? comms_all_->at(home_side()).get() : comm_;
+}
+
 void Glimmer::ts_sum_rank(int rank, float * x, size_t n, hipStream_t s) {
-    if (comm_) comm_->sum(rank, x, n, s);
+    if (GlTsComm * c = home_comm()) c->sum(rank, x, n, s);
 }
 
 GlTsSlot Glimmer::ts_next_slot(int rank) {
-    return comm_ ? comm_->next_slot(rank) : GlTsSlot{};
+    GlTsComm * c = home_comm();
+    return c ? c->next_slot(rank) : GlTsSlot{};
 }
 
 void Glimmer::ts_exec(const std::function<void()> & f0, const std::function<void()> & f1) {
@@ -1990,7 +2093,16 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
     // a layer split's cut: the next layer is another card's, so its attn_norm is a separate launch after the hop (pass()):
     // this layer's post_ffw norm runs as mix MODE 2 (v and xo only), the next layer's attn_norm as MODE 3 on its card
     const bool cut_after = !cuts_.empty() && !last && side_of_layer(il + 1) != side_of_layer(il);
+    static const bool ltr = gl_ltr();   // G9_GL_LTRACE: a host sync + print per kernel group of a layer
+    auto lstep = [&](int k, const char * w) {
+        mark(il * 16 + k, nt, p0);
+        if (!ltr) return;
+        G9_CK(hipStreamSynchronize(st_));
+        fprintf(stderr, "ltrace r%d c%d il %2d %-12s nt %d p0 %d side %d ring %d\n", rank_, dev_, il, w, nt, p0, side_, ring_);
+    };
+    auto dstep = [&](int k) { mark(5000 + il * 16 + k, nt, p0); };   // G9_GL_MARK: the decode path's kernel groups
     tap(il, nt);
+    lstep(0, "tap");
     const DevMat & Wq = M(il, "attn_q.weight"), & Wk = M(il, "attn_k.weight"), & Wv = M(il, "attn_v.weight"), & Wg = M(il, "attn_gate.weight");
     const DevMat & Wo = M(il, "attn_output.weight");
     const DevMat & Wfg = M(il, "ffn_gate.weight"), & Wfu = M(il, "ffn_up.weight"), & Wfd = M(il, "ffn_down.weight");
@@ -1999,12 +2111,16 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         // ---- fused fp16 prefill path: zero k_f2h4 / k_h2f4, zero wasted q8_, fp16 P2P all-reduce
         const DevMat * W4[4] = {&Wq, &Wk, &Wv, &Wg};
         gemm_->run_multi_h(W4, 4, xn_.p, fg_.p, nt);
+        lstep(1, "qkvg");
         const int64_t nq = (int64_t) Hq * HD, nk = (int64_t) Hkv * HD, ntot = 2 * nq + 2 * nk;
         k_gl_qk_h<<<nt, HD, 0, st_>>>(fg_.as<__half>(), ntot, V(il, "attn_q_norm.weight"),
             V(il, "attn_k_norm.weight"), q_.as<__half>(), kc_[il].as<__half>(), vc_[il].as<__half>(),
             inv_freq, nt, Hq, Hkv, c.eps, p0, swa ? ring_ : 0, W_, swa ? 1 : 0, c.attn_scale, kvrow_);
+        lstep(2, "qk_h");
         attn_pf_h(il, nt, p0, q_.p, fg_.p, ntot, nq + 2 * nk, ao_.p);
+        lstep(3, "attn");
         gemm_->run_h(Wo, ao_.p, fg_.p, nt);
+        lstep(4, "wo");
         if (comm_) {
             if (!comm_->sum_mix_h<1>(rank_, nt, E, xres_[cur_].as<float>(), fg_.as<__half>(), V(il, "post_attention_norm.weight"), c.post_eps,
                     xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, st_)) {
@@ -2016,10 +2132,12 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
             launch_mix<1, true, true, false>(nt, E, xres_[cur_].as<float>(), fg_.p, V(il, "post_attention_norm.weight"), c.post_eps,
                 xres_[cur_ ^ 1].as<float>(), V(il, "ffn_norm.weight"), c.eps, xn_.p, nullptr, st_);
         }
+        lstep(5, "sum_attn");
         cur_ ^= 1;
         // ---- FFN
         const DevMat * W2[2] = {&Wfg, &Wfu};
         gemm_->run_multi_h(W2, 2, xn_.p, fg_.p, nt);
+        lstep(6, "ffn_up");
         const bool fd_nt = (nt & 3) == 0 && (F & 3) == 0 && Gemm::wants_nt_h(E, F, nt);
         if (fd_nt) {
             k_gl_silu_mul_ht<<<dim3((unsigned) ((F + 63) / 64), (unsigned) ((nt + 63) / 64)), 256, 0, st_>>>(fg_.as<__half>(), fu_.as<__half>(), nt, F);
@@ -2031,6 +2149,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
                 k_gl_silu_mul_h<<<dim3((F + 255) / 256, nt), 256, 0, st_>>>(fg_.as<__half>(), fu_.as<__half>(), F);
             gemm_->run_h(Wfd, fu_.p, fg_.p, nt);
         }
+        lstep(7, "wfd");
         if (cut_after) {
             if (comm_) {
                 ts_sum_h(fg_.p, t_.as<float>(), (size_t) nt * E);
@@ -2065,6 +2184,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
                     xres_[cur_ ^ 1].as<float>(), wn_next, c.eps, xn_.p, nullptr, st_);
         }
         }
+        lstep(8, "sum_ffn");
         cur_ ^= 1;
         return;
     }
@@ -2094,11 +2214,14 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         mv(Wk, nullptr, q8_.p, k_.as<float>(), nt);
         mv(Wv, nullptr, q8_.p, v_.as<float>(), nt);
     }
+    dstep(0);
     k_gl_qk<<<dim3(Hq + Hkv, nt), HD, 0, st_>>>(q_.as<float>(), k_.as<float>(), v_.as<float>(), V(il, "attn_q_norm.weight"),
         V(il, "attn_k_norm.weight"), kc_[il].as<__half>(), vc_[il].as<__half>(), inv_freq, Hq, Hkv, c.eps, gd_p0(p0), swa ? gd_sb() : DInt(0), W_, swa ? 1 : 0, kvrow_);
+    dstep(1);
     const bool pf = nt > NMAX;
     if (pf) attn_pf(il, nt, p0);
     else attn_dec(il, nt, p0, w4y_direct);   // also writes w4y_ directly (or q8_ of ao_)
+    dstep(2);
     if (gemm) gemm_->run(Wo, ao_.as<float>(), (int64_t) Hq * HD, t_.as<float>(), E, nt);
     else if (w4y_direct) {
         const DevMat * w1 = &Wo;
@@ -2106,6 +2229,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
         const int64_t os1 = Wo.L.N;
         gl_w4_mv_y(&w1, 1, w4y_.as<uint32_t>(), &o1, &os1, nt, st_);
     } else mv(Wo, ao_.as<float>(), Wo.quant() ? q8_.p : nullptr, t_.as<float>(), nt);
+    dstep(3);
     {
         const bool w4f16 = gl_w4_use_f16();
         const bool fused = comm_ && (
@@ -2129,6 +2253,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
                     w4y_direct ? w4y_.as<uint32_t>() : nullptr);
         }
     }
+    dstep(4);
     cur_ ^= 1;
     // ---- FFN: down(silu(gate . xn) * (up . xn))
     static const bool glu_on = env_int("G9_NO_GLU", 0) == 0;
@@ -2185,6 +2310,7 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
             }
         }
     }
+    dstep(5);
     if (cut_after) {
         if (comm_) ts_sum(t_.as<float>(), (size_t) nt * E);
         launch_mix<2, false, false, false>(nt, E, xres_[cur_].as<float>(), t_.p, V(il, "post_ffw_norm.weight"), c.post_eps,
@@ -2213,12 +2339,14 @@ void Glimmer::layer(int il, int nt, int p0, bool gemm, bool pf_f16, bool w4y_dir
                     w4y_direct ? w4y_.as<uint32_t>() : nullptr);
         }
     }
+    dstep(6);
     cur_ ^= 1;
 }
 
 // the final norm's output is in xn_ / q8_ (or w4y_ when w4y_ready). lm 1: the last row's logits into row 0;
 // lm 2: every row's (host: also copied out). Returns the last row's device logits.
 const float * Glimmer::pass_head(int nt, int lm, float * host, bool w4y_ready) {
+    at_ = "pass_head";
     if ((rank_ != 0 && !lm_split_) || lm == 0) return logits_.as<float>();
     const int64_t V = v_loc_, Vfull = c0_.n_vocab, ys = c_.n_embd / QK8;
     const gl_q8_1 * q8 = (const gl_q8_1 *) q8_.p;
@@ -2278,7 +2406,9 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     // direct w4y packing: every producer writes k_gl_w4's records directly (skips q8_1 and all 208 k_gl_w4y launches/pass)
     // note: lm == 1 with nt > 1 (short prefill < pf_min_) only computes logits for row nt - 1, so keep q8_ on the last layer there
     const bool w4y_direct = !gemm && all_w4_ && w4min_ > 0 && nt >= w4min_ && nt <= GLW4_NT && !(lm == 1 && nt > 1);
+    at_ = "pass: begin";
     if (!cuts_.empty()) go_side(0);   // the pass starts at side 0 (between calls the home side is current)
+    mark(1000, 0, 0);   // G9_GL_MARK: the pass began
     if (gemm) gemm_->begin();
     swa_ring(p0, nt);
     const bool gr = graph_begin(nt, lm, host, gemm, w4y_direct);   // its kernels take their positions and counts from g_gl_step
@@ -2327,8 +2457,13 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
         taps();
         return lm == 1 ? logits_.as<float>() : logits_n(nt - 1);
     }
+    at_ = "pass: layers";
     layers();
+    mark(1001, 0, 0);
+    at_ = "pass: taps";
     taps();
+    mark(1002, 0, 0);
+    at_ = "pass: head";
     return pass_head(nt, lm, host, w4y_direct);
 }
 
@@ -2390,6 +2525,7 @@ const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int
             r = pin_;
         } else r = rows + (size_t) j0 * E;
         const bool lastc = j0 + nt == n;
+        at_ = "prefill_any: pass";
         lg = pass(r, nt, all_logits ? 2 : lastc ? 1 : 0, all_logits ? all_logits + (size_t) j0 * c0_.n_vocab : nullptr);
         n_past_ += nt;
     }
