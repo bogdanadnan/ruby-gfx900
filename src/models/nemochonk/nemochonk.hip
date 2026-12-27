@@ -12,7 +12,10 @@
 #include <cstring>
 #include <stdexcept>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <vector>
 
 #include "mv_fast.inc"      // upstream: self-contained (opens and closes namespace g9)
@@ -1652,7 +1655,7 @@ static bool nm_dbg_tag(const char * tag) {
     return false;
 }
 static int nm_dbg_at() { static const int v = getenv("G9_NM_DBG_POS") ? atoi(getenv("G9_NM_DBG_POS")) : 0; return v; }
-static int nm_dbg_cur = -1;   // the position of the pass running
+static thread_local int nm_dbg_cur = -1;   // the position of the pass running
 // a mutex a thread (a rank) of its own: a shared one would hold the other rank while this one's hipDeviceSynchronize waits
 // for a pair sum that only the other rank can deliver
 static std::mutex & nm_dbg_mu() { thread_local std::mutex m; return m; }
@@ -3880,7 +3883,7 @@ void Nemochonk::nm_idx_pf(int il, int P) {
     const int64_t E = E_;
     mv_pf(il, "indexer.attn_k.weight", pf.xa_.as<float>(), pf.aq8_.p, pf.idxkraw_.as<float>(), NM_ID, P, false);
     k_nm_idx_kln<false><<<P, 32, 0, LV().st_>>>(pf.idxkraw_.as<float>(), V(il, "indexer.k_norm.weight"), V(il, "indexer.k_norm.bias"),
-                                                S().idxk[il].as<__half>(), pf_pos0_, c_.ln_eps);
+                                                S().idxk[il].as<__half>(), pf.pos0, c_.ln_eps);
     k_nm_idx_qln<<<P, 256, 0, LV().st_>>>(pf.xa_.as<float>(), E, V(il, "indexer.q_norm.weight"), V(il, "indexer.q_norm.bias"),
                                          pf.idxqn_.as<float>(), E, (int) E, c_.ln_eps);
     quantize_q8_1(pf.idxqn_.as<float>(), pf.idxqn8_.p, E, P, LV().st_);
@@ -3906,7 +3909,7 @@ void Nemochonk::nm_idx_sel_pf(int il, int r0, int P) {
     const int hd = HD_, qbl = (int) (q8_bytes((int64_t) HQR_ * hd) / sizeof(nm_q8_1)), ldsel = ITK_ + 1;
     const int nq_all = P - r0;
     if (nq_all <= 0) return;
-    const int qbase0 = pf_pos0_ + r0;
+    const int qbase0 = pf.pos0 + r0;
     for (int q0 = 0; q0 < nq_all; q0 += pf.gq_) {   // the scores are gq_ queries x the keys they see: a group at a time
         const int nq = std::min(pf.gq_, nq_all - q0);
         const int qb = qbase0 + q0, nkb = qb + nq;   // the keys these queries can see: 0 .. nkb - 1
@@ -3939,17 +3942,17 @@ void Nemochonk::nm_idx_sel_pf(int il, int r0, int P) {
             G9_CK(hipStreamSynchronize(LV().st_));
             const int nq = std::min(nq_all, pf.gq_), nkb = qbase0 + nq;
             fprintf(stderr, "nm idx dbg: il %d r0 %d P %d nq_all %d gq %d qb %d nkb %d ldsc %d ITK %d pos0 %d P %d\n", il, r0, P, nq_all,
-                    pf.gq_, qbase0, nkb, nkb, ITK_, pf_pos0_, pf.P);
+                    pf.gq_, qbase0, nkb, nkb, ITK_, pf.pos0, pf.P);
             nm_dump("x", pf.xa_.p, (size_t) P * E_ * 4);
             nm_dump("kraw", pf.idxkraw_.p, (size_t) P * NM_ID * 4);
-            nm_dump("kq", S().idxk[il].p, (size_t) (pf_pos0_ + P) * NM_ID * 2);
+            nm_dump("kq", S().idxk[il].p, (size_t) (pf.pos0 + P) * NM_ID * 2);
             nm_dump("q", pf.idxq_.p, (size_t) P * NM_IH * NM_ID * 4);
             nm_dump("w", pf.idxw_.p, (size_t) P * NM_IH * 4);
             nm_dump("sc", pf.idxs_.p, (size_t) nq * nkb * 4);
             nm_dump("sel", pf.idxsel_.p, (size_t) nq_all * ldsel * 4);
             nm_dump("qk", pf.qk_.p, (size_t) P * HQR_ * HD_ * 4);
-            nm_dump("kvk", S().kvk[il].p, (size_t) (pf_pos0_ + P) * HD_ * 2);
-            nm_dump("kvv", S().kvv[il].p, (size_t) (pf_pos0_ + P) * HD_ * 2);
+            nm_dump("kvk", S().kvk[il].p, (size_t) (pf.pos0 + P) * HD_ * 2);
+            nm_dump("kvv", S().kvv[il].p, (size_t) (pf.pos0 + P) * HD_ * 2);
             nm_dump("ao", pf.ao_.p, (size_t) P * HQR_ * HD_ * 4);
             nm_dump("ao8", pf.ao8_.p, (size_t) P * qbl * sizeof(nm_q8_1));
         }
@@ -4460,13 +4463,17 @@ void Nemochonk::layer(int il) {
 // the pass's bases, read on the card by k_nm_step: the barrier counter of a slot, the all-reduce sequence of a pair
 // (a rank) and the exchange sequence block of a side (5 a layer: the fused MoE kernel's kinds 0..2, the mixer's 3). Both ranks
 // of a pair must run with the same exchange numbers, and the parent hands them out before the two enqueue threads
+// P1: one side's bases alone. The pipeline runs a side a thread, so neither the all-sides form nor the MTP calls (home
+// side only) may touch another side's counters while that side is enqueueing
+void Nemochonk::nm_seq_alloc_side(int s) {
+    for (int r = 0; r < NG_; ++r) bar_base_[slot_of(s, r)] = bar_next_[slot_of(s, r)];
+    NmComm * C = slots_[slot_of(s, 0)].comm;
+    if (C) C->seq_base[0] = C->seq[0], C->seq_base[1] = C->seq[1];
+    xbase_[s] = C ? C->xseq_next(5u * (unsigned) (c_.n_layer + 1)) : 0u;   // + the draft layer (N4)
+}
+
 void Nemochonk::nm_seq_alloc() {
-    for (int si = 0; si < (int) slots_.size(); ++si) bar_base_[si] = bar_next_[si];
-    for (auto & c : comms_) { c->seq_base[0] = c->seq[0]; c->seq_base[1] = c->seq[1]; }
-    for (int s = 0; s < nside_; ++s) {
-        NmComm * C = slots_[slot_of(s, 0)].comm;
-        xbase_[s] = C ? C->xseq_next(5u * (unsigned) (c_.n_layer + 1)) : 0u;   // + the draft layer (N4)
-    }
+    for (int s = 0; s < nside_; ++s) nm_seq_alloc_side(s);
 }
 
 void Nemochonk::nm_step_write(int s, int r) {
@@ -4747,7 +4754,7 @@ const float * Nemochonk::mtp_step(int32_t token, int pos, int hsrc, bool head) {
     nm_nt_ = 1;   // the draft's layer is one column (the decode kernels' nt = 1 path)
     nm_dbg_cur = pos;
     mtp_dpos_ = pos;
-    nm_seq_alloc();
+    nm_seq_alloc_side(home_side());   // the draft runs on the home side's slots
     const bool tr = getenv("G9_NM_MTP_SYNC") != nullptr;   // debug: a sync a phase, the last one reached a rank
     mtp_ranks([&](int r) {
         const int si = slot_of(home_side(), r);
@@ -4873,7 +4880,7 @@ const float * Nemochonk::mtp(int hsrc, int hrow, const int32_t * toks, int n, in
     nm_nt_ = n;
     nm_dbg_cur = pos0;
     mtp_dpos_ = pos0;
-    nm_seq_alloc();
+    nm_seq_alloc_side(home_side());
     auto body = [&](int r) {
         const int si = slot_of(home_side(), r);
         nm_live(si);
@@ -5684,7 +5691,7 @@ bool Nemochonk::run_attn_pf(int il, int P) {
     // the rows whose query sees <= idx_topk keys take the dense kernels: all of them below the selection width
     // (G9_NM_PF_DENSE=1: every row dense -- an A/B of the selection against the dense attention past idx_topk)
     static const bool pf_dense = getenv("G9_NM_PF_DENSE") && atoi(getenv("G9_NM_PF_DENSE")) != 0;
-    const int nd = (idx_on_ && !pf_dense) ? std::max(0, std::min(P, ITK_ - pf_pos0_)) : P;
+    const int nd = (idx_on_ && !pf_dense) ? std::max(0, std::min(P, ITK_ - pf.pos0)) : P;
     nm_prof_mark(NM_PF_KVS, LV().st_);
     if (nm_attnp() && PF().gemm && pf_ng_ == 0) {   // a small chunk (the MTP verify) takes the kernel below: its GEMM
         // shapes (few rows, the key length rounded to its width) would each be a new rocBLAS shape to look up
@@ -5692,11 +5699,11 @@ bool Nemochonk::run_attn_pf(int il, int P) {
         // the earlier rows of the chunk), then the whole chunk as two rocBLAS GEMMs (scores, values) and a softmax. The
         // queries go at the chunk width and the key length rounds up to it (G1): one shape a key-length tile a card.
         k_nm_kv_store_p<false><<<dim3((hd + 255) / 256, P), 256, 0, LV().st_>>>(pf.kd_.as<float>(), pf.vd_.as<float>(), S().kvk[il].as<__half>(),
-                                                                        S().kvv[il].as<__half>(), hd, pf_pos0_, hd);
+                                                                        S().kvv[il].as<__half>(), hd, pf.pos0, hd);
         nm_prof_mark(NM_PF_ATTN, LV().st_);
         if (nd > 0) {
             const auto t0 = std::chrono::steady_clock::now();
-            PF().gemm->attn(pf.qk_.as<float>(), S().kvk[il].p, S().kvv[il].p, nullptr, pf.ao_.as<float>(), nd, pf_pos0_, HQR_, 1, hd,
+            PF().gemm->attn(pf.qk_.as<float>(), S().kvk[il].p, S().kvv[il].p, nullptr, pf.ao_.as<float>(), nd, pf.pos0, HQR_, 1, hd,
                             c_.attn_scale, ng);
             pf.pfa_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ++pf.pfa_n;
@@ -5707,12 +5714,12 @@ bool Nemochonk::run_attn_pf(int il, int P) {
         nm_prof_mark(NM_PF_Q8, LV().st_);
     } else if (nm_attnp()) {
         k_nm_kv_store_p<false><<<dim3((hd + 255) / 256, P), 256, 0, LV().st_>>>(pf.kd_.as<float>(), pf.vd_.as<float>(),
-                                                                        S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), hd, pf_pos0_, hd);
+                                                                        S().kvk[il].as<__half>(), S().kvv[il].as<__half>(), hd, pf.pos0, hd);
         nm_prof_mark(NM_PF_ATTN, LV().st_);
         if (nd > 0)
             k_nm_attn_p<false><<<dim3(HQR_, nd), hd, 0, LV().st_>>>(pf.qk_.as<float>(), (const __half *) S().kvk[il].as<__half>(),
                                                            (const __half *) S().kvv[il].as<__half>(), pf.ao_.as<float>(), (nm_q8_1 *) pf.ao8_.p, hd,
-                                                           c_.attn_scale, pf_pos0_, HQR_ * hd, HQR_ * hd, qbl);
+                                                           c_.attn_scale, pf.pos0, HQR_ * hd, HQR_ * hd, qbl);
         nm_prof_mark(NM_PF_IDX, LV().st_);
         if (P > nd) nm_idx_sel_pf(il, nd, P);
         nm_prof_mark(NM_PF_Q8, LV().st_);
@@ -5722,7 +5729,7 @@ bool Nemochonk::run_attn_pf(int il, int P) {
         nm_prof_mark(NM_PF_ATTN, LV().st_);
         for (int t = 0; t < nd; ++t) {   // the attention itself: its row (the position) and its causal keys, a token a launch
             NmStepD v{};
-            v.pos = pf_pos0_ + t;
+            v.pos = pf.pos0 + t;
             v.seq = seqb;
             k_nm_step<<<1, 1, 0, LV().st_>>>(v);
             k_nm_attn<<<HQR_, hd, 0, LV().st_>>>(pf.qk_.as<float>() + (size_t) t * HQR_ * hd, pf.kd_.as<float>() + (size_t) t * hd,
@@ -6051,11 +6058,39 @@ void Nemochonk::head_pf(int P, int r, float * all_out) {
     nm_prof_mark(NM_PF_HEAD, LV().st_);   // closing mark: the section's own time (nm_prof_pf_done)
 }
 
-void Nemochonk::prefill_rank(const int32_t * toks, const float * const * rows, int P, int pos0, int r, float * all_out) {
-    const auto tr0 = std::chrono::steady_clock::now();
-    set_live(slot_of(0, r));
-    {
-        NmPf & pf = PF();
+// P1: the prefill pipeline. G9_NM_PIPE=0: the serial path (prefill_rank: every side of a chunk, every chunk in turn).
+static bool nm_pf_pipe_on() { static const bool v = nm_env("G9_NM_PIPE", 1) != 0; return v; }
+// the handoff from side s - 1 to side s: the chunks the sender has put into its xfer, and those the receiver has copied
+// out of it (the sender may reuse the buffer after that)
+struct NmPfPipe {
+    std::mutex m;
+    std::condition_variable cv;
+    int produced = 0, acked = 0;
+    bool stop = false;
+};
+static thread_local const std::atomic<bool> * nm_pf_stop = nullptr;   // the pipeline's abort flag (a side or a rank failed)
+// G9_NM_PIPE_CHK: the handoff's data check. The sender hashes its xfer once the copy out of the card is done; the
+// receiver hashes the same buffer before copying it in. A mismatch means the handoff raced (a chunk's data in flight
+// while the buffer was reused), not a kernel bug
+static bool nm_pf_chk() { static const bool v = nm_env("G9_NM_PIPE_CHK", 0) != 0; return v; }
+static std::atomic<uint64_t> nm_pf_hsh[64];
+static uint64_t nm_pf_hash(const void * p, size_t nb) {
+    const uint32_t * w = (const uint32_t *) p;
+    const size_t n = nb / 4;
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i += 16) { h ^= w[i]; h *= 1099511628211ull; h ^= h >> 29; }
+    return h;
+}
+
+// one side's chunk body on this rank's card: the first side embeds the chunk, every side writes the step (the position
+// and the pair's sum base) and runs its layers. The bases are the caller's (the side's seq_base); the slot is (s, r).
+void Nemochonk::nm_pf_side(int s, int r, const int32_t * toks, const float * const * rows, int P, int pos0) {
+    const int si = slot_of(s, r);
+    set_live(si);
+    NmPf & pf = pf_[si];
+    pf.pos0 = pos0;
+    nm_dbg_cur = pos0;
+    if (s == 0) {   // the chunk's embeddings and the streams' init
         for (int i = 0; i < P; ++i) {
             if (rows && rows[i]) memcpy(pf.hrow + (size_t) i * E_, rows[i], (size_t) E_ * 4);   // an image row (the encoder's)
             else embed_row(f_, *emb_, toks[i], pf.hrow + (size_t) i * E_);
@@ -6064,8 +6099,87 @@ void Nemochonk::prefill_rank(const int32_t * toks, const float * const * rows, i
         G9_CK(hipMemcpyAsync(pf.emb.p, pf.hrow, (size_t) P * E_ * 4, hipMemcpyHostToDevice, LV().st_));
         k_nm_init_n<<<dim3((E_ + 255) / 256, P), 256, 0, LV().st_>>>(pf.emb.as<float>(), pf.streams_.as<float>(), E_);
     }
-    pf_pos0_ = pos0;
-    nm_dbg_cur = pos0;
+    if (pf.gemm) pf.gemm->begin();   // the chunk's matmuls: the last chunk's order (its dequant prefetch)
+    {
+        NmComm * C = S().comm;
+        NmStepD v{};
+        v.pos = pos0;
+        v.bar = (int) bar_base_[si];
+        v.seq = C ? (int) C->seq_base[r] : 0;
+        v.xseq = (int) xbase_[s];
+        k_nm_step<<<1, 1, 0, LV().st_>>>(v);   // the chunk's sums read the sequence base from the step
+    }
+    const int lo = s ? cuts_[s - 1] : 0, hi = s + 1 < nside_ ? cuts_[s] : c_.n_layer;
+    for (int il = lo; il < hi; ++il) {
+        if (nm_pf_stop && nm_pf_stop->load(std::memory_order_relaxed))
+            throw std::runtime_error("nemochonk: prefill: another side failed");
+        if (nm_pf_trace()) {   // G9_NM_PF_TRACE: a layer a sync, its time (diagnosis)
+            const auto tf = std::chrono::steady_clock::now();
+            layer_pf(il, P);
+            G9_CK(hipStreamSynchronize(LV().st_));
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
+            if (r == 0) fprintf(stderr, "nm pftrace: P %d side %d layer %d: %.1f ms\n", P, s, il, ms);
+            fflush(stderr);
+        } else {
+            layer_pf(il, P);
+        }
+    }
+}
+
+// P1: the hop in its two halves. The sender (a side, both ranks): its streams of the chunk to its own pinned xfer of
+// the side's slots. The receiver (the next side): the previous side's xfer into its slots, and the streams back.
+void Nemochonk::nm_pf_hop_send(int s, int P) {
+    const auto th0 = std::chrono::steady_clock::now();
+    const bool hh = nm_hop_f16();
+    const int64_t nst = (int64_t) P * 3 * E_;
+    const size_t nb = (size_t) nst * (hh ? 2 : 4);
+    const unsigned g1 = (unsigned) ((nst + 255) / 256);
+    for (int r = 0; r < NG_; ++r) {
+        const int si = slot_of(s, r);
+        set_live(si);
+        NmPf & pf = pf_[si];
+        nm_prof_mark(NM_PF_HOP, LV().st_);
+        if (hh) k_nm_cvt_f2h<<<g1, 256, 0, LV().st_>>>(pf.streams_.as<float>(), (__half *) pf.hstreams_.p, nst);
+        G9_CK(hipStreamSynchronize(LV().st_));
+        G9_CK(hipMemcpyAsync(pf.xfer, hh ? pf.hstreams_.p : pf.streams_.p, nb, hipMemcpyDeviceToHost, LV().st_));
+        G9_CK(hipStreamSynchronize(LV().st_));
+        if (nm_pf_chk()) nm_pf_hsh[si].store(nm_pf_hash(pf.xfer, nb), std::memory_order_relaxed);
+    }
+    pf_hop_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
+}
+
+void Nemochonk::nm_pf_hop_recv(int s, int P) {
+    const auto th0 = std::chrono::steady_clock::now();
+    const bool hh = nm_hop_f16();
+    const int64_t nst = (int64_t) P * 3 * E_;
+    const size_t nb = (size_t) nst * (hh ? 2 : 4);
+    const unsigned g1 = (unsigned) ((nst + 255) / 256);
+    for (int r = 0; r < NG_; ++r) {
+        const int si = slot_of(s, r), sp = slot_of(s - 1, r);
+        set_live(si);
+        NmPf & pf = pf_[si];
+        nm_prof_mark(NM_PF_HOP, LV().st_);
+        if (nm_pf_chk()) {
+            const uint64_t hs = nm_pf_hsh[sp].load(std::memory_order_relaxed), hr = nm_pf_hash(pf_[sp].xfer, nb);
+            if (hs != hr)
+                fprintf(stderr, "nm pipe: xfer hash mismatch side %d r %d P %d: sent %016llx read %016llx\n", s, r, P,
+                        (unsigned long long) hs, (unsigned long long) hr);
+        }
+        G9_CK(hipMemcpyAsync(hh ? pf.hstreams_.p : pf.streams_.p, pf_[sp].xfer, nb, hipMemcpyHostToDevice, LV().st_));
+        // this copy has read the sender's xfer when the event completes (the caller then lets the sender reuse it)
+        hipEvent_t ev = nullptr;
+        G9_CK(hipEventCreateWithFlags(&ev, hipEventDisableTiming));
+        G9_CK(hipEventRecord(ev, LV().st_));
+        G9_CK(hipEventSynchronize(ev));
+        G9_CK(hipEventDestroy(ev));
+        if (hh) k_nm_cvt_h2f<<<g1, 256, 0, LV().st_>>>((const __half *) pf.hstreams_.p, pf.streams_.as<float>(), nst);
+    }
+    pf_hop_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
+}
+
+// the serial path (G9_NM_PIPE=0): one rank, every side of the chunk, then the head (the two ranks on two threads)
+void Nemochonk::prefill_rank(const int32_t * toks, const float * const * rows, int P, int pos0, int r, float * all_out) {
+    const auto tr0 = std::chrono::steady_clock::now();
     for (int s = 0; s < nside_; ++s) {
         if (s > 0) {   // the hop: this rank's streams of the previous side's card to the host, then to this side's card
             const auto th0 = std::chrono::steady_clock::now();
@@ -6085,32 +6199,7 @@ void Nemochonk::prefill_rank(const int32_t * toks, const float * const * rows, i
             if (hh) k_nm_cvt_h2f<<<g1, 256, 0, LV().st_>>>((const __half *) PF().hstreams_.p, PF().streams_.as<float>(), nst);
             pf_hop_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
         }
-        set_live(slot_of(s, r));
-        if (PF().gemm) PF().gemm->begin();   // the chunk's matmuls: the last chunk's order (its dequant prefetch)
-        {
-            NmComm * C = S().comm;
-            NmStepD v{};
-            v.pos = pos0;
-            v.seq = C ? (int) C->seq_base[r] : 0;
-            k_nm_step<<<1, 1, 0, LV().st_>>>(v);   // the chunk's sums read the sequence base from the step
-        }
-        const int lo = s ? cuts_[s - 1] : 0, hi = s + 1 < nside_ ? cuts_[s] : c_.n_layer;
-        auto body = [&] {
-            for (int il = lo; il < hi; ++il) {
-                if (!nm_worker && werr_) throw std::runtime_error("nemochonk: prefill: the other rank failed");
-                if (nm_pf_trace()) {   // G9_NM_PF_TRACE: a layer a sync, its time (diagnosis)
-                    const auto tf = std::chrono::steady_clock::now();
-                    layer_pf(il, P);
-                    G9_CK(hipStreamSynchronize(LV().st_));
-                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
-                    if (r == 0) fprintf(stderr, "nm pftrace: P %d side %d layer %d: %.1f ms\n", P, s, il, ms);
-                    fflush(stderr);
-                } else {
-                    layer_pf(il, P);
-                }
-            }
-        };
-        body();
+        nm_pf_side(s, r, toks, rows, P, pos0);
     }
     set_live(slot_of(home_side(), r));
     head_pf(P, r, all_out);
@@ -6146,35 +6235,136 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
     pf_ng_ = n <= 8 ? 8 : 0;
     const auto tp1 = std::chrono::steady_clock::now();
     const int nch = (n + pm - 1) / pm;
-    for (int s = 0, ci = 0; s < n; ++ci) {
-        const int P = (n - s + nch - ci - 1) / (nch - ci);   // Qwen4's balanced chunks: no tiny tail
-        nm_seq_alloc();
-        float * out = all_logits ? all_logits + (size_t) s * c_.n_vocab : nullptr;
-        if (NG_ > 1) {
-            std::thread w;
-            werr_ = nullptr;
-            w = std::thread([this, toks, rows, s, P, out] {
-                nm_worker = true;
-                try { prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 1, out); } catch (...) { werr_ = std::current_exception(); }
-                nm_worker = false;
-            });
-            try {
-                prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 0, out);
-            } catch (...) {
-                w.join();
-                throw;
-            }
-            w.join();
-            if (werr_) { const std::exception_ptr e = werr_; werr_ = nullptr; std::rethrow_exception(e); }
-        } else {
-            prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 0, out);
-        }
-        pf_last_P_ = P;
-        bool img_chunk = false;   // the draft's rows pair a position's h with its token's embedding: an image row has neither
-        if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[s + i] != nullptr;
-        if (mtp_on_ && mtp_prime_on && !img_chunk) mtp_prime(toks + s, P, n_past_);   // the draft's rows for this chunk's positions
-        n_past_ += P;
+    std::vector<int> cpoff((size_t) nch), cpp((size_t) nch);
+    for (int i = 0, s = 0; i < nch; ++i) {
+        const int P = (n - s + nch - i - 1) / (nch - i);   // Qwen4's balanced chunks: no tiny tail
+        cpoff[(size_t) i] = s; cpp[(size_t) i] = P;
         s += P;
+    }
+    std::atomic<bool> stop{false};
+    if (nm_pf_pipe_on() && nside_ > 1) {
+        // P1: a thread a side (rank 0 on it, rank 1 on a helper a chunk, as the serial path). Side s works on chunk
+        // i + 1 while side s - 1 runs chunk i: a chunk has no cross-side dependency (a side's KV rows and GDP state are
+        // its own, in stream order). The wall is ~(nchunks + nsides - 1) x a side, not nchunks x nsides x a side.
+        std::vector<NmPfPipe> pipe((size_t) nside_);
+        std::mutex em;
+        std::exception_ptr err;
+        auto set_err = [&] {
+            {
+                std::lock_guard<std::mutex> lk(em);
+                if (!err) err = std::current_exception();
+            }
+            stop.store(true, std::memory_order_relaxed);
+            for (auto & c : pipe) { std::lock_guard<std::mutex> lk(c.m); c.stop = true; c.cv.notify_all(); }
+        };
+        auto stage = [&](int s) {
+            nm_pf_stop = &stop;
+            try {
+                for (int ci = 0; ci < nch; ++ci) {
+                    if (stop.load(std::memory_order_relaxed)) return;
+                    const int P = cpp[(size_t) ci], pos0 = cpoff[(size_t) ci];
+                    const int32_t * tk = toks + pos0;
+                    const float * const * rw = rows ? rows + pos0 : nullptr;
+                    float * out = all_logits ? all_logits + (size_t) pos0 * c_.n_vocab : nullptr;
+                    if (s > 0) {   // the previous side's streams of this chunk are in its xfer: copy them in
+                        NmPfPipe & ch = pipe[(size_t) s];
+                        {
+                            std::unique_lock<std::mutex> lk(ch.m);
+                            ch.cv.wait(lk, [&] { return ch.produced > ci || ch.stop; });
+                            if (ch.stop) return;
+                        }
+                        nm_pf_hop_recv(s, P);
+                        { std::lock_guard<std::mutex> lk(ch.m); ch.acked = ci + 1; ch.cv.notify_all(); }
+                    }
+                    nm_seq_alloc_side(s);   // the chunk's bases (both ranks of the side, before the enqueue threads)
+                    std::exception_ptr e1;
+                    std::thread h1;
+                    if (NG_ > 1) h1 = std::thread([&] {
+                        nm_pf_stop = &stop;
+                        nm_worker = true;
+                        try { nm_pf_side(s, 1, tk, rw, P, pos0); } catch (...) { e1 = std::current_exception(); stop.store(true, std::memory_order_relaxed); }
+                    });
+                    try {
+                        nm_pf_side(s, 0, tk, rw, P, pos0);
+                    } catch (...) {
+                        stop.store(true, std::memory_order_relaxed);
+                        if (h1.joinable()) h1.join();
+                        throw;
+                    }
+                    if (h1.joinable()) h1.join();
+                    if (e1) std::rethrow_exception(e1);
+                    if (stop.load(std::memory_order_relaxed)) return;
+                    if (s + 1 < nside_) {
+                        if (ci > 0) {   // the receiver's copy out of our xfer of chunk ci - 1 frees the buffer
+                            NmPfPipe & ch = pipe[(size_t) s + 1];
+                            std::unique_lock<std::mutex> lk(ch.m);
+                            ch.cv.wait(lk, [&] { return ch.acked >= ci || ch.stop; });
+                            if (ch.stop) return;
+                        }
+                        nm_pf_hop_send(s, P);
+                        NmPfPipe & ch = pipe[(size_t) s + 1];
+                        { std::lock_guard<std::mutex> lk(ch.m); ch.produced = ci + 1; ch.cv.notify_all(); }
+                    } else {   // the home side: the head (a rank a call), then the chunk's draft rows
+                        for (int r = 0; r < NG_; ++r) {
+                            set_live(slot_of(s, r));
+                            head_pf(P, r, out);
+                        }
+                        bool img_chunk = false;   // the draft's rows pair a position's h with its token's embedding: an image row has neither
+                        if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[pos0 + i] != nullptr;
+                        if (mtp_on_ && mtp_prime_on && !img_chunk) mtp_prime(tk, P, pos0);
+                    }
+                    nm_prof_pf_done(P);   // G9_NM_PROF: a side's sections of its chunk (its own thread's timeline)
+                }
+            } catch (...) { set_err(); }
+        };
+        std::vector<std::thread> th;
+        th.reserve((size_t) nside_);
+        for (int s = 0; s < nside_; ++s) th.emplace_back(stage, s);
+        for (auto & t : th) t.join();
+        nm_pf_stop = nullptr;
+        if (err) std::rethrow_exception(err);
+        pf_last_P_ = cpp[(size_t) nch - 1];
+        n_past_ += n;
+        set_live(slot_of(home_side(), 0));   // the caller's live slot: the home rank 0 (the serial path leaves it there)
+    } else {
+        for (int ci = 0; ci < nch; ++ci) {
+            const int P = cpp[(size_t) ci], s = cpoff[(size_t) ci];
+            nm_seq_alloc();
+            float * out = all_logits ? all_logits + (size_t) s * c_.n_vocab : nullptr;
+            if (NG_ > 1) {
+                std::thread w;
+                werr_ = nullptr;
+                nm_pf_stop = &stop;
+                w = std::thread([this, toks, rows, s, P, out, &stop] {
+                    nm_worker = true;
+                    nm_pf_stop = &stop;
+                    try { prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 1, out); }
+                    catch (...) { werr_ = std::current_exception(); stop.store(true, std::memory_order_relaxed); }
+                    nm_worker = false;
+                });
+                try {
+                    prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 0, out);
+                } catch (...) {
+                    stop.store(true, std::memory_order_relaxed);
+                    w.join();
+                    nm_pf_stop = nullptr;
+                    throw;
+                }
+                w.join();
+                nm_pf_stop = nullptr;
+                if (werr_) { const std::exception_ptr e = werr_; werr_ = nullptr; std::rethrow_exception(e); }
+            } else {
+                nm_pf_stop = &stop;
+                try { prefill_rank(toks + s, rows ? rows + s : nullptr, P, n_past_, 0, out); }
+                catch (...) { nm_pf_stop = nullptr; throw; }
+                nm_pf_stop = nullptr;
+            }
+            pf_last_P_ = P;
+            bool img_chunk = false;   // the draft's rows pair a position's h with its token's embedding: an image row has neither
+            if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[s + i] != nullptr;
+            if (mtp_on_ && mtp_prime_on && !img_chunk) mtp_prime(toks + s, P, n_past_);   // the draft's rows for this chunk's positions
+            n_past_ += P;
+        }
     }
     for (auto & c : comms_) c->check();
     if (stat) {

@@ -250,6 +250,8 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K 
 | `G9_NM_MTP_PRIME` | 1 | NemoChonk: `0` writes no draft rows for the prompt (the draft then attends only to the rows its own steps write; the replies are the same, the draft is only a suggestion). | A/B of the priming. | experimental |
 | `G9_NM_MTP_TRACE` | unset | NemoChonk: the draft step's pair sum counts and boot bar, the priming chunk. | Debug. | debug |
 | `G9_NM_MTP_SYNC`, `G9_NM_MTP_DUMP=dir` | unset | NemoChonk: a sync a draft phase; the draft's KV rows and the chunk's h rows on disk. | Debug. | debug |
+| `G9_NM_PIPE` | 1 | NemoChonk prefill: the cross-side chunk pipeline (a thread a side, side s + 1 on chunk i + 1 while side s runs chunk i). `0` = the serial side-after-side chain (the pre-P1 order: the A/B reference and the fallback for a rig that cannot hold the power). | A/B of P1; `0` when the rig cannot hold the power ceiling (see `docs/nemochonk-optimizations.md` P1). | default |
+| `G9_NM_PIPE_CHK` | 0 | NemoChonk prefill with `G9_NM_PIPE`: FNV hash of every hop's transfer, computed at the send and re-read at the receive; a mismatch prints `nm pipe: xfer hash mismatch side … r … P …`. | Debug of a suspected handoff race. | debug |
 
 ## Two GPUs
 

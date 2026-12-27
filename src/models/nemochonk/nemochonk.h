@@ -90,6 +90,7 @@ struct NmLive {
 // a slot's chunked-prefill scratch: P tokens of activations, row-major [P][n] (a token a row)
 struct NmPf {
     int P = 0;
+    int pos0 = 0;                                 // the chunk's first position (the attention's, the indexer's rows): P1, a slot a side
     DevBuf emb, streams_, xa_, xb_, out_, aq8_, bq8_, mid_, mid8_, mids_, mids8_, ou_, qk_, kd_, vd_, ao_, ao8_, gate_, qvec_, kvec_, vvec_, qkv_, galpha_,
         gbeta_, gg_, gdp_, gdp8_, lat_, lat8_, lat8r_, up10_, up10_8_, dn10_, glat_, moe_logits_, moe_ids_, moe_w_, logits_;
     DevBuf y16_;                                  // G15: the expert matvecs' y rows as fp16 (the MXFP4 fp16 dot)
@@ -215,6 +216,7 @@ private:
     bool nm_nt_possible(int base, int n) const;            // the nt pass's preconditions (fall back: one column a pass)
     int nm_ffn_sm(int nt) const;                           // k_nm_ffn's dynamic shared memory at nt columns
     void nm_seq_alloc();                     // the pass's bases: the barrier targets, the sequence numbers (both ranks)
+    void nm_seq_alloc_side(int s);           // the same for one side (the prefill pipeline: a side a thread)
     void nm_step_write(int s, int r);        // k_nm_step: the token's position and the pass's bases, on the card
     void nm_side_kernels(int s);             // a side's layers on this rank's card, and the head on the home side
     void nm_run_side(int s, int r);          // nm_side_kernels as a recorded graph (G14) when the shape has one
@@ -224,6 +226,10 @@ private:
     int nm_pchunk() const;
     void nm_pf_alloc(int si, int P);
     void prefill_rank(const int32_t * toks, const float * const * rows, int P, int pos0, int r, float * all_out);
+    // P1: the prefill pipeline (a thread a side, the chunks flowing side to side): a side's body, its hop's two halves
+    void nm_pf_side(int s, int r, const int32_t * toks, const float * const * rows, int P, int pos0);
+    void nm_pf_hop_send(int s, int P);       // side s's streams to its pinned xfer (both ranks)
+    void nm_pf_hop_recv(int s, int P);       // side s - 1's xfer into side s (both ranks)
     void layer_pf(int il, int P);
     bool run_attn_pf(int il, int P);
     bool run_gdp_pf(int il, int P);
@@ -298,7 +304,6 @@ private:
     hipEvent_t mtp_hrow_ev_[2] = {nullptr, nullptr};   // a rank's copy out of mtp_hrow_ is done
     float * lrows_ = nullptr;               // the MTP verify's pinned rows (NM_MTP_K x n_vocab)
     std::vector<NmPf> pf_;                  // the prefill chunk's scratch, a slot
-    int pf_pos0_ = 0;                       // the chunk's first position (the attention's rows)
     // the MTP draft head: its weights and scratch on the home side's cards, the draft's position while a step runs
     // (the attention kernels read it off the card's step), and the chunk's h rows for the prompt's draft rows
     std::vector<Weights> mtp_w_;
