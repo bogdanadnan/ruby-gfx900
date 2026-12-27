@@ -224,29 +224,37 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         int n = 0;
         long cycles = 0, drafted = 0, accepted = 0, c_lk = 0, c_dfl = 0, a_lk = 0, a_dfl = 0;
         double dfl_ms = 0, d_warm = 0;
+        GlDflCtl ctl;   // G9_GL_DFL_ADAPT: how many of DFlash-2's drafts to verify (dfl_ctl.h, upstream v0.17)
         if (lookup || dft) {   // greedy: pending token + drafts (lookup first, else DFlash-2) through forward_n; keep the agreed ones
             std::vector<int32_t> hist(toks.begin(), toks.end());
             int32_t pend = first_tok;
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t dd[dfl2::P];
+            float conf[dfl2::P];
+            ctl.begin();
             while (n < n_gen && !is_end(pend)) {
                 printf("%s", tx.piece(pend).c_str()); fflush(stdout); ++n;
                 hist.push_back(pend);
                 const int room = std::min({Glimmer::NMAX - 1, n_gen - n, m.n_ctx() - m.n_past() - 2});
                 in[0] = pend;
                 int nd = room > 0 && lookup ? glimmer_lookup(hist, in.data() + 1, room) : 0, src = nd > 0 ? 1 : 0;
+                double t_draft = 0;
                 if (nd == 0 && dft && room > 0 && dctx.hi == m.n_past()) {
                     const auto ta = clk::now();
-                    nd = std::min(room, dft->draft(dctx, pend, m.n_past(), dd));
-                    dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                    nd = dft->draft(dctx, pend, m.n_past(), dd, conf);
+                    t_draft = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                    dfl_ms += t_draft;
+                    nd = ctl.pick(conf, std::min(room, nd));   // the verify's width, by the confidences and its measured times
                     std::copy(dd, dd + nd, in.begin() + 1);
                     src = nd > 0 ? 2 : 0;
                 }
                 defer_tap = (dft != nullptr);
+                const auto tv = clk::now();
                 m.forward_n(in.data(), 1 + nd);
                 m.argmax_rows(1 + nd, ids.data());
                 int a = 0;
                 while (a < nd && ids[a] == in[1 + a]) ++a;   // drafts 0 .. a - 1 verified
+                if (src == 2) ctl.observe((float) t_draft, (float) std::chrono::duration<double, std::milli>(clk::now() - tv).count(), nd, a, conf);
                 m.commit(1 + a);
                 defer_tap = false;
                 if (dft) dft->ingest(dctx, m.tap_buffer(), 1 + a, m.tap_pos0());
@@ -289,6 +297,10 @@ static int run_glimmer(GGUFFile & f, const GlimmerConfig & gc, Text & tx, const 
         if (lookup || dft) fprintf(stderr, "spec: %ld passes, %ld drafts, %ld accepted (%.2f tokens a pass); lookup %ld passes %ld kept, "
                                    "DFlash-2 %ld passes %ld kept (%.2f ms a draft)\n", cycles, drafted, accepted, cycles ? (double) n / cycles : 0.0,
                                    c_lk, a_lk, c_dfl, a_dfl, c_dfl ? dfl_ms / c_dfl : 0.0);
+        if (c_dfl > 0 && ctl.on)
+            fprintf(stderr, "spec: DFlash-2 passes by drafts verified: 3: %ld, 5: %ld, 7: %ld, 11: %ld, 15: %ld; verify %.1f / %.1f / %.1f / %.1f / %.1f ms, "
+                            "draft %.1f ms, confidence x %.2f\n", ctl.picked[0], ctl.picked[1], ctl.picked[2], ctl.picked[3], ctl.picked[4],
+                    ctl.tv(0), ctl.tv(1), ctl.tv(2), ctl.tv(3), ctl.tv(4), ctl.td, ctl.cal);
     } catch (const std::exception & e) { fprintf(stderr, "g9-gen: %s\n", e.what()); return 1; }
     return 0;
 }

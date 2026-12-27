@@ -331,6 +331,7 @@ public:
             std::vector<float> kv(tkK > 1 ? (size_t) Glimmer::NMAX * tkK : 0);
             std::vector<int32_t> in(Glimmer::NMAX), ids(Glimmer::NMAX);
             int32_t d[Glimmer::NMAX], lkd[Glimmer::NMAX];
+            float conf[Glimmer::NMAX];   // DFlash-2's confidences (GlDflCtl)
             static const int lk_n = std::max(1, std::min(Glimmer::NMAX - 1, getenv("G9_GL_LOOKUP_N") ? atoi(getenv("G9_GL_LOOKUP_N")) : Glimmer::NMAX - 1));
             // the token row i of the last pass gives: full-logit fallback when tkK == 0
             auto draw = [&](int i) {
@@ -371,6 +372,7 @@ public:
             double dfl_ms = 0;
             bool warned = false;
             gate_.begin();
+            ctl_.begin();
             while (emit(pend)) {
                 const auto tc = clk::now();
                 // drafts after pend, which is not in the state yet (it is the next pass's first column)
@@ -390,11 +392,14 @@ public:
                         else { lk_c = c; std::copy(d, d + c, lkd); }   // DFlash-2 goes first; these if it drafts nothing
                     }
                 }
+                double t_draft = 0;
                 if (nd == 0 && spec >= 2 && dft_ && room > 0) {
                     if (dctx_.hi == m.n_past()) {
                         const auto ta = clk::now();
-                        nd = std::min(room, dft_->draft(dctx_, pend, m.n_past(), d));
-                        dfl_ms += std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                        nd = std::min(room, dft_->draft(dctx_, pend, m.n_past(), d, conf));
+                        t_draft = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
+                        dfl_ms += t_draft;
+                        nd = ctl_.pick(conf, nd);   // G9_GL_DFL_ADAPT: the verify's width, by the confidences and the times
                         src = nd > 0 ? 2 : 0;
                     } else if (!warned) {
                         warned = true;
@@ -406,6 +411,7 @@ public:
                 if (nd == 0) src = 0;
                 in[0] = pend;
                 for (int k = 0; k < nd; ++k) in[1 + k] = d[k];
+                const auto tv = clk::now();
                 if (nd == 0) {
                     defer_tap_ = false;
                     m.decode(pend);
@@ -440,6 +446,8 @@ public:
                         break;
                     }
                 }
+                if (src == 2)
+                    ctl_.observe((float) t_draft, (float) std::chrono::duration<double, std::milli>(clk::now() - tv).count(), nd, a, conf);
                 if (nd > 0) {
                     m.commit(1 + a);
                     defer_tap_ = false;
@@ -463,6 +471,11 @@ public:
                                 "plain %ld; %.2f tokens a pass; lookups left to DFlash-2: %ld short, %ld backing off, %ld by rate\n",
                         n_lk, acc_lk, dr_lk, n_dfl, acc_dfl, dr_dfl, n_dfl ? dfl_ms / n_dfl : 0.0, n_plain,
                         out.cycles ? (double) (out.cycles + out.accepted) / out.cycles : 0.0, gate_.n_short, gate_.n_cool, gate_.n_rate);
+            if (n_dfl > 0 && ctl_.on)
+                fprintf(stderr, "g9-server: Muse Glimmer DFlash-2 passes by drafts verified: 3: %ld, 5: %ld, 7: %ld, 11: %ld, 15: %ld; "
+                                "verify %.1f / %.1f / %.1f / %.1f / %.1f ms, draft %.1f ms, confidence x %.2f\n",
+                        ctl_.picked[0], ctl_.picked[1], ctl_.picked[2], ctl_.picked[3], ctl_.picked[4],
+                        ctl_.tv(0), ctl_.tv(1), ctl_.tv(2), ctl_.tv(3), ctl_.tv(4), ctl_.td, ctl_.cal);
         } catch (const ReadGone &) {   // the client left while its prompt was read: what was read is kept
             if (m.n_past() != (int) cur_.size()) { reset_state(); }
             out.finish = "cancelled";
@@ -601,6 +614,7 @@ private:
     std::vector<ImgKey> cur_imgs_;  // its image spans by identity
     LookupIndex ix_;                // cur_, for lookup drafts
     GlLookGate gate_;               // lookup vs DFlash-2
+    GlDflCtl ctl_;                  // G9_GL_DFL_ADAPT: how many of DFlash-2's drafts to verify
     std::vector<StateRegion> part_[2];   // a checkpoint's regions, by card
     size_t part_bytes_ = 0;              // ... of card 0
     DevBuf bounds_;                      // DFlash2Ctx::Bounds, as a region
