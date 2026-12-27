@@ -4119,13 +4119,6 @@ int main(int argc, char ** argv) {
             p.toks = tx.prompt_tokens(cp);
             if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, not_listed, p.toks);
         }
-        // G9_SRV_DUMP=FILE: the rendered prompt too (its text, as the model sees it)
-        if (const char * dp = getenv("G9_SRV_DUMP"); dp && *dp)
-            if (FILE * f = fopen(dp, "a")) {
-                fprintf(f, "%s\n", json{{"t", (long long) time(nullptr)}, {"prompt", cp.prompt.str()}, {"n_toks", (long long) p.toks.size()}, {"stop", g.stop}, {"keep", g.keep}}.dump(-1, ' ', false,
-                        json::error_handler_t::replace).c_str());
-                fclose(f);
-            }
         else {   // text tokens + image rows (encoded here, outside the engine thread)
             std::vector<VisionSeg> segs;
             const auto te = clk::now();
@@ -4156,6 +4149,15 @@ int main(int argc, char ** argv) {
             g.enc_hits = hits;
             fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (%s encoder), %zu prompt tokens, encode %.1f ms\n",
                     images.size(), images.size() == 1 ? "" : "s", hits, ems, vis->encoder_backend(), p.toks.size(), encode_ms);
+        }
+        // G9_SRV_DUMP=FILE: the rendered prompt too (its text, as the model sees it). After the if/else above: inside it
+        // the else would bind to this file's if and the image rows would never be built
+        if (const char * dp = getenv("G9_SRV_DUMP"); dp && *dp) {
+            if (FILE * f = fopen(dp, "a")) {
+                fprintf(f, "%s\n", json{{"t", (long long) time(nullptr)}, {"prompt", cp.prompt.str()}, {"n_toks", (long long) p.toks.size()}, {"stop", g.stop}, {"keep", g.keep}}.dump(-1, ' ', false,
+                        json::error_handler_t::replace).c_str());
+                fclose(f);
+            }
         }
         static const bool think_room = getenv("G9_THINK_ROOM") && atoi(getenv("G9_THINK_ROOM")) != 0;
         // 4B can spend the whole response on reasoning before its JSON grammar starts.
