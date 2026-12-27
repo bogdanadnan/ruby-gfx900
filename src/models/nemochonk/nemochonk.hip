@@ -6327,10 +6327,13 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
             try {
                 for (int ci = 0; ci < nch; ++ci) {
                     if (stop.load(std::memory_order_relaxed)) return;
-                    const int P = cpp[(size_t) ci], pos0 = cpoff[(size_t) ci];
-                    const int32_t * tk = toks + pos0;
-                    const float * const * rw = rows ? rows + pos0 : nullptr;
-                    float * out = all_logits ? all_logits + (size_t) pos0 * c_.n_vocab : nullptr;
+                    // P1 position: the chunk's offsets into this call are relative (cpoff), the positions the kernels
+                    // write are absolute (n_past_ + it): a feed() past the first (a checkpoint boundary, a restored
+                    // prefix, the tail after one) otherwise rewrote the KV rows of the prompt's start with its suffix
+                    const int P = cpp[(size_t) ci], coff = cpoff[(size_t) ci], pos0 = n_past_ + coff;
+                    const int32_t * tk = toks + coff;
+                    const float * const * rw = rows ? rows + coff : nullptr;
+                    float * out = all_logits ? all_logits + (size_t) coff * c_.n_vocab : nullptr;
                     if (s > 0) {   // the previous side's streams of this chunk are in its xfer: copy them in
                         NmPfPipe & ch = pipe[(size_t) s];
                         {
@@ -6390,7 +6393,7 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
                             head_pf(P, r, out);
                         }
                         bool img_chunk = false;   // the draft's rows pair a position's h with its token's embedding: an image row has neither
-                        if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[pos0 + i] != nullptr;
+                        if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[coff + i] != nullptr;
                         if (mtp_on_ && mtp_prime_on && !img_chunk) mtp_prime(tk, P, pos0);
                         grel();
                     }
