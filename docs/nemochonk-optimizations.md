@@ -231,6 +231,36 @@ Measured (5 boards `2,3;4,5;6,7;8,9;0,1:8,16,24,32`, DPM high, no power cap):
 Checks: `--check-pf` with the gate (multi-chunk prompt) PASS; the debug trace shows no
 same-group overlap (`G9_NM_PIPE_DBG=1` prints every take/drop).
 
+**The position bug (found 27 Dec, fixed `cd5ea68`).** The P1 branch passed each chunk's offset
+*into the call* (`cpoff`, 0-based) as the position to `nm_pf_side` and `mtp_prime`, where the
+serial branch passes `n_past_`. Every measurement above, `--check-pf` included, prefills from
+position 0 in one call (`g9-gen` does not checkpoint), so the two agreed there. Anything that
+prefills **twice** wrote its rows at the wrong positions:
+
+- the server's checkpoint split (`G9_CKPT_EVERY`, default 4096): `feed(0, 4096)` right, then
+  `feed(4096, 8192)` rewrote the prompt's positions 0..4095 with tokens 4096..8191, and so on -
+  the model answered from a prompt whose first half was other text (it "forgot" the tools, looped
+  `tool_search_tool`, rambled, or stopped inside its `[THINK]` block);
+- a restored prefix's tail, a resumed chat, an MTP verify chunk, an image span's rows.
+
+| request 29031 tokens (cold, seed 42, temp 0.1) | reply |
+|---|---|
+| before the fix | `tool_search_tool` loop, 446 tokens |
+| after the fix | `openBrowserPage {"url": "https://www.google.ro/"}`, 180 tokens |
+| after, one feed (`G9_CKPT_EVERY=0`) | `openBrowserPage {"url": "https://www.google.ro"}`, 126 tokens |
+
+The last row differs because the chunk boundaries do: a 4096 feed ends in a 4454-token feed
+(9 chunks), one 29031 feed splits into 57 chunks of 509. Same class as the fp16 GEMM against the
+matvec path - close, not bit-identical. What the fix restores is that a checkpoint split is no
+longer a different prompt: the 17-turn VS Code transcript replays with `openBrowserPage` from
+turn 8 on, where before every turn was a `tool_search_tool` loop.
+
+`G9_SRV_DUMP=FILE` (g9-server.cpp, `docs/env.md`) wrote the four requests and their replies out:
+that is how it was found (`[THINK]` cut at 665 tokens with `finish "stop"`).
+
+**Serial prefill is not a fallback on this rig**: it wedged the box at 20:00 on a cold 29k prompt
+(two ranks of one side at full tilt on a board). The pipeline with the gate is the release path.
+
 The server (`~/start-nemo-8888.sh`) runs the model on the first five boards
 (`2,3;4,5;6,7;8,9;0,1:8,16,24,32`) and the vision tower on the sixth (dies 10,11,
 root port 00:1d.0, `G9_VISION_DEV=10`): the BF16 projector is 3.2 GB and does not fit
