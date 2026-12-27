@@ -1571,17 +1571,28 @@ void Glimmer::go_side(int s) {
 // the rows of b (the residual) to the next side's b through pinned host memory; that side becomes current. The host
 // orders the copies: ev_in_ of the previous hop's upload, then this hop's download, then its upload. (A cross-card
 // hipStreamWaitEvent, one card's stream waiting on the other's event, wedges the waiting queue on this driver.)
+// G9_GL_PF_T=1: prefill time split (the hop's host-ordered copies, the head, the rest); measurement only
+double g_gl_hop_ms = 0, g_gl_hop_drain_ms = 0, g_gl_hop_copy_ms = 0, g_gl_head_ms = 0, g_gl_pass_ms = 0;
 void Glimmer::hop(DevBuf & b, size_t bytes) {
+    const auto ht0 = std::chrono::steady_clock::now();
     const int next = side_ + 1;
     if (next >= nside()) throw std::runtime_error("glimmer: hop past the last side (" + std::to_string(nside()) + ")");
     G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
+    const auto hd0 = std::chrono::steady_clock::now();
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_out_[side_], st_));
     G9_CK(hipEventSynchronize(ev_out_[side_]));
+    const auto hc0 = std::chrono::steady_clock::now();
     go_side(next);
     if (b.n < bytes) throw std::runtime_error("glimmer: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_in_[side_], st_));
+    const auto ht1 = std::chrono::steady_clock::now();
+    if (rank_ == 0) {   // rank 1 runs the same hops; one rank's numbers only
+        g_gl_hop_drain_ms += std::chrono::duration<double, std::milli>(hd0 - ht0).count();
+        g_gl_hop_copy_ms += std::chrono::duration<double, std::milli>(ht1 - hc0).count();
+        g_gl_hop_ms += std::chrono::duration<double, std::milli>(ht1 - ht0).count();
+    }
 }
 
 // the tap slots filled so far (the tap layers on the sides before the next one) ride to the next side as the residual
@@ -2402,10 +2413,20 @@ const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int
             r = pin_;
         } else r = rows + (size_t) j0 * E;
         const bool lastc = j0 + nt == n;
+        const bool tm = getenv("G9_GL_PF_T") != nullptr;
+        const auto tc0 = std::chrono::steady_clock::now();
         lg = pass(r, nt, all_logits ? 2 : lastc ? 1 : 0, all_logits ? all_logits + (size_t) j0 * c0_.n_vocab : nullptr);
+        if (tm && rank_ == 0) {
+            G9_CK(hipStreamSynchronize(st_));
+            g_gl_pass_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+        }
         n_past_ += nt;
     }
     last_n_ = 0;
+    if (getenv("G9_GL_PF_T") && rank_ == 0)
+        fprintf(stderr, "g9: glimmer prefill %d tokens (rank %d, card %d): pass wall %.0f ms, hop %.0f ms = drain %.0f + copy %.0f, %.0f tok/s\n", n,
+                rank_, dev_, g_gl_pass_ms, g_gl_hop_ms, g_gl_hop_drain_ms, g_gl_hop_copy_ms, n / (g_gl_pass_ms / 1e3));
+    if (rank_ == 0) g_gl_hop_ms = g_gl_hop_drain_ms = g_gl_hop_copy_ms = g_gl_head_ms = g_gl_pass_ms = 0;
     return lg;
 }
 
