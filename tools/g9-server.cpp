@@ -3284,6 +3284,13 @@ static GenOut gen_counted(GenEngine & eng, const std::vector<int32_t> & T, const
     struct In { In() { ++g_met.inflight; } ~In() { --g_met.inflight; } } in;
     try {
         GenOut o = eng.generate(T, r, on_text);
+        // G9_SRV_DUMP=FILE: the reply too (text and finish), one JSON object a line after its request's
+        if (const char * dp = getenv("G9_SRV_DUMP"); dp && *dp)
+            if (FILE * f = fopen(dp, "a")) {
+                fprintf(f, "%s\n", json{{"t", (long long) time(nullptr)}, {"reply", o.text}, {"finish", o.finish}, {"n_gen", o.n_gen}, {"stop_word", o.stop_word}}.dump(-1, ' ', false,
+                        json::error_handler_t::replace).c_str());
+                fclose(f);
+            }
         std::lock_guard<std::mutex> lk(g_met.mu);
         ++g_met.req_ok; g_met.n_prompt += o.n_prompt - o.n_reused; g_met.n_reused += o.n_reused; g_met.n_gen += o.n_gen;
         g_met.t_prompt += o.t_prompt; g_met.t_gen += o.t_gen;
@@ -4112,6 +4119,13 @@ int main(int argc, char ** argv) {
             p.toks = tx.prompt_tokens(cp);
             if (sys_checkpoint && !ink_chat) g.sys_end = sys_boundary(in, not_listed, p.toks);
         }
+        // G9_SRV_DUMP=FILE: the rendered prompt too (its text, as the model sees it)
+        if (const char * dp = getenv("G9_SRV_DUMP"); dp && *dp)
+            if (FILE * f = fopen(dp, "a")) {
+                fprintf(f, "%s\n", json{{"t", (long long) time(nullptr)}, {"prompt", cp.prompt.str()}, {"n_toks", (long long) p.toks.size()}, {"stop", g.stop}, {"keep", g.keep}}.dump(-1, ' ', false,
+                        json::error_handler_t::replace).c_str());
+                fclose(f);
+            }
         else {   // text tokens + image rows (encoded here, outside the engine thread)
             std::vector<VisionSeg> segs;
             const auto te = clk::now();
@@ -4185,6 +4199,13 @@ int main(int argc, char ** argv) {
     };
     auto parse_body = [](const httplib::Request & rq, json & body) -> std::string {   // "" or what is wrong
         try { body = json::parse(rq.body); } catch (const std::exception & e) { return std::string("bad json: ") + e.what(); }
+        // G9_SRV_DUMP=FILE: append every request's path and body (one JSON object a line), for debugging what a client sends
+        if (const char * dp = getenv("G9_SRV_DUMP"); dp && *dp)
+            if (FILE * f = fopen(dp, "a")) {
+                fprintf(f, "%s\n", json{{"t", (long long) time(nullptr)}, {"path", rq.path}, {"body", body}}.dump(-1, ' ', false,
+                        json::error_handler_t::replace).c_str());
+                fclose(f);
+            }
         return "";
     };
     // G9_CTX_400 (default 1): a prompt the context cannot hold is a 400 in each API's own words before anything is sent
