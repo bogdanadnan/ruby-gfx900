@@ -45,6 +45,14 @@ static bool glimmer_end(int32_t t) { return t == g9::glimmer::tok::kEot || t == 
 //     8 .. 64 offers go to DFlash-2 (doubling while the weak passes go on, reset by a good one); a reply starts afresh
 //   - past those, LookupCtl's rate test: both are timed (tokens a ms, the pass's draft + verify) by match length, the faster
 //     one goes, the other every 16th offer (kept for the process, as Qwen4's lookup vs MTP)
+// the most drafts GlDflCtl could pick for n (its choice with every confidence 1.0, which only a bigger confidence
+// could raise): the drafter's lm head and selector need no more rows than that (G9_DFL_COMPACT_HEAD, dflash2.h)
+static int gl_most_drafts(GlDflCtl & ctl, int n) {
+    float one[dfl2::P];
+    std::fill(one, one + dfl2::P, 1.0f);
+    return ctl.pick(one, std::min(n, dfl2::P));
+}
+
 struct GlLookGate {
     bool on = true;
     int min_len = 8, poor = 4, cool = 0, streak = 0;
@@ -396,7 +404,8 @@ public:
                 if (nd == 0 && spec >= 2 && dft_ && room > 0) {
                     if (dctx_.hi == m.n_past()) {
                         const auto ta = clk::now();
-                        nd = std::min(room, dft_->draft(dctx_, pend, m.n_past(), d, conf));
+                        dft_->draft_queue(dctx_, pend, m.n_past(), gl_most_drafts(ctl_, room));   // 8 rows when no more can be used
+                        nd = dft_->draft_finish(d, conf, std::min(room, dfl2::P));
                         t_draft = std::chrono::duration<double, std::milli>(clk::now() - ta).count();
                         dfl_ms += t_draft;
                         nd = ctl_.pick(conf, nd);   // G9_GL_DFL_ADAPT: the verify's width, by the confidences and the times

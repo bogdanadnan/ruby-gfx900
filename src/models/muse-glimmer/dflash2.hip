@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(RMBS) k_dfl_ts_conv1_h(const float * __restric
                                                          const float * __restrict__ dyn, const float * __restrict__ base,
                                                          float * __restrict__ x, const float * __restrict__ w, float eps,
                                                          float * __restrict__ xn, uint32_t * __restrict__ xnh,
-                                                         block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg) {
+                                                         block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg, int nhd) {
     const DflTsSlot sl = ts_slot(sa);
     __shared__ float sh[RMBS / 64];
     const int row = blockIdx.x, tid = threadIdx.x;
@@ -530,10 +530,10 @@ __global__ void __launch_bounds__(RMBS) k_dfl_ts_conv1_h(const float * __restric
                 xnhr[i4] = make_uint2(h0, h1);
             }
             if constexpr (OUT_MODE == 1) q8_f4(y, q, i4 >> 3, tid & 7);
-            else if constexpr (OUT_MODE == 2) {
-                if (row >= 1) glw4::store_f4(y, ylg, i4 >> 3, row - 1, T, P, tid & 7);
+            else if constexpr (OUT_MODE == 2) {   // nhd rows (G9_DFL_COMPACT_HEAD: 8), even stride as k_gl_w4 launches
+                if (row >= 1 && row <= nhd) glw4::store_f4(y, ylg, i4 >> 3, row - 1, (nhd + 1) & ~1, nhd, tid & 7);
             } else if constexpr (OUT_MODE == 3) {
-                if (row >= 1) glw4::store_f4_h(y, ylg, i4 >> 3, row - 1, T, P, tid & 7);
+                if (row >= 1 && row <= nhd) glw4::store_f4_h(y, ylg, i4 >> 3, row - 1, (nhd + 1) & ~1, nhd, tid & 7);
             }
         }
     }
@@ -619,7 +619,7 @@ __global__ void __launch_bounds__(RMBS) k_conv0_f4(const float * __restrict__ xn
 template <int OUT_MODE>
 __global__ void __launch_bounds__(RMBS) k_conv1_f4(const float * __restrict__ o, const float * __restrict__ dyn, const float * __restrict__ base,
                                                    float * __restrict__ x, const float * __restrict__ w, float eps, float * __restrict__ xn,
-                                                   uint32_t * __restrict__ xnh, block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg) {
+                                                   uint32_t * __restrict__ xnh, block_q8_1 * __restrict__ q, uint32_t * __restrict__ ylg, int nhd) {
     __shared__ float sh[RMBS / 64];
     const int row = blockIdx.x, tid = threadIdx.x;
     const float * d = dyn + (size_t) row * NPROJ + KC * NG;
@@ -669,10 +669,10 @@ __global__ void __launch_bounds__(RMBS) k_conv1_f4(const float * __restrict__ o,
                 xnhr[i4] = make_uint2(h0, h1);
             }
             if constexpr (OUT_MODE == 1) q8_f4(y, q, i4 >> 3, tid & 7);
-            else if constexpr (OUT_MODE == 2) {
-                if (row >= 1) glw4::store_f4(y, ylg, i4 >> 3, row - 1, T, P, tid & 7);
+            else if constexpr (OUT_MODE == 2) {   // nhd rows (G9_DFL_COMPACT_HEAD: 8), even stride as k_gl_w4 launches
+                if (row >= 1 && row <= nhd) glw4::store_f4(y, ylg, i4 >> 3, row - 1, (nhd + 1) & ~1, nhd, tid & 7);
             } else if constexpr (OUT_MODE == 3) {
-                if (row >= 1) glw4::store_f4_h(y, ylg, i4 >> 3, row - 1, T, P, tid & 7);
+                if (row >= 1 && row <= nhd) glw4::store_f4_h(y, ylg, i4 >> 3, row - 1, (nhd + 1) & ~1, nhd, tid & 7);
             }
         }
     }
@@ -1722,7 +1722,10 @@ void DFlash2Drafter::ingest(DFlash2Ctx & c, const float * taps, int n, int pos0)
     );
 }
 
-void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
+void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos, int n_want) {
+    static const bool compact = !(getenv("G9_DFL_COMPACT_HEAD") && atoi(getenv("G9_DFL_COMPACT_HEAD")) == 0);
+    // rows of the lm head and the selector: 8 or all 15 (k_gl_w4 launches of 8 and 16 columns; two graphs a context at most)
+    const int nh = compact && (n_want < 0 ? opt_.n_max : std::min(n_want, opt_.n_max)) <= 8 ? 8 : P;
     if (pending_) G9_CK(hipStreamSynchronize(st_));   // the pinned anchor row / lattice of an unfinished draft
     const size_t rbytes = (size_t) NL * nkv_ * 2 * CAP * HD * 2;
     if (c.ring.n < rbytes) { G9_CK(hipSetDevice(dev_)); c.ring.alloc(rbytes); c.lo = c.hi = 0; }
@@ -1810,11 +1813,11 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
             if (fuse_ts) {
                 dr.pmark(Prof::MM);
                 const TsA sl = slot();
-                k_dfl_ts_conv1_h<0><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, ca, x, dr.V(B(l, "ffn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr);
+                k_dfl_ts_conv1_h<0><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, ca, x, dr.V(B(l, "ffn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
             } else {
                 if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, o, (size_t) T * E, dr.st_);
                 dr.pmark(Prof::MM);
-                k_conv1_f4<0><<<T, RMBS, 0, dr.st_>>>(o, dyn, ca, x, dr.V(B(l, "ffn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr);
+                k_conv1_f4<0><<<T, RMBS, 0, dr.st_>>>(o, dyn, ca, x, dr.V(B(l, "ffn_norm.weight")), dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
             }
             dr.pmark(Prof::MISC);
             dr.smv(B(l, "ffn_conv_proj.weight"), xn, dyn, T, xnh);
@@ -1854,22 +1857,22 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
                 dr.pmark(Prof::MM);
                 const TsA sl = slot();
                 if (l + 1 < NL)
-                    k_dfl_ts_conv1_h<0><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, xnh, nullptr, nullptr);
+                    k_dfl_ts_conv1_h<0><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
                 else if (lm_y) {
-                    if (w4f16) k_dfl_ts_conv1_h<3><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg);
-                    else       k_dfl_ts_conv1_h<2><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg);
+                    if (w4f16) k_dfl_ts_conv1_h<3><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
+                    else       k_dfl_ts_conv1_h<2><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
                 } else
-                    k_dfl_ts_conv1_h<1><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, qa, nullptr);
+                    k_dfl_ts_conv1_h<1><<<T, RMBS, 0, dr.st_>>>(o, sl, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, qa, nullptr, nh);
             } else {
                 if (dr.ts_) dr.tgt_.peer.ts_sum(dr.rank_, o, (size_t) T * E, dr.st_);
                 dr.pmark(Prof::MM);
                 if (l + 1 < NL)
-                    k_conv1_f4<0><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, xnh, nullptr, nullptr);
+                    k_conv1_f4<0><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, xnh, nullptr, nullptr, nh);
                 else if (lm_y) {
-                    if (w4f16) k_conv1_f4<3><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg);
-                    else       k_conv1_f4<2><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg);
+                    if (w4f16) k_conv1_f4<3><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
+                    else       k_conv1_f4<2><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, nullptr, ylg, nh);
                 } else
-                    k_conv1_f4<1><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, qa, nullptr);
+                    k_conv1_f4<1><<<T, RMBS, 0, dr.st_>>>(o, dyn, cf, x, wn, dr.spec_.eps, xn, nullptr, qa, nullptr, nh);
             }
             dr.pmark(Prof::MISC);
         }
@@ -1878,20 +1881,21 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
             dr.smv("selector_hidden.weight", xn + E, dr.gate_.as<float>(), P);
             dr.pmark(Prof::SELH);
         }
-        if (lm_y)       dr.tgt_.peer.lm_head_local_y(dr.rank_, ylg, P, dr.logits_.as<float>(), nv, dr.st_);
-        else if (dr.ts_) dr.tgt_.peer.lm_head_local(dr.rank_, xn + E, qa + E / 32, P, dr.logits_.as<float>(), nv, dr.st_);
-        else             dr.tgt_.lm_head(xn + E, qa + E / 32, P, dr.logits_.as<float>(), nv, dr.st_);
+        if (lm_y)       dr.tgt_.peer.lm_head_local_y(dr.rank_, ylg, nh, dr.logits_.as<float>(), nv, dr.st_);
+        else if (dr.ts_) dr.tgt_.peer.lm_head_local(dr.rank_, xn + E, qa + E / 32, nh, dr.logits_.as<float>(), nv, dr.st_);
+        else             dr.tgt_.lm_head(xn + E, qa + E / 32, nh, dr.logits_.as<float>(), nv, dr.st_);
         dr.pmark(Prof::LMH);
         float * pv = dr.cval_.as<float>() + (size_t) P * TOP;
         int * pid = dr.cand_.as<int>() + (size_t) P * TOP;
-        k_topk1<<<dim3(NSEG, P), 256, 0, dr.st_>>>(dr.logits_.as<float>(), nv, (int) nv, (int) dr.v_off_, dr.lscale_, dr.cap_pre_, pv, pid);
-        k_topk2<<<P, NSEG * TOP, 0, dr.st_>>>(pv, pid, dr.cand_.as<int>(), dr.cval_.as<float>());
+        k_topk1<<<dim3(NSEG, nh), 256, 0, dr.st_>>>(dr.logits_.as<float>(), nv, (int) nv, (int) dr.v_off_, dr.lscale_, dr.cap_pre_, pv, pid);
+        k_topk2<<<nh, NSEG * TOP, 0, dr.st_>>>(pv, pid, dr.cand_.as<int>(), dr.cval_.as<float>());
         };
         if (!gr) body();
         else {   // plain the first time (buffers of a first use), plain and captured behind it the second, then replayed
             Graphs & G = *dr.gg_;
             uint64_t key = 1469598103934665603ull;
             for (const void * p : {ring.p, dr.w4y_.p, dr.logits_.p, (void *) dr.st_}) { key = (key ^ (uint64_t) (uintptr_t) p) * 1099511628211ull; key ^= key >> 29; }
+            key = (key ^ (uint64_t) nh) * 1099511628211ull; key ^= key >> 29;   // 8 and 15 rows: two graphs
             Graphs::Seg & S = G.segs[key];
             ++G.drafts;
             if (S.ready && !DGraphs::checking()) {
@@ -1912,8 +1916,8 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
             }
         }
         if (dr.rank_ == 1) {
-            G9_CK(hipMemcpyAsync(cand_peer_.p, dr.cand_.p, (size_t) P * TOP * 4, hipMemcpyDefault, dr.st_));
-            G9_CK(hipMemcpyAsync(cval_peer_.p, dr.cval_.p, (size_t) P * TOP * 4, hipMemcpyDefault, dr.st_));
+            G9_CK(hipMemcpyAsync(cand_peer_.p, dr.cand_.p, (size_t) nh * TOP * 4, hipMemcpyDefault, dr.st_));
+            G9_CK(hipMemcpyAsync(cval_peer_.p, dr.cval_.p, (size_t) nh * TOP * 4, hipMemcpyDefault, dr.st_));
             G9_CK(hipEventRecord(dr.ev_r1_, dr.st_));
         }
         dr.pmark(Prof::TOPK);
@@ -1923,14 +1927,15 @@ void DFlash2Drafter::draft_queue(DFlash2Ctx & c, int32_t id_last, int pos) {
         tgt_.peer.ts_exec([&] { run_body(*this, c.ring); }, [&] { run_body(*peer_, c.ring1); });
         G9_CK(hipSetDevice(dev_));
         G9_CK(hipStreamWaitEvent(st_, peer_->ev_r1_, 0));
-        k_topk_merge<<<P, 2 * TOP, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), cand_peer_.as<int>(), cval_peer_.as<float>());
+        k_topk_merge<<<nh, 2 * TOP, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), cand_peer_.as<int>(), cval_peer_.as<float>());
     } else {
         run_body(*this, c.ring);
     }
-    k_lattice<<<P, 256, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), gate_.as<float>(), sel_.as<uint8_t>(), sel_.as<uint8_t>() + sel_.n / 2, sel_tq1_,
+    k_lattice<<<nh, 256, 0, st_>>>(cand_.as<int>(), cval_.as<float>(), gate_.as<float>(), sel_.as<uint8_t>(), sel_.as<uint8_t>() + sel_.n / 2, sel_tq1_,
                                   id_last, cap_post_, lat_.as<LatticeRow>());
     pmark(Prof::LAT);
-    G9_CK(hipMemcpyAsync(lat_h_, lat_.p, (size_t) P * sizeof(LatticeRow), hipMemcpyDeviceToHost, st_));
+    G9_CK(hipMemcpyAsync(lat_h_, lat_.p, (size_t) nh * sizeof(LatticeRow), hipMemcpyDeviceToHost, st_));
+    n_head_ = nh;
     pmark(Prof::COPY);
     if (prof_) prof_->host_q += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_->tq).count();
     last_anchor_ = id_last;
@@ -1947,7 +1952,7 @@ int DFlash2Drafter::draft_finish(int32_t * out, float * conf, int n_max, float p
         prof_->resolve();
         if (prof_->drafts >= prof_->every) prof_->print();
     }
-    const int n = std::max(0, std::min(n_max < 0 ? opt_.n_max : n_max, P));
+    const int n = std::max(0, std::min(n_max < 0 ? opt_.n_max : n_max, n_head_));
     return walk(lat_h_, n, p_min < 0 ? opt_.p_min : p_min, out, conf);
 }
 
