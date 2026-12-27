@@ -388,6 +388,22 @@ the max), `G9_LOOKUP_WIDE_LEN` (24: the match a run needs to go past `G9_LOOKUP_
 7 columns verify through the nt path (`nm_ffn_sm(8)` = 22.6 KB, under the 32 KB guard), so
 no cycle falls back to one column a pass. `--mtp 0` still drafts the copies alone.
 
+Upstream's `NgramStack` (`src/core/ngram_pool.h`, `spec_ctl.h`'s `offer_stacked`, ported) now sits
+in its place: the same `LookupTrail` copy first, then two host-RAM n-gram tables (`NgramModPool`
+12-token keys; `NgramMapK4v` 8-token keys with a 2x dominance gate) learned from every reply this
+engine has written - so a reply that repeats text from an *earlier* conversation, which `cur_` no
+longer holds, is drafted too. New-conversation sequence (a `gcd()` Python function asked with a
+38- then two 42-token prompts, temp 0, `--mtp 1`):
+
+| run | `G9_NGRAM_STACK=0` | on | offers (context / n-gram) | text |
+|---|---|---|---|---|
+| 0 cold prompt (38 tok) | 99.5 tok/s | 96.6 | 19 / 0 | same |
+| 1 new conversation (42 tok, 0 reused) | 101.9 | **127.9** | 34 / 39 | same |
+| 2 same prompt (41 reused) | 102.9 | **139.5** | 49 / 91 | same |
+
++26 % and +36 %; the cold run is within noise (the tables are empty). The text is identical in
+both arms. Cost: 24 MiB host RAM, no VRAM, no kernel; `G9_NGRAM_STACK=0` allocates nothing.
+
 ---
 
 ## D. Priority (my order)

@@ -53,6 +53,7 @@
 #include "fit.h"
 #include "mtp_head.h"
 #include "spec_ctl.h"
+#include "ngram_pool.h"
 #include "dfl_ctl.h"
 #include "../src/models/qwen4-35b-a3b/dflash2.h"
 #include <hip/hip_runtime.h>
@@ -2739,6 +2740,7 @@ public:
             int np = 0;
             long cyc = 0, nacc = 0, lkn = 0, lkd = 0, lka = 0, mtn = 0, mtd = 0, mta = 0;
             bool run = false;   // the last cycle kept all of a copy's drafts
+            stack_.begin_reply(cur_, alt_.tok);   // this reply's copies, and the n-gram tables of what came before
             // y: the token the logits in logits_ (position n_past - 1) sampled, emitted, not yet fed
             int32_t y = sample_now();
             bool go = emit(y);
@@ -2746,6 +2748,7 @@ public:
                 if (!spec) {
                     m.decode(y);
                     cur_.push_back(y);
+                    stack_.observe_tokens(&y, 1);
                     fetch();
                     y = sample_now();
                     go = emit(y);
@@ -2760,6 +2763,7 @@ public:
                     m.decode(y);   // its pass rewrites xf_: the pending pairs are gone
                     np = 0;
                     cur_.push_back(y);
+                    stack_.observe_tokens(&y, 1);
                     fetch();
                     y = sample_now();
                     go = emit(y);
@@ -2779,7 +2783,7 @@ public:
                     const int nh = (int) cur_.size() + 1;
                     auto hh = [&](int i) { return i < nh - 1 ? cur_[(size_t) i] : y; };
                     int c = 0;
-                    const int len = trail_.offer(ix_, alt_, hh, nh, d, std::min(LKMAX, room), c);
+                    const int len = stack_.offer_stacked(ix_, alt_, hh, nh, d, std::min(LKMAX, room), c);
                     if (!run || len < LKWIDE) c = std::min(c, LKFIRST);
                     if (len > 0 && c > 0) {
                         bucket = LookupCtl::bucket(len);
@@ -2811,6 +2815,7 @@ public:
                     m.decode(y);
                     np = 0;
                     cur_.push_back(y);
+                    stack_.observe_tokens(&y, 1);
                     fetch();
                     y = sample_now();
                     go = emit(y);
@@ -2854,6 +2859,7 @@ public:
                 cur_.resize((size_t) n0);
                 cur_.push_back(y);
                 for (int k = 0; k < j; ++k) cur_.push_back(d[k]);
+                stack_.observe_tokens(cur_.data() + n0, j + 1);
                 for (int k = 0; k < j && go; ++k) go = emit(d[k]);
                 if (go) go = emit(bonus);
                 ++cyc; nacc += j;
@@ -2871,7 +2877,10 @@ public:
             }
             if (cyc) fprintf(stderr, "g9-server: nemochonk MTP: %ld cycles, %.2f drafts accepted a cycle, %d drafts offered\n", cyc,
                              (double) nacc / cyc, mtp_d_);
-            if (lkn + mtn) fprintf(stderr, "g9-server: nemochonk drafts: lookup %ld of %ld kept in %ld cycles, MTP %ld of %ld in %ld\n", lka, lkd, lkn, mta, mtd, mtn);
+            if (lkn + mtn)
+                fprintf(stderr, "g9-server: nemochonk drafts: lookup %ld of %ld kept in %ld cycles, MTP %ld of %ld in %ld"
+                                " (offers: context %ld, n-gram mod %ld, n-gram map %ld)\n", lka, lkd, lkn, mta, mtd, mtn,
+                        stack_.n_offer[NgramStack::TRAIL], stack_.n_offer[NgramStack::MOD], stack_.n_offer[NgramStack::MAP]);
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
         } catch (...) {
             m.reset();   // the state is unknown after an error: the next request starts over
@@ -2896,7 +2905,7 @@ private:
     int mtp_d_ = 0;              // the MTP depth (drafts a cycle); 0: off
     LookupIndex ix_;             // cur_'s tokens, the reply's own context (LookupCtl::find_ix reads it)
     LookupIndex alt_;            // the request's numbered lines without their numbers (lookup_strip)
-    LookupTrail trail_;          // the copy the reply is making, and what a break taught it
+    NgramStack stack_;           // the copy the reply is making, then the n-gram tables of what this engine has seen
     LookupCtl lkc_;              // lookup or head drafts, by measured rate, over all replies
     uint32_t timed_ = 0;         // the verify widths whose HIP graph is already captured (their first cycle is not timed)
     std::mutex mu_;
