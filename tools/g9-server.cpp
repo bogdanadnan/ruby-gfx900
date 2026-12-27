@@ -2490,6 +2490,13 @@ private:
 // indexer's top keys), then a token a step. The reply path is the Mistral v15 family (Text::mistral_chat /
 // Text::mistral_parse); the sampler reads topk_to_host's device top-K (K <= 64) or the row. No checkpoints: a request
 // starts from reset() and re-reads its prompt.
+// G9_LOOKUP (default on): NemoChonk drafts a copy of the context where one is on offer (spec_ctl.h's LookupTrail over the
+// reply's own tokens and the request's numbered lines without their numbers), and the MTP head's where there is no copy.
+// Both are verified by forward_n, so the text is the same.
+static bool nm_lk_on() {
+    static const bool v = !getenv("G9_LOOKUP") || atoi(getenv("G9_LOOKUP")) != 0;
+    return v;
+}
 // the draft layer's top-1 (the highest logit, the lower id on ties): one step from the trunk's h (hsrc 0) or the
 // draft's own (hsrc 1). The draft is only ever a suggestion: the verify decides
 // gap: the top-1's lead over the top-2 (the gap rule's measure of how sure the draft is)
@@ -2569,6 +2576,9 @@ public:
         GenOut out;
         const int N = (int) T.size(), V = m.n_vocab();
         out.n_prompt = N;
+        // the request's numbered lines without their numbers: the lookup's second index, as the Qwen slots' (Job::alt)
+        alt_.clear();
+        if (nm_lk_on()) alt_.extend(lookup_strip(*tx, T));
         const auto t0 = clk::now();
         for (auto & im : r.imgs) {   // image rows (InkEngine's rules): sequential spans inside the prompt, not its last token
             if (!im.seq || im.ny != 1 || !im.embd) throw std::runtime_error("internal: NemoChonk takes sequential image rows only");
@@ -2718,14 +2728,22 @@ public:
             // the gap rule (Qwen4's AdaptiveStop): draft on while the last draft's top-1 leads its top-2 by >= gap_th
             static const bool gap_on = getenv("G9_MTP_GAP") != nullptr;
             static const float gap_th = gap_on ? (float) atof(getenv("G9_MTP_GAP")) : 0.0f;
+            // the copies (spec_ctl.h): G9_LOOKUP_MAX (NM_MTP_K - 1) the most drafts a cycle offers, G9_LOOKUP_FIRST (3)
+            // the most a plain cycle does (a run, the last cycle keeping all of a copy's drafts, goes on to the max);
+            // G9_LOOKUP_WIDE_LEN (24): the match a run needs to go past G9_LOOKUP_FIRST
+            static const int LKMAX = getenv("G9_LOOKUP_MAX") ? std::max(1, std::min((int) NM_MTP_K - 1, atoi(getenv("G9_LOOKUP_MAX")))) : (int) NM_MTP_K - 1;
+            static const int LKFIRST = std::max(1, std::min(LKMAX, getenv("G9_LOOKUP_FIRST") ? atoi(getenv("G9_LOOKUP_FIRST")) : 3));
+            static const int LKWIDE = getenv("G9_LOOKUP_WIDE_LEN") ? atoi(getenv("G9_LOOKUP_WIDE_LEN")) : 24;
+            const bool spec = mtp || nm_lk_on();
             int32_t pt[NM_MTP_K + 1];
             int np = 0;
-            long cyc = 0, nacc = 0;
+            long cyc = 0, nacc = 0, lkn = 0, lkd = 0, lka = 0, mtn = 0, mtd = 0, mta = 0;
+            bool run = false;   // the last cycle kept all of a copy's drafts
             // y: the token the logits in logits_ (position n_past - 1) sampled, emitted, not yet fed
             int32_t y = sample_now();
             bool go = emit(y);
             while (go && out.n_gen < max_new) {
-                if (!mtp) {
+                if (!spec) {
                     m.decode(y);
                     cur_.push_back(y);
                     fetch();
@@ -2733,13 +2751,12 @@ public:
                     go = emit(y);
                     continue;
                 }
-                // ---- an MTP cycle: the draft layer K tokens from (the trunk's h at n0 - 1, y), then y and the drafts
-                // verified in one chunk. The drafts hold while the trunk's own pick at each row agrees with them; the
-                // first row that disagrees is the next token (the cycle's last one).
+                // ---- a cycle: the drafts (a copy of the context, else the draft layer's K tokens from the trunk's h at
+                // n0 - 1 and y), then y and the drafts verified in one chunk. The drafts hold while the trunk's own pick
+                // at each row agrees with them; the first row that disagrees is the next token (the cycle's last one).
                 const int n0 = (int) m.n_past();
-                int K = mtp_d_;
-                if (n0 + K + 2 >= n_ctx_) K = n_ctx_ - n0 - 3;
-                if (K < 1 || out.n_gen + 1 >= max_new) {
+                const int room = std::min(std::min((int) NM_MTP_K - 1, n_ctx_ - n0 - 3), max_new - out.n_gen - 1);
+                if (room < 1) {
                     m.decode(y);   // its pass rewrites xf_: the pending pairs are gone
                     np = 0;
                     cur_.push_back(y);
@@ -2751,27 +2768,55 @@ public:
                 const bool mtr = getenv("G9_MTP_TRACE") != nullptr;
                 const auto c0 = clk::now();
                 int32_t d[NM_MTP_K];
+                int K = 0;
                 int npd = 0;
-                double tr_p = 0, tr_s = 0;
+                double tr_p = 0, tr_s = 0, tr_l = 0;
                 float gap = 1e30f;   // the last draft's top-1 lead over its top-2 (the gap rule)
-                if (pairs_on && np > 0 && np <= NM_MTP_K) {
-                    // pair i = (the verify's h row i = h(n0 + i), pt[i] = the token at n0 + i + 1)
-                    const auto p0 = clk::now();
-                    m.mtp(-1, 0, pt, np, n0 + 1, true);
-                    npd = np;
-                    d[0] = nm_draft_top_now(m, y, &gap);
-                    tr_p = std::chrono::duration<double, std::milli>(clk::now() - p0).count();
-                } else d[0] = nm_draft_top(m, y, n0, 0, &gap);
-                const auto p1 = clk::now();
-                int Kd = 1;   // the drafts made (K unless the gap rule stopped the chain)
-                for (int k = 1; k < K; ++k) {
-                    if (gap_on && gap < gap_th) break;
-                    d[k] = nm_draft_top(m, d[k - 1], n0 + k, 1, &gap);
-                    Kd = k + 1;
+                int bucket = -1;     // LookupCtl's bucket of the match on offer (-1: none)
+                bool lk = false;     // this cycle's drafts are a copy's
+                if (nm_lk_on()) {
+                    ix_.sync(cur_);
+                    const int nh = (int) cur_.size() + 1;
+                    auto hh = [&](int i) { return i < nh - 1 ? cur_[(size_t) i] : y; };
+                    int c = 0;
+                    const int len = trail_.offer(ix_, alt_, hh, nh, d, std::min(LKMAX, room), c);
+                    if (!run || len < LKWIDE) c = std::min(c, LKFIRST);
+                    if (len > 0 && c > 0) {
+                        bucket = LookupCtl::bucket(len);
+                        if (lkc_.pick(bucket)) { K = c; lk = true; }
+                    }
+                    tr_l = std::chrono::duration<double, std::milli>(clk::now() - c0).count();
                 }
-                K = Kd;
+                if (!lk && mtp) {
+                    K = std::min(mtp_d_, room);
+                    if (pairs_on && np > 0 && np <= NM_MTP_K) {
+                        // pair i = (the verify's h row i = h(n0 + i), pt[i] = the token at n0 + i + 1)
+                        const auto p0 = clk::now();
+                        m.mtp(-1, 0, pt, np, n0 + 1, true);
+                        npd = np;
+                        d[0] = nm_draft_top_now(m, y, &gap);
+                        tr_p = std::chrono::duration<double, std::milli>(clk::now() - p0).count();
+                    } else d[0] = nm_draft_top(m, y, n0, 0, &gap);
+                    const auto p1 = clk::now();
+                    int Kd = 1;   // the drafts made (K unless the gap rule stopped the chain)
+                    for (int k = 1; k < K; ++k) {
+                        if (gap_on && gap < gap_th) break;
+                        d[k] = nm_draft_top(m, d[k - 1], n0 + k, 1, &gap);
+                        Kd = k + 1;
+                    }
+                    K = Kd;
+                    tr_s = std::chrono::duration<double, std::milli>(clk::now() - p1).count();
+                }
+                if (K < 1) {   // nothing to verify: the plain step
+                    m.decode(y);
+                    np = 0;
+                    cur_.push_back(y);
+                    fetch();
+                    y = sample_now();
+                    go = emit(y);
+                    continue;
+                }
                 const auto c1 = clk::now();
-                tr_s = std::chrono::duration<double, std::milli>(c1 - p1).count();
                 int32_t vt[NM_MTP_K + 1];
                 vt[0] = y;
                 for (int k = 0; k < K; ++k) vt[k + 1] = d[k];
@@ -2792,16 +2837,18 @@ public:
                 const auto c5 = clk::now();
                 // the accepted prefix: back to the snapshot, its j + 1 tokens' recurrent layers re-run
                 m.commit(j + 1);
-                m.mtp_h_from_xf(j);   // the accepted prefix's last h row is the next cycle's first draft input
-                if (pairs_on) {   // N4: the consumed pairs for the next cycle (the tokens at n0+1 .. n0+j+1)
-                    for (int k = 0; k < j; ++k) pt[k] = d[k];
-                    pt[j] = bonus;
-                    np = j + 1;
+                if (mtp) {
+                    m.mtp_h_from_xf(j);   // the accepted prefix's last h row is the next cycle's first draft input
+                    if (pairs_on) {   // N4: the consumed pairs for the next cycle (the tokens at n0+1 .. n0+j+1)
+                        for (int k = 0; k < j; ++k) pt[k] = d[k];
+                        pt[j] = bonus;
+                        np = j + 1;
+                    }
                 }
                 if (mtr) {
                     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d np %d j %d: draft %.1f (pairs %d %.1f, steps %.1f), verify+rows %.1f (enq %.1f),"
-                            " accept %.1f, commit %.1f ms\n", cyc, n0, K, np, j, ms(c0, c1), npd, tr_p, tr_s, ms(c2, c4), ms(c2, c3), ms(c4, c5),
+                    fprintf(stderr, "g9-server: MTP cycle %ld pos %d K %d np %d j %d: draft %.1f (lookup %d %.1f, pairs %d %.1f, steps %.1f), verify+rows %.1f (enq %.1f),"
+                            " accept %.1f, commit %.1f ms\n", cyc, n0, K, np, j, ms(c0, c1), (int) lk, tr_l, npd, tr_p, tr_s, ms(c2, c4), ms(c2, c3), ms(c4, c5),
                             ms(c5, clk::now()));
                 }
                 cur_.resize((size_t) n0);
@@ -2810,11 +2857,21 @@ public:
                 for (int k = 0; k < j && go; ++k) go = emit(d[k]);
                 if (go) go = emit(bonus);
                 ++cyc; nacc += j;
+                if (lk) { ++lkn; lkd += K; lka += j; } else { ++mtn; mtd += K; mta += j; }
+                run = lk && j == K;
+                if (bucket >= 0) {
+                    // a cycle of a width whose HIP graph is already captured is the one timed (the first is not)
+                    const uint32_t bit = 1u << (K + 1);
+                    const bool was = (timed_ & bit) != 0;
+                    timed_ |= bit;
+                    if (was) lkc_.seen(bucket, lk, j + 1, std::chrono::duration<double, std::milli>(clk::now() - c0).count());
+                }
                 if (!go) break;
                 y = bonus;   // its logits were the verify rows (n0 + j); decode() refreshes logits_ when it feeds it
             }
             if (cyc) fprintf(stderr, "g9-server: nemochonk MTP: %ld cycles, %.2f drafts accepted a cycle, %d drafts offered\n", cyc,
                              (double) nacc / cyc, mtp_d_);
+            if (lkn + mtn) fprintf(stderr, "g9-server: nemochonk drafts: lookup %ld of %ld kept in %ld cycles, MTP %ld of %ld in %ld\n", lka, lkd, lkn, mta, mtd, mtn);
             out.t_gen = std::chrono::duration<double>(clk::now() - t1).count();
         } catch (...) {
             m.reset();   // the state is unknown after an error: the next request starts over
@@ -2837,6 +2894,11 @@ private:
     std::vector<ImgKey> cur_imgs_;  // the image spans it holds (InkEngine's rules)
     int n_ctx_ = 0, dev_ = 0;
     int mtp_d_ = 0;              // the MTP depth (drafts a cycle); 0: off
+    LookupIndex ix_;             // cur_'s tokens, the reply's own context (LookupCtl::find_ix reads it)
+    LookupIndex alt_;            // the request's numbered lines without their numbers (lookup_strip)
+    LookupTrail trail_;          // the copy the reply is making, and what a break taught it
+    LookupCtl lkc_;              // lookup or head drafts, by measured rate, over all replies
+    uint32_t timed_ = 0;         // the verify widths whose HIP graph is already captured (their first cycle is not timed)
     std::mutex mu_;
 };
 

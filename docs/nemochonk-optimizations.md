@@ -320,6 +320,7 @@ buys little; decode's latency work (D1-D3) buys here too, because 7.8 ms of the 
 | **M2** | Long-context MTP is neutral: the per-column indexer cost | [ ] | restores +20-25 % at 2k+ ctx (with D4) |
 | **M3** | Acceptance: gap rule sweep, deeper K economics | [ ] | second draft only where it is certain |
 | **M4** | Depth K and draft vocab | [–] | measured: K = 1 wins; 8192 vs 32768 = same |
+| **M5** | Copies of the context as drafts (`spec_ctl.h`'s lookup) | [x] | +20-30 % where the reply repeats the context (76.8 -> 92.1 tok/s); same replies |
 
 ### M1. Graph the draft step
 
@@ -359,6 +360,33 @@ worse at every prompt (`--mtp 2` 79.6/76.5/78.7, `--mtp 3` 75.7/73.1/63.2 agains
   (4.3 #13) - the draft step is its layer plus the round-trip, not the head.
 - **Docs/multi-gpu.md's Qwen4 row-split row** (2-8 cards) is wrong upstream (the engine
   throws "two different cards"); not a NemoChonk item.
+- **The verify is not the gap** against upstream's v0.17 numbers: their marginal column is
+  5.1 ms (40.6 -> 98 tok/s at 4 columns), ours measured 5.3 (section C's header), and the
+  routed experts' ~7 % overlap across columns is all a column-grouped MXFP4 matvec
+  (`NEMO_GRP = 8` upstream) or `k_nemo_stage_cold`'s staging could share. Depth K > 1 loses
+  on acceptance (M3), not on the verify.
+
+### M5. Copies of the context as drafts (done)
+
+`NmEngine` drafted from the MTP head alone: no lookup at all, unlike the Qwen slots. Now it
+offers the `spec_ctl.h` copy first (`LookupTrail` over the reply's own tokens and the
+request's numbered lines without their numbers, `lookup_strip`), the head's drafts only
+where there is no copy, and `LookupCtl` keeps the faster of the two per match length from
+what it measured (`lkc_.seen`). The verify is the same either way, so the text is
+byte-identical (`G9_LOOKUP=0`: same sha).
+
+| prompt (temp 0, `--mtp 1`) | `G9_LOOKUP=0` | on | kept |
+|---|---|---|---|
+| code edit (rename in a 4 kB function, 900 tokens) | 76.8 tok/s | **92.1 tok/s** | lookup 400/418, MTP 167/254 |
+| summary of a 1.4 k-token prompt | 70.1 | 69.0 | lookup 3/9 (nothing to copy) |
+| doc continuation, 1.3 k tokens | 70.4 | 69.4 | lookup 9/15 |
+| 20 823-token prompt, 32 tokens | 88.6 | 81.6 | lookup 0/0 |
+
+The knobs are `G9_LOOKUP` (on), `G9_LOOKUP_MAX` (7: the most copies a cycle), `G9_LOOKUP_FIRST`
+(3: the most a plain cycle; a run - the last cycle kept all of a copy's drafts - goes on to
+the max), `G9_LOOKUP_WIDE_LEN` (24: the match a run needs to go past `G9_LOOKUP_FIRST`). All
+7 columns verify through the nt path (`nm_ffn_sm(8)` = 22.6 KB, under the 32 KB guard), so
+no cycle falls back to one column a pass. `--mtp 0` still drafts the copies alone.
 
 ---
 
