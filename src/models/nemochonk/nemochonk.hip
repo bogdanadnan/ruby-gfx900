@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <thread>
 #include <stdexcept>
 #include <algorithm>
 #include <atomic>
@@ -6249,6 +6252,67 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
         std::vector<NmPfPipe> pipe((size_t) nside_);
         std::mutex em;
         std::exception_ptr err;
+        // P1 power: one board of a PSU group at a time. A PSU feeds two boards (4 consecutive cards); four dies of one
+        // group at full power kill that group's SMU (measured with a pure fp16 FMA loop: 4 dies at 110 W = dead in
+        // seconds, 2 dies at 125 W = fine, 3 boards one a group = fine), and the pipeline has every side computing at
+        // once. So a side is admitted to its chunk only while no side of its PSU group is computing: at most 3 sides
+        // (the 3 groups), one a group. G9_NM_PIPE_W=n: the width (0 = off, the old 5-wide pipeline); G9_NM_PIPE_GRP=0:
+        // no group rule (only the width).
+        struct NmPfGate {
+            std::mutex m;
+            std::condition_variable cv;
+            int gb[8] = {0};                  // the busy sides a group (card / 4)
+            int busy = 0;
+            int width = 3;
+            bool grp_rule = true;
+        } gate;
+        gate.width = nm_env("G9_NM_PIPE_W", 3);
+        gate.grp_rule = nm_env("G9_NM_PIPE_GRP", 1) != 0;
+        std::vector<int> pg((size_t) nside_, 0);
+        for (int s = 0; s < nside_; ++s) pg[(size_t) s] = (slots_[slot_of(s, 0)].dev / 4) & 7;
+        static const bool gdbg = getenv("G9_NM_PIPE_DBG") != nullptr;
+        const bool dbg = gdbg;
+        // the waiters, ordered by arrival (a ticket): the oldest *eligible* one is admitted. A plain FIFO
+        // head-of-line-blocks (the head waits for its own group while the sides behind it could run), and a free
+        // race starves the side with no input dependency; the ticket rule has neither.
+        struct NmGateW { int s; long long t; };
+        std::vector<NmGateW> gq;
+        long long gseq = 0;
+        auto gate_elig = [&](int s) {
+            return gate.busy < gate.width && (!gate.grp_rule || gate.gb[pg[(size_t) s]] == 0);
+        };
+        auto gate_take = [&](int s, int ci) -> bool {   // false: the pipeline stopped, nothing was taken
+            if (gate.width <= 0) return true;
+            const int my = pg[(size_t) s];
+            std::unique_lock<std::mutex> lk(gate.m);
+            const long long myt = ++gseq;
+            gq.push_back({s, myt});
+            auto mine = [&] {
+                if (!gate_elig(s)) return false;
+                for (const NmGateW & w : gq)
+                    if (w.s != s && w.t < myt && gate_elig(w.s)) return false;   // an older waiter that can go
+                return true;
+            };
+            if (gdbg) fprintf(stderr, "gate wait t%u s%d g%d c%d busy%d gb %d/%d/%d q%d\n", (unsigned) std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffffu, s, my, ci, gate.busy, gate.gb[0], gate.gb[1], gate.gb[2], (int) gq.size());
+            gate.cv.wait(lk, [&] { return stop.load(std::memory_order_relaxed) || mine(); });
+            const bool got = !stop.load(std::memory_order_relaxed) && mine();
+            for (auto it = gq.begin(); it != gq.end(); ++it) if (it->s == s) { gq.erase(it); break; }
+            if (got) { gate.gb[my]++; gate.busy++; }
+            if (gdbg) fprintf(stderr, "gate %s t%u s%d g%d c%d busy%d\n", got ? "take" : "STOP", (unsigned) std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffffu, s, my, ci, gate.busy);
+            return got;
+        };
+        auto gate_drop = [&](int s, int ci) {
+            if (gate.width <= 0) return;
+            const int my = pg[(size_t) s];
+            std::lock_guard<std::mutex> lk(gate.m);
+            if (gate.gb[my] > 0) { gate.gb[my]--; gate.busy--; }
+            if (gdbg) fprintf(stderr, "gate drop t%u s%d g%d c%d busy%d\n", (unsigned) std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffffu, s, my, ci, gate.busy);
+            gate.cv.notify_all();
+        };
+        struct NmGateHold {   // releases the side's slot when the chunk's body leaves its scope
+            const std::function<void()> * drop;
+            ~NmGateHold() { if (drop && *drop) (*drop)(); }
+        };
         auto set_err = [&] {
             {
                 std::lock_guard<std::mutex> lk(em);
@@ -6256,6 +6320,7 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
             }
             stop.store(true, std::memory_order_relaxed);
             for (auto & c : pipe) { std::lock_guard<std::mutex> lk(c.m); c.stop = true; c.cv.notify_all(); }
+            { std::lock_guard<std::mutex> lk(gate.m); gate.cv.notify_all(); }
         };
         auto stage = [&](int s) {
             nm_pf_stop = &stop;
@@ -6270,12 +6335,19 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
                         NmPfPipe & ch = pipe[(size_t) s];
                         {
                             std::unique_lock<std::mutex> lk(ch.m);
+                            if (dbg) fprintf(stderr, "hop  wait-prod s%d c%d (prod %d acked %d)\n", s, ci, ch.produced, ch.acked);
                             ch.cv.wait(lk, [&] { return ch.produced > ci || ch.stop; });
                             if (ch.stop) return;
                         }
                         nm_pf_hop_recv(s, P);
                         { std::lock_guard<std::mutex> lk(ch.m); ch.acked = ci + 1; ch.cv.notify_all(); }
+                        if (dbg) fprintf(stderr, "hop  recv      s%d c%d acked %d\n", s, ci, ci + 1);
                     }
+                    if (!gate_take(s, ci)) return;   // one board of a PSU group computes at a time
+                    bool gheld = true;               // released right after the compute: the handoff bookkeeping
+                    const std::function<void()> grel = [&] { if (gheld) { gheld = false; gate_drop(s, ci); } };
+                    NmGateHold ghold{&grel};         // (the acked wait, hop_send) must not hold the slot: a side waiting
+                                                     // for the next side's ack while the next side waits for a slot deadlocks
                     nm_seq_alloc_side(s);   // the chunk's bases (both ranks of the side, before the enqueue threads)
                     std::exception_ptr e1;
                     std::thread h1;
@@ -6294,14 +6366,22 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
                     if (h1.joinable()) h1.join();
                     if (e1) std::rethrow_exception(e1);
                     if (stop.load(std::memory_order_relaxed)) return;
+                    // the gate is about the cards, not the host: nm_pf_side only enqueues, so drain the side's streams
+                    // (both ranks) before the slot is released, or the next side of this group starts on its cards while
+                    // this one's are still executing
+                    for (int r = 0; r < NG_; ++r) { set_live(slot_of(s, r)); G9_CK(hipStreamSynchronize(LV().st_)); }
+                    set_live(slot_of(s, 0));
                     if (s + 1 < nside_) {
+                        grel();
                         if (ci > 0) {   // the receiver's copy out of our xfer of chunk ci - 1 frees the buffer
                             NmPfPipe & ch = pipe[(size_t) s + 1];
                             std::unique_lock<std::mutex> lk(ch.m);
+                            if (dbg) fprintf(stderr, "hop  wait-ack  s%d c%d (acked %d)\n", s, ci, ch.acked);
                             ch.cv.wait(lk, [&] { return ch.acked >= ci || ch.stop; });
                             if (ch.stop) return;
                         }
                         nm_pf_hop_send(s, P);
+                        if (dbg) fprintf(stderr, "hop  send      s%d c%d\n", s, ci);
                         NmPfPipe & ch = pipe[(size_t) s + 1];
                         { std::lock_guard<std::mutex> lk(ch.m); ch.produced = ci + 1; ch.cv.notify_all(); }
                     } else {   // the home side: the head (a rank a call), then the chunk's draft rows
@@ -6312,6 +6392,7 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
                         bool img_chunk = false;   // the draft's rows pair a position's h with its token's embedding: an image row has neither
                         if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[pos0 + i] != nullptr;
                         if (mtp_on_ && mtp_prime_on && !img_chunk) mtp_prime(tk, P, pos0);
+                        grel();
                     }
                     nm_prof_pf_done(P);   // G9_NM_PROF: a side's sections of its chunk (its own thread's timeline)
                 }

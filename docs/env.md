@@ -252,6 +252,9 @@ Avoid combining R5 and R6 on Q5. A long rewrite stalled with both enabled. Q6_K 
 | `G9_NM_MTP_SYNC`, `G9_NM_MTP_DUMP=dir` | unset | NemoChonk: a sync a draft phase; the draft's KV rows and the chunk's h rows on disk. | Debug. | debug |
 | `G9_NM_PIPE` | 1 | NemoChonk prefill: the cross-side chunk pipeline (a thread a side, side s + 1 on chunk i + 1 while side s runs chunk i). `0` = the serial side-after-side chain (the pre-P1 order: the A/B reference and the fallback for a rig that cannot hold the power). | A/B of P1; `0` when the rig cannot hold the power ceiling (see `docs/nemochonk-optimizations.md` P1). | default |
 | `G9_NM_PIPE_CHK` | 0 | NemoChonk prefill with `G9_NM_PIPE`: FNV hash of every hop's transfer, computed at the send and re-read at the receive; a mismatch prints `nm pipe: xfer hash mismatch side … r … P …`. | Debug of a suspected handoff race. | debug |
+| `G9_NM_PIPE_W` | 3 | NemoChonk prefill with `G9_NM_PIPE`: how many sides may compute at once (`0` = no gate at all: the 5-wide pipeline). | With the group rule below this is 3 (the rig's 3 PSU groups); docs/nemochonk-optimizations.md P1. | default |
+| `G9_NM_PIPE_GRP` | 1 | NemoChonk prefill with `G9_NM_PIPE`: `1` = a side is admitted to its chunk only while no other side of its PSU group (cards 0-3, 4-7, 8-11) is computing. `0` = only the width rule. | The rig's PSU-group power ceiling. | default |
+| `G9_NM_PIPE_DBG` | unset | NemoChonk prefill with `G9_NM_PIPE`: every gate take/drop and hop wait/send a line on stderr (side, group, chunk, busy, group counts). | Debug of a stall or a group overlap. | debug |
 
 ## Two GPUs
 

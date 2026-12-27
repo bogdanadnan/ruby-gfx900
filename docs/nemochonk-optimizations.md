@@ -191,43 +191,52 @@ path still allocates the home side only); `nm_pf_side` sets all four `NmStepD` f
 (`bar`, `seq`, `pos`, `xseq`); `G9_NM_PIPE_CHK=1` hashes every hop transfer send-side and
 re-reads it receive-side (0 mismatches over a full run).
 
-Measured (5 boards `10,11;2,3;6,7;8,9;0,1:8,16,24,32`, `--pp 1536` = 3 chunks of 512,
-`--ctx 4096`, per-die power cap 80 W, see below):
+**The rig's PSU-group limit (2026-12-27).** A PSU feeds two boards (4 consecutive cards:
+0-3, 4-7, 8-11). A dummy fp16-FMA probe (`~/g9stress`, no engine code at all: a register loop
+of `v_pk_fma_f16`) kills all four dies of one group in seconds when they run at full power
+(110 W cap), while 2 dies (one board) at 118 W and 4 dies split over the groups are fine
+(30 s each). Three boards at once, one a group, hold for 30 s at 125 W a die. So the
+ceiling is **per PSU group, ~400-440 W**, not per die - the rail does not hold 4 dies at
+full tilt (it never trips; the SMU stops answering, the clock clamps to 272 MHz and the
+power reads go to garbage, or an SQ EDC error takes the die to a page fault and a reset).
+It is not the driver's ROCm mix (our own fp16 gemm crashes like rocBLAS's), not the AC
+feed (rewiring PSU 1 did not help), not the code (`G9_NM_NOGEMM=1` at 896 W total is
+clean). The power cap does not fix it either: it is an average the SMU enforces in a slow
+loop - 60 W and 80 W caps were clean on a 3-chunk bench and both died on a 20 k-token
+prompt, and `manual` SCLK pinning drops the cap altogether (1138 MHz still crashed).
+
+**So the pipeline gates on the group.** `G9_NM_PIPE_W` (default 3) and `G9_NM_PIPE_GRP`
+(default 1): a side is admitted to its chunk only while no other side of its PSU group is
+computing (group = the side's rank 0 card / 4). With 3 groups that is at most three sides,
+one a group - exactly the load the probe shows is safe - at full clock and no power cap.
+Admission is "the oldest *eligible* waiter" (a ticket queue): a plain FIFO head-of-line
+blocks (the head waits for its group while the sides behind it could run), and a free race
+starves the side with no input dependency (side 0 re-took its own group's slot).
+Two more things the gate needs: it is released right after the compute, *before* the hop
+bookkeeping (the `acked` wait; holding the slot across it deadlocks the ring), and the
+side's streams (both ranks) are drained before the release - `nm_pf_side` only enqueues,
+so without the sync the *next* side of the group starts on its cards while the previous
+one's kernels are still executing (the bench crashed on card 0 with no overlap visible in
+the gate trace: the gate bounded the host, not the cards).
+
+Measured (5 boards `2,3;4,5;6,7;8,9;0,1:8,16,24,32`, DPM high, no power cap):
 
 | config | prefill |
 |---|---|
-| serial (`G9_NM_PIPE=0`), 110 W cap | 2.47 s = **622 tok/s** |
-| **pipelined, 80 W cap** | **1.50 s = 1030 tok/s** (the prefill call itself 1.32 s = 1161-1167 tok/s over the 3 chunks) |
-| pipelined, 110 W cap (uncapped) | 1.35 s = 1137 tok/s **and a GPU dies** — not usable |
+| serial (`G9_NM_PIPE=0`), `--pp 1536` | 2.47 s = **622 tok/s** |
+| gated pipeline, `--pp 1536` (3 chunks) | 1.68 s = **915 tok/s** (fill-dominated) |
+| gated pipeline, `--pp 4096` (8 chunks) | 3.72 s = **1100 tok/s** |
+| gated pipeline, `--pp 8192` (16 chunks) | 6.14 s = **1333 tok/s** |
 
-Checks at the 80 W setting: 3 fresh greedy runs (`--temp 0 --top-k 1 --no-think -n 64`)
-byte-identical; `--check-pf` on a multi-chunk prompt 2441 positions, mean KLD 0.000181,
-max 0.017652, same top 99.8 % → PASS.
+Checks: `--check-pf` with the gate (multi-chunk prompt) PASS; the debug trace shows no
+same-group overlap (`G9_NM_PIPE_DBG=1` prints every take/drop).
 
 The server (`~/start-nemo-8888.sh`) runs the model on the first five boards
 (`2,3;4,5;6,7;8,9;0,1:8,16,24,32`) and the vision tower on the sixth (dies 10,11,
 root port 00:1d.0, `G9_VISION_DEV=10`): the BF16 projector is 3.2 GB and does not fit
 beside a side, and the sixth board has the slowest PCIe bus. (0,1) stays the last side -
 the home/head side - because its host link is 12.7 GB/s against 0.85 GB/s on cards 2-11
-and the head's logits D2H is 537 MB a chunk. Loaded and served end to end: 224 tokens
-generated at ~66 tok/s decode (short ctx).
-
-**The rig's power ceiling (blocking finding, 2026-12-27).** With the pipeline on, this rig
-is only stable with `power1_cap` <= **80 W** a die (5 boards: 60 W and 80 W clean 4/4;
-90 W, 100 W and 110 W each kill a 4-die group; 1350 MHz pinned in `manual` mode - the SMU
-then ignores the cap and dies reach 111-127 W - dies the same way). The failures are not a
-software bug: the handoff hashes match, serial prefill at 110 W is clean, `G9_NM_NOGEMM=1`
-(a memory-bound matvec path, **peak 896 W** total) is clean, and our own fp16 gemm
-(`G9_HGEMM=1`, no rocBLAS) crashes exactly like rocBLAS's. What kills is the dense fp16
-FMA current step at DPM level 7 (1500 MHz @ 1250 mV): an SQ SRAM EDC error
-(`sq_intr: error … err_type 2`) → UTCL2 page fault → reset → `device lost from bus`, or
-the whole 4-die group's SMUs stop answering with no GPU fault at all. The AC input was
-rewired (PSU 1 onto its own 220 V run) and it made no difference; the voltage is not
-settable on these cards (`pp_od_clk_voltage` has no `OD_RANGE` / voltage offset, and
-`manual` SCLK pinning drops the cap). So: **`power1_cap = 80 W` a die is part of the
-configuration** (`~/rig-wellness.sh high 80`), and the last ~10 % (1030 vs 1137 tok/s) is
-hardware, not code. A rig with a stiffer 12 V feed to the groups (one PSU cable a card,
-better rails) would get it back.
+and the head's logits D2H is 537 MB a chunk.
 
 ### P2. The pair sums (114 ms, 16 %)
 
