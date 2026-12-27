@@ -1568,22 +1568,46 @@ void Glimmer::go_side(int s) {
     G9_CK(hipSetDevice(sdev_[s]));
 }
 
-// the rows of b (the residual) to the next side's b through pinned host memory; that side becomes current. The host
-// orders the copies: ev_in_ of the previous hop's upload, then this hop's download, then its upload. (A cross-card
-// hipStreamWaitEvent, one card's stream waiting on the other's event, wedges the waiting queue on this driver.)
-// G9_GL_PF_T=1: prefill time split (the hop's host-ordered copies, the head, the rest); measurement only
+// the pass pipeline: a chunk's side 0 runs while the previous chunk's last side is still on its way (with host-ordered
+// hops and a drain between passes the two never overlap: 273 -> 478 tok/s prefill on 0,1;4,5). The ordering is then
+// left to the cards - a cross-card hipStreamWaitEvent: side s's stream waits for the download ev_out_[s], and the
+// download into xfer_ waits for the previous hop's upload ev_in_ - which is what lets the host run ahead. The
+// overlap needs every side on its own PSU group: a PSU feeds two boards (4 consecutive cards) and two of its boards
+// at once at prefill power kill that group's SMU (measured on this rig), so the default is on only when the sides'
+// cards fall in different groups (card / 4); G9_GL_PIPE=0/1 turns it off / on.
+bool Glimmer::gl_pipe() {
+    if (pipe_ >= 0) return pipe_ != 0;
+    bool ok = !cuts_.empty();
+    for (int i = 0; i < nside(); ++i)
+        for (int j = i + 1; j < nside(); ++j)
+            if (((sdev_[i] / 4) & 7) == ((sdev_[j] / 4) & 7)) ok = false;
+    const char * e = getenv("G9_GL_PIPE");
+    const bool on = e ? atoi(e) != 0 : ok;
+    pipe_ = on ? 1 : 0;
+    if (!cuts_.empty() && rank_ == 0)
+        fprintf(stderr, "g9: glimmer hybrid: pass pipeline %s%s\n", on ? "on" : "off",
+                on && !ok ? " (G9_GL_PIPE=1 but the sides share a PSU group)" : (!e && !ok ? " (the sides share a PSU group)" : ""));
+    return on;
+}
+
+// the rows of b (the residual) to the next side's b through pinned host memory; that side becomes current. gl_pipe():
+// the cards order the copies (a cross-card hipStreamWaitEvent), else the host does (ev_in_ of the previous upload,
+// then this download, then this upload: the sequential schedule). G9_GL_PF_T=1: prefill time split, measurement only
 double g_gl_hop_ms = 0, g_gl_hop_drain_ms = 0, g_gl_hop_copy_ms = 0, g_gl_head_ms = 0, g_gl_pass_ms = 0;
 void Glimmer::hop(DevBuf & b, size_t bytes) {
     const auto ht0 = std::chrono::steady_clock::now();
+    const bool ev = gl_pipe();
     const int next = side_ + 1;
     if (next >= nside()) throw std::runtime_error("glimmer: hop past the last side (" + std::to_string(nside()) + ")");
-    G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
+    if (ev) G9_CK(hipStreamWaitEvent(st_, ev_in_[side_ ? side_ : nside() - 1], 0));
+    else G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
     const auto hd0 = std::chrono::steady_clock::now();
     G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
     G9_CK(hipEventRecord(ev_out_[side_], st_));
-    G9_CK(hipEventSynchronize(ev_out_[side_]));
+    if (!ev) G9_CK(hipEventSynchronize(ev_out_[side_]));
     const auto hc0 = std::chrono::steady_clock::now();
     go_side(next);
+    if (ev) G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
     if (b.n < bytes) throw std::runtime_error("glimmer: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_in_[side_], st_));
@@ -1603,18 +1627,24 @@ void Glimmer::hop_taps(int nt) {
     if (next >= nside()) return;
     const size_t E = c_.n_embd, nj = taps_.size(), row = E * 4, pitch = nj * E * 4;
     const int from = side_;
+    const bool ev = gl_pipe();
     for (size_t j = 0; j < nj; ++j) {
         if (side_of_layer(taps_[j]) >= next) continue;   // this side's and the later sides' slots are not filled yet
         const size_t off = j * row;
-        // the host orders the two copies, as hop() does: a cross-card hipStreamWaitEvent wedges the queue
         G9_CK(hipMemcpy2DAsync(xfer_, row, (const uint8_t *) tapb_.p + off, pitch, row, (size_t) nt, hipMemcpyDeviceToHost, st_));
         G9_CK(hipEventRecord(ev_tap_[from], st_));
-        G9_CK(hipEventSynchronize(ev_tap_[from]));
+        if (ev) G9_CK(hipStreamWaitEvent(st_, ev_tap_[from], 0));
+        else G9_CK(hipEventSynchronize(ev_tap_[from]));
         go_side(next);
         G9_CK(hipMemcpy2DAsync((uint8_t *) tapb_.p + off, pitch, xfer_, row, row, (size_t) nt, hipMemcpyHostToDevice, st_));
         G9_CK(hipEventRecord(ev_tap_[next], st_));
-        G9_CK(hipEventSynchronize(ev_tap_[next]));   // the next slot's download must not overwrite xfer_ first
-        go_side(from);
+        if (ev) {
+            go_side(from);
+            G9_CK(hipStreamWaitEvent(st_, ev_tap_[next], 0));   // the next slot's download must not overwrite xfer_ first
+        } else {
+            G9_CK(hipEventSynchronize(ev_tap_[next]));
+            go_side(from);
+        }
     }
 }
 
@@ -2288,8 +2318,10 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
     const bool w4y_direct = !gemm && all_w4_ && w4min_ > 0 && nt >= w4min_ && nt <= GLW4_NT && !(lm == 1 && nt > 1);
     if (!cuts_.empty()) {
         // the previous pass ended on the home side (its last layers, the head, the argmax) and nothing syncs between passes:
-        // the new pass starts on side 0, another card, so it must not run while that tail is still on its way
-        {
+        // the new pass starts on side 0, another card, so it must not run while that tail is still on its way. With the
+        // pipeline (gl_pipe) the overlap is the point: side 0 of this pass runs while the last side of the previous one
+        // finishes, its own hops order everything they share (the residual's xfer_, the taps')
+        if (!gl_pipe()) {
             DevScope dsd(sdev_[home_side()]);
             hipStream_t hs = side_ == home_side() ? st_ : sides_[home_side()].st;
             if (hs) G9_CK(hipStreamSynchronize(hs));

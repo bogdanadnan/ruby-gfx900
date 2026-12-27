@@ -78,16 +78,29 @@ lm head on card a), and the layer split and the hybrid work on it the same way a
   15 tok/s, and the same text as the plain layer split.
 - The layer split hops the residual stream through pinned host memory at every cut, so decode does not speed up (the
   cards take turns); the hybrid is where the speed is.
-- The hop orders its two copies from the host (`hipEventSynchronize`), not with a cross-card `hipStreamWaitEvent`: that
-  puts a barrier packet in the waiting card's queue which its command processor keeps polling until the other card's
-  event completes, and on this driver such a queue stops for good - preemption fails and the card is reset
-  (`amdgpu: qcm fence wait loop timeout expired`, `unsuccessful queues preemption`, `device lost from bus`). The taps hop
-  (`hop_taps`) is host-ordered the same way.
-- A pass drains the home side's stream before it starts: the previous pass ended on the home card (its last layers, the
-  head, the argmax) and nothing syncs between passes, so the next pass's layer 0 ran on another card while that tail was
-  still in flight. Long prefills on four sides hung at the first cut without it (`G9_SPLIT="0,1;2,3;4,5;6,7:13,26,39"`,
-  chunks of 1024 plus a partial tail); with a sync after every kernel they passed, as did a two-card tensor split at any
-  chunk size (there the tail and the next chunk share one stream).
+- The residual (and the taps, `hop_taps`) hop through pinned host memory; who orders the two copies across a cut is
+  `gl_pipe()`, the pass pipeline, on by default when every side's cards sit in a different PSU group (`G9_GL_PIPE=0/1`
+  forces it off / on). **On**: the hop uses a cross-card `hipStreamWaitEvent` and a pass does not drain the home side,
+  so a chunk's side 0 runs while the previous chunk's last side (its layers, the head, the argmax) is still on its
+  way; the hops (the residual's and the taps') order everything the two share. **Off**: the host orders the copies
+  (`hipEventSynchronize`) and a pass drains the home side's stream first - the previous pass ended on the home card
+  and nothing syncs between passes, so without the drain the next pass's layer 0 ran on another card while that tail
+  was still in flight (long prefills on four sides hung at the first cut without it; a two-card tensor split never did,
+  there the tail and the next chunk share one stream).
+- Prefill, `G9_SPLIT="0,1;4,5"`, `--pp 8192`: **299 -> 513 tok/s** without the drafter (2 of 2 runs), **273 -> 478**
+  with DFlash-2's taps (`--pp 16384`: 490); a single 512-token chunk has nothing to overlap and is unchanged (308).
+  `--check-pf` over 4804 positions of 10 chunks gives the sequential schedule's numbers exactly (mean KLD 0.001652, max
+  0.119398, top-1 98.0 %), and DFlash-2 decode the same greedy text (the GlDflCtl verify width moves with the timings,
+  so the pass counts differ). 16 chunks x 3 passes with taps, and the 10-chunk check-pf, ran clean.
+- The overlap is what the power rule bounds: a PSU feeds two boards (4 consecutive cards) and two of its boards at once
+  at prefill power kill that group's SMU (measured on this rig), so the pipeline is on for layouts with one side a
+  group (`0,1;4,5`, `0,1;4,5;8,9`) and off for the others (`0,1;2,3;4,5;6,7`).
+- The Dec-25 wedge (`amdgpu: qcm fence wait loop timeout expired`, `unsuccessful queues preemption`, `device lost from
+  bus`) was read as the hop's cross-card `hipStreamWaitEvent` and `bcefbbd` replaced it with host-ordered copies. It
+  was not that: the same event-based hop runs a 16384-token prefill clean, and the drafter's pair merge
+  (`hipStreamWaitEvent(st_, peer_->ev_r1_)`) has used one on every draft all along. The four-pair layout of that run
+  had two pairs of one PSU group (0,1 with 2,3; 4,5 with 6,7) and no drain between passes, so two adjacent sides - a
+  group's two boards - ran at once; the cards that fell off the bus were 4 and 5.
 - On Muse Glimmer a side is a tensor-split pair (`d0,d1;e0,e1:K0,...`): a side of one card is refused.
 - DFlash-2 works under a layer split and a hybrid. Its five taps are the target's residual rows entering layers 2, 14,
   26, 38 and 50, which on a 4-side hybrid live on four different cards: each side fills the slots of the tap layers it
@@ -96,8 +109,8 @@ lm head on card a), and the layer split and the hybrid work on it the same way a
   tensor-split across the home pair, like the model's layers (half its Q4_K weights a card, the two selector tables
   on both), and both cards get the same tap rows. It wants the `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf` drafter; the
   Q8_0 one published next to the model is not loadable (its matrices are q8_0, the manifest wants Q4_K).
-  The pair's candidate merge is host-ordered too (`hipEventSynchronize(peer_->ev_r1_)` instead of a cross-card
-  `hipStreamWaitEvent` — the hop's hazard, and the drafter ran it every draft). The all-reduce watchdog now checks
+  The pair's candidate merge waits for the peer with a cross-card `hipStreamWaitEvent` (`peer_->ev_r1_`, inside the
+  P2P pair). The all-reduce watchdog checks
   every side's comm, not only side 0's: on a hybrid a diverged pair on sides 1-3 used to go unnoticed.
 - Measured on the four-card hybrid (`G9_SPLIT="0,1;2,3;4,5;6,7:13,26,39"`) with `dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf`:
   greedy decode **125 tok/s against 34.8** plain (`--temp 0`, one 96-token reply, the same text), 89 of 105 drafts kept

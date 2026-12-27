@@ -294,6 +294,8 @@ private:
     DevBuf tapb_;
     int tap_n_ = 0, tap_p0_ = 0;
     bool tap_on_ = true, tap_both_ = false;
+    int pipe_ = -1;                           // the pass pipeline: -1 not decided yet, else 0 / 1
+    bool gl_pipe();
     void topk_local(const float * src, int nrows, int K, int32_t * ids, float * vals);
     void argmax_local(int n, int32_t * ids, float * vals);
 };
