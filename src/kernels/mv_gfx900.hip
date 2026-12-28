@@ -46,6 +46,20 @@ __global__ void __launch_bounds__(256) k_mv9_y(const q81 * __restrict__ y, int64
     }
 }
 
+// G9_MV9_XF: the activations themselves in the lines k_mv9_y fills from a q8_1 row (the scale line 1: no block quantisation),
+// rounded to fp16 (F16) or left fp32
+template <bool F16>
+__global__ void __launch_bounds__(256) k_mv9_x(const float * __restrict__ x, int64_t xs, float * __restrict__ yl, int K, int nt) {
+    const int n = K * nt, lpb = mv9_lpb(nt);
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        const int t = i / K, k = i % K, b = k / 32;
+        float * const o = yl + (size_t) b * lpb * 16;
+        const float v = x[(int64_t) t * xs + k];
+        o[mv9_v0(lpb) + 32 * t + (k % 32)] = F16 ? (float) __half2float(__float2half(v)) : v;
+        if (k % 32 == 0) o[t] = 1.0f;
+    }
+}
+
 // Scalar loads return in any order, so a wait for one is a wait for all that are out: take what was loaded before (the wait goes
 // here), and only then issue the next load. p comes out of the asm, so the loads from it cannot move above the wait.
 template <typename P, typename V> static __device__ __forceinline__ void sync_s(P & p, const V & v) {
@@ -509,7 +523,13 @@ void mv9(Mv9Buf & b, const Mv9Job * q, int nq, const void * y, int64_t ys, const
         const V4Layout & L = q[0].W->L;
         const int K = (int) L.K;
         A.nsb = (int) L.nsb_full; A.rgb = L.rg_bytes; A.yl = b.yf.as<float>();
-        if (!pre || pre != Mv9Buf::tag(y, K, nt) || ys != K / 32)
+        if (!y) {   // G9_MV9_XF: the activations themselves, not a q8_1 row (1: rounded to fp16, 2: fp32)
+            static const int xf = getenv("G9_MV9_XF") ? atoi(getenv("G9_MV9_XF")) : 1;
+            const unsigned gx = std::min(64, (K * nt + 255) / 256);
+            if (xf == 2) k_mv9_x<false><<<gx, 256, 0, s>>>(x, xs, b.yf.as<float>(), K, nt);
+            else k_mv9_x<true><<<gx, 256, 0, s>>>(x, xs, b.yf.as<float>(), K, nt);
+        }
+        else if (!pre || pre != Mv9Buf::tag(y, K, nt) || ys != K / 32)
             k_mv9_y<<<std::min(64, (K * nt + 255) / 256), 256, 0, s>>>((const q81 *) y, ys, b.yf.as<float>(), K, nt);
     }
     if (nf) { const V4Layout & L = f[0].W->L; A.nsbf = (int) L.nsb_full; A.rgbf = L.rg_bytes; A.x = x; A.xs = xs; }

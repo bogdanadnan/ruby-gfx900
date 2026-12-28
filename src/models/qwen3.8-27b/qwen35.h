@@ -292,7 +292,7 @@ private:
     void mv(const std::string & name, const float * x, int64_t K, float * out, int nt = 1);   // quantise x (if needed) + matvec
     // several matrices on the same x; a prefill chunk runs them as one GEMM (G9_GEMM_NOFUSE=1: separately)
     void mvm(std::initializer_list<std::pair<std::string, float *>> mo, const float * x, int64_t K, int nt);
-    void mvq(const DevMat & W, float * out);
+    void mvq(const DevMat & W, float * out, const float * x = nullptr);
     int mv_split(const std::string & name, const float * x, int64_t K, float * out);   // split-K partials; returns their count
     // mv_q8 of nt (1..NMAX) columns in launches of at most CMAX (as even as possible: 12 -> 6 + 6, 16 -> 8 + 8); y: nt rows of
     // ys q8_1 blocks, out: os floats apart (ks > 1: split-K partials ps floats apart, as mv_q8)

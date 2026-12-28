@@ -3279,6 +3279,9 @@ void Qwen35::norm_q8(const float * add, const float * w, int nt) {
 // 2 an attention layer's matrices in one launch, 4 the row split's lm head, 8 BF16 matvecs
 #ifdef G9_GFX900
 static int mv9_mask() { static const int m = getenv("G9_MV9") ? atoi(getenv("G9_MV9")) : 15; return m; }
+// G9_MV9_XF: the Q8_0 matvecs mv9 runs read the activations themselves (1: fp16, 2: fp32) instead of a q8_1 row - the one
+// place a decode matmul quantises its input (the MoE expert kernels still do)
+static bool mv9_xf() { static const int v = getenv("G9_MV9_XF") ? atoi(getenv("G9_MV9_XF")) : 0; return v != 0; }
 // one matrix a launch: from 3 columns (fewer row groups than compute units) or 5 on; below, mv_q8 is as fast (the activations unpacked: 3 us)
 // G9_OUT_YF (default 1; 0: off): the kernels that make the rows ssm_out and attn_output read also write them unpacked (Mv9Buf::yf), so
 // mv9 skips its k_mv9_y launch
@@ -3329,12 +3332,12 @@ void Qwen35::attn_mv9(int il, int nt, int pbase) {
     for (const DevMat * W : {&Q, &K, &V}) if (!mv9_ok_q8(*W) || W->L.K != c.n_embd) return;
     for (const DevMat * W : {&A, &B}) if (!mv9_ok_bf(*W) || W->L.K != c.n_embd) return;
     const float * x = xn_.as<float>();
-    if (q8_src_ != x) { quantize_q8_1(x, q8_.p, c.n_embd, nt, st_); q8_src_ = x; }
+    if (!mv9_xf() && q8_src_ != x) { quantize_q8_1(x, q8_.p, c.n_embd, nt, st_); q8_src_ = x; }
     const int lim = c.idx_topk + c.idx_pool - 1;
     const bool sel = qsa_on_ && pbase + nt > lim;   // q4_attn's condition and its s0
     const Mv9Job q[3] = {{&Q, qg_.as<float>(), Q.L.N, 0}, {&K, kk_.as<float>(), K.L.N, 0}, {&V, vv_.as<float>(), V.L.N, 0}},
                  f[2] = {{&A, kidx_.as<float>(), A.L.N, 0}, {&B, qir_.as<float>(), B.L.N, std::max(0, lim - pbase)}};
-    mv9(m9_, q, 3, q8_.p, c.n_embd / QK8, f, sel ? 2 : 1, x, c.n_embd, nt, st_);
+    mv9(m9_, q, 3, mv9_xf() ? nullptr : q8_.p, c.n_embd / QK8, f, sel ? 2 : 1, x, c.n_embd, nt, st_);
     m9_att_ = sel ? 3 : 1;
 }
 
@@ -3345,14 +3348,16 @@ bool Qwen35::ple_mv9(const DevMat & key, const DevMat & val, int nt) {
     return true;
 }
 #else
+static bool mv9_xf() { return false; }
 static bool mv9_q8_on(const DevMat &, int) { return false; }
 void Qwen35::lm9_load(const Qwen35 *) {}
 void Qwen35::attn_mv9(int, int, int) { m9_att_ = 0; }
 bool Qwen35::ple_mv9(const DevMat &, const DevMat &, int) { return false; }
 #endif
 
-void Qwen35::mvq(const DevMat & W, float * out) {
+void Qwen35::mvq(const DevMat & W, float * out, const float * x) {
 #ifdef G9_GFX900
+    if (x && mv9_xf() && mv9_ok_q8(W)) { const Mv9Job j{&W, out, W.L.N, 0}; mv9(m9_, &j, 1, nullptr, 0, nullptr, 0, x, W.L.K, 1, st_); return; }
     if (mv9_q8_on(W, 1)) { const Mv9Job j{&W, out, W.L.N, 0}; mv9(m9_, &j, 1, q8_.p, W.L.K / QK8, nullptr, 0, nullptr, 0, 1, st_); return; }
 #endif
     mv_q8(W, 0, q8_.p, W.L.K / QK8, out, W.L.N, 1, st_);
@@ -3399,6 +3404,9 @@ void Qwen35::mv(const std::string & name, const float * x, int64_t K, float * ou
     if ((mv9_mask() & 8) && nt >= 3 && nt != 4 && nt <= MV9_COLS && mv9_ok_bf(W)) { const Mv9Job j{&W, out, W.L.N, 0}; mv9(m9_, nullptr, 0, nullptr, 0, &j, 1, x, K, nt, st_); return; }
 #endif
     if (!W.quant()) { mv_f32(W, 0, x, K, out, W.L.N, nt, st_); return; }
+#ifdef G9_GFX900
+    if (nt == 1 && mv9_xf() && mv9_ok_q8(W)) { mvq(W, out, x); return; }
+#endif
     if (q8_src_ != x) { quantize_q8_1(x, q8_.p, K, nt, st_); q8_src_ = x; }
     if (nt == 1) mvq(W, out);
     else mvq8n(W, q8_.p, K / QK8, out, W.L.N, nt);
