@@ -33,6 +33,11 @@ docker run ... -e G9_SPLIT=1,0:22 ...       # or say where: layers 0-21 on card 
   dies (8.6 GB a die, 24.7 GB of weights + the 11.5 GB n-gram table in host RAM): 86-88 tok/s decode and 183 tok/s
   prefill against 62-63 tok/s for the same model on the four dies layer-split. The row split sums `attn_output` /
   `ssm_out` halves (`G9_RS_KO`, the Qwen4 default), so replies are close to one card's, not byte-identical.
+- With the sides on different PSU groups the hop is ordered by the cards (a cross-card `hipStreamWaitEvent`) and a
+  chunk's side 0 runs while the previous chunk's last side is still on its way (`Qwen35::hop_host`, `G9_HOP_HOST`):
+  Qwen4-35B-A3B on `0,1;4,5;8,9`, `--pp 8192` **1272 -> 3096 tok/s** prefill (a 5233-token prompt 984 -> 2029), the
+  same greedy reply. Two sides in one group keep the host-ordered hop, one side at a time: two boards of a PSU group
+  at once at prefill power kill it (the old `0,1;2,3;4,5` server layout had sides 0 and 1 in group 0-3).
 - The fit sizes the hybrid honestly: a rank holds half the attention and GDN heads, so its KV cache and state are the
   halved config's (the row split's buffers and KV), and the cuts are chosen by weights **plus the KV rows of the
   context asked for** (at 256k that outweighs the weights). Qwen4-35B-A3B UD-Q4_K_XL on four V340 pairs, 8.6 GB a

@@ -431,6 +431,8 @@ private:
     hipStream_t lst(int il) const { return side_st(side_of_layer(il)); }   // layer il's card's stream
     void sync_both() { for (int s = 0; s < nside(); ++s) G9_CK(hipStreamSynchronize(side_st(s))); }   // every side's stream
     void hop(DevBuf & b, size_t bytes);    // b's first bytes to the next side's b, that side becomes current
+    int hop_host_ = -1;                    // the hop's ordering: -1 not decided, 0 the cards (cross-card events), 1 the host
+    bool hop_host();
     void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
     void zero_state(std::vector<DevBuf> & v);   // per-layer buffers on their cards (stream-ordered on one card)
 

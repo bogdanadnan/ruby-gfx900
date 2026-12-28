@@ -3064,6 +3064,28 @@ void Qwen35::set_img_pos(const void * host, size_t bytes) {
     img_pos_ = (const int *) posb_.p;
 }
 
+// The hop orders its two copies either through the cards (a cross-card hipStreamWaitEvent: the host runs ahead and a
+// chunk's side 0 overlaps the previous chunk's last side - the chunk pipeline, --pp 8192 1272 -> 3096 tok/s on
+// 0,1;4,5;8,9) or through the host (hipEventSynchronize: the sides run one after the other). The overlap needs every
+// side on its own PSU group: a PSU feeds two boards (4 consecutive cards) and two of its boards at once at prefill
+// power kill that group's SMU - the qwen4 server's 0,1;2,3;4,5 layout has sides 0 and 1 in group 0-3, and its 41k
+// token prefill wedged the box on Dec 26 (c66090b read that as the cross-card event and put the hop in host order).
+// G9_HOP_HOST=0/1 forces the cards's order / the host's.
+bool Qwen35::hop_host() {
+    if (hop_host_ >= 0) return hop_host_ != 0;
+    bool ok = !cuts_.empty();
+    for (int i = 0; i < nside(); ++i)
+        for (int j = i + 1; j < nside(); ++j)
+            if (((sdev_[i] / 4) & 7) == ((sdev_[j] / 4) & 7)) ok = false;
+    const char * e = getenv("G9_HOP_HOST");
+    const bool host = e ? atoi(e) != 0 : !ok;
+    hop_host_ = host ? 1 : 0;
+    if (!cuts_.empty() && ts_rank_ == 0)
+        fprintf(stderr, "g9: hybrid: the hop is ordered by %s%s\n", host ? "the host (the sides in sequence)" : "the cards (chunk pipeline)",
+                !e && !ok ? " - the sides share a PSU group, G9_HOP_HOST=0 forces the pipeline" : "");
+    return host;
+}
+
 void Qwen35::hop(DevBuf & b, size_t bytes) {
     const int next = side_ + 1;
     if (unsigned long long * kb = g9_kmark_base())
@@ -3075,8 +3097,7 @@ void Qwen35::hop(DevBuf & b, size_t bytes) {
     // (the next side's stream waiting on this card's ev_out_, side 0's stream on the last side's ev_in_): a cross-card
     // hipStreamWaitEvent does not work on this driver - the waiting queue's CP stops on the barrier, preemption fails
     // and the card is reset (see Glimmer::hop, where the same waits were replaced the same way)
-    static const bool hop_host = !getenv("G9_HOP_HOST") || atoi(getenv("G9_HOP_HOST")) != 0;   // 0: the old async cross-card waits
-    if (hop_host) {
+    if (hop_host()) {
         G9_CK(hipEventSynchronize(ev_in_[side_ ? side_ : nside() - 1]));
         G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
         G9_CK(hipEventRecord(ev_out_[side_], st_));
