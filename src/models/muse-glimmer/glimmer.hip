@@ -1382,9 +1382,12 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
     nchmax_ = env_int("G9_GL_NCH", comm_ ? 256 : 128);
     part_.alloc((size_t) NMAX * Hq * nchmax_ * (HD + 2) * 4);
     att_budget_ = (size_t) env_int("G9_GL_ATTN_MB", 256) << 20;
-    G9_CK(hipHostMalloc((void **) &pin_, T * E * 4, hipHostMallocDefault));
+    pin_slot_ = (size_t) T * E;
+    G9_CK(hipHostMalloc((void **) &pin_, 2 * pin_slot_ * 4, hipHostMallocDefault));   // two slots: pass_pf_wf
     G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
+    G9_CK(hipEventCreateWithFlags(&pin_ev2_, hipEventDisableTiming));
     G9_CK(hipEventRecord(pin_ev_, st_));
+    G9_CK(hipEventRecord(pin_ev2_, st_));
     amax_.alloc(NMAX * 4);
     amax_val_.alloc(NMAX * 4);
     if (has_lm) {
@@ -1457,16 +1460,19 @@ Glimmer::Glimmer(const GGUFFile & f, const GlimmerConfig & c0, const GlimmerOpti
             GL_RB(rocblas_set_stream(rh, R.st));
             GL_RB(rocblas_set_atomics_mode(rh, rocblas_atomics_not_allowed));
             R.blas = rh;
-            G9_CK(hipHostMalloc((void **) &R.pin, T * E * 4, hipHostMallocDefault));
+            G9_CK(hipHostMalloc((void **) &R.pin, 2 * pin_slot_ * 4, hipHostMallocDefault));
             G9_CK(hipEventCreateWithFlags(&R.pin_ev, hipEventDisableTiming));
+            G9_CK(hipEventCreateWithFlags(&R.pin_ev2, hipEventDisableTiming));
             G9_CK(hipEventRecord(R.pin_ev, R.st));
+            G9_CK(hipEventRecord(R.pin_ev2, R.st));
             if (ri >= 0 && R.reg[ri].n) G9_CK(hipMemcpy(R.reg[ri].p, inv_rope, sizeof(inv_rope), hipMemcpyHostToDevice));
             fprintf(stderr, "g9: glimmer hybrid: side %d (card %d, layers %d-%d): weights %.2f GB\n", sd, sdev_[sd],
                     sd ? cuts_[sd - 1] : 0, cuts_[sd] - 1, wsides_.empty() ? 0.0 : (double) wsides_[sd].bytes() / 1e9);
         }
         // a hop's rows: shared by every side, so it must be visible to every side's card (portable), not just the one that was
         // current when it was allocated
-        G9_CK(hipHostMalloc((void **) &xfer_, T * E * 4, hipHostMallocPortable | hipHostMallocMapped));
+        xfer_slot_ = (size_t) T * E;
+        G9_CK(hipHostMalloc((void **) &xfer_, (size_t) std::max(2, nside() - 1) * xfer_slot_ * 4, hipHostMallocPortable | hipHostMallocMapped));
         G9_CK(hipSetDevice(dev_));
         gr_on_ = false;   // the decode graphs record one card's pointers: no graph form on a layer split
     }
@@ -1507,6 +1513,7 @@ Glimmer::~Glimmer() {
     if (tkv_h_) (void) hipHostFree(tkv_h_);
     if (tki_h_) (void) hipHostFree(tki_h_);
     if (pin_ev_) (void) hipEventDestroy(pin_ev_);
+    if (pin_ev2_) (void) hipEventDestroy(pin_ev2_);
     if (st_) (void) hipStreamDestroy(st_);
 }
 
@@ -1559,9 +1566,9 @@ void Glimmer::go_side(int s) {
     if (s == side_) return;
     if (cuts_.empty() || s < 0 || s >= nside()) throw std::runtime_error("glimmer: go_side " + std::to_string(s) + " on " + std::to_string(nside()) + " sides");
     GlSide & out = sides_[side_], &in = sides_[s];
-    out.st = st_; out.gemm = std::move(gemm_); out.blas = blas_; out.pin = pin_; out.pin_ev = pin_ev_;
+    out.st = st_; out.gemm = std::move(gemm_); out.blas = blas_; out.pin = pin_; out.pin_ev = pin_ev_; out.pin_ev2 = pin_ev2_; out.pin_sl = pin_sl_;
     for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], out.reg[i]);
-    st_ = in.st; gemm_ = std::move(in.gemm); blas_ = in.blas; pin_ = in.pin; pin_ev_ = in.pin_ev;
+    st_ = in.st; gemm_ = std::move(in.gemm); blas_ = in.blas; pin_ = in.pin; pin_ev_ = in.pin_ev; pin_ev2_ = in.pin_ev2; pin_sl_ = in.pin_sl;
     for (size_t i = 0; i < reg_.size(); ++i) std::swap(*reg_[i], in.reg[i]);
     side_ = s;
     if (comms_all_) comm_ = comms_all_->at(s).get();
@@ -1617,6 +1624,28 @@ void Glimmer::hop(DevBuf & b, size_t bytes) {
         g_gl_hop_copy_ms += std::chrono::duration<double, std::milli>(ht1 - hc0).count();
         g_gl_hop_ms += std::chrono::duration<double, std::milli>(ht1 - ht0).count();
     }
+}
+
+// the wavefront's hop, in two parts (pass_pf_wf): hop_dn queues side s's residual download into slot s of xfer_ on that
+// side's stream and records ev_out_[s]; hop_up makes side s + 1 current, queues the upload into that side's buffer and
+// records ev_in_[s + 1]. Slot s always carries side s's cut, so ev_in_[s + 1] says when the slot is free again. The
+// cards order the copies (hipStreamWaitEvent), as hop() does with the pipeline: the host never waits, so it can queue
+// a burst while the GPU still works through the chunks before it.
+void Glimmer::hop_dn(int s, DevBuf & b, size_t bytes) {
+    if (s + 1 >= nside()) throw std::runtime_error("glimmer: hop past the last side (" + std::to_string(nside()) + ")");
+    go_side(s);
+    if (bytes > xfer_slot_ * 4) throw std::runtime_error("glimmer: hop: larger than a staging slot");
+    G9_CK(hipStreamWaitEvent(st_, ev_in_[s + 1], 0));   // the last upload out of this slot
+    G9_CK(hipMemcpyAsync(xfer_ + (size_t) s * xfer_slot_, b.p, bytes, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipEventRecord(ev_out_[s], st_));
+}
+
+void Glimmer::hop_up(int s, DevBuf & b, size_t bytes) {
+    go_side(s + 1);
+    if (b.n < bytes) throw std::runtime_error("glimmer: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
+    G9_CK(hipStreamWaitEvent(st_, ev_out_[s], 0));      // this hop's download (queued by hop_dn)
+    G9_CK(hipMemcpyAsync(b.p, xfer_ + (size_t) s * xfer_slot_, bytes, hipMemcpyHostToDevice, st_));
+    G9_CK(hipEventRecord(ev_in_[s + 1], st_));
 }
 
 // the tap slots filled so far (the tap layers on the sides before the next one) ride to the next side as the residual
@@ -1728,6 +1757,12 @@ void Glimmer::set_n_past(int n) {
 }
 
 // the ring rows a pass of nt tokens at p0 needs and writes: its window is still held, the oldest rows go
+// where a pass's ring wraps (swa_ring below sets ring_ to it): a wavefront chunk's next side sets ring_ again
+int Glimmer::swa_ring_base(int p0, int nt) const {
+    if (!c_.n_swa_layers() || W_ >= o_.n_ctx) return 0;
+    return (p0 + nt - 1) / W_ * W_;
+}
+
 void Glimmer::swa_ring(int p0, int nt) {
     if (!c_.n_swa_layers()) return;
     if (p0 > 0 && p0 < min_rewind()) throw std::runtime_error("glimmer: position below the sliding window's rows");
@@ -1834,12 +1869,27 @@ void Glimmer::embed_host(const int32_t * toks, int n, float * out) const {
     for (int i = 0; i < n; ++i) embed_row(f_, *emb_, toks[i], out + (size_t) i * c0_.n_embd);
 }
 
+// the pinned rows' next slot: two, so a pass's upload (queued on this side's stream) is not waited for before the next
+// chunk's rows are written (pass_pf_wf)
+float * Glimmer::pin_take() {
+    const int i = pin_sl_ ^= 1;
+    G9_CK(hipEventSynchronize(i ? pin_ev2_ : pin_ev_));
+    return pin_ + (size_t) i * pin_slot_;
+}
+
 void Glimmer::upload_rows(const float * rows, int nt) {
     const size_t bytes = (size_t) nt * c_.n_embd * 4;
-    G9_CK(hipEventSynchronize(pin_ev_));   // the last upload from pin_ is done
-    if (rows != pin_) memcpy(pin_, rows, bytes);
-    G9_CK(hipMemcpyAsync(t_.p, pin_, bytes, hipMemcpyHostToDevice, st_));
-    G9_CK(hipEventRecord(pin_ev_, st_));
+    const char * lo = (const char *) pin_, * hi = lo + 2 * pin_slot_ * 4;
+    const char * rp = (const char *) rows;
+    int i;
+    if (pin_ && rp >= lo && rp < hi) i = (int) ((size_t) (rp - lo) / (pin_slot_ * 4));   // a slot pin_take() handed out
+    else {
+        i = pin_sl_ ^= 1;
+        G9_CK(hipEventSynchronize(i ? pin_ev2_ : pin_ev_));   // the last upload from that slot is done
+        memcpy(pin_ + (size_t) i * pin_slot_, rows, bytes);
+    }
+    G9_CK(hipMemcpyAsync(t_.p, pin_ + (size_t) i * pin_slot_, bytes, hipMemcpyHostToDevice, st_));
+    G9_CK(hipEventRecord(i ? pin_ev2_ : pin_ev_, st_));
 }
 
 void Glimmer::mv(const DevMat & W, const float * x, const void * xq, float * out, int nt) {
@@ -2391,9 +2441,9 @@ const float * Glimmer::pass(const float * rows, int nt, int lm, float * host) {
 
 const float * Glimmer::decode(int32_t token) {
     if (ts_fan()) return ts_run([=](Glimmer & r) { return r.decode(token); });
-    G9_CK(hipEventSynchronize(pin_ev_));
-    embed_host(&token, 1, pin_);
-    const float * lg = pass(pin_, 1, 1, nullptr);
+    float * pr = pin_take();
+    embed_host(&token, 1, pr);
+    const float * lg = pass(pr, 1, 1, nullptr);
     ++n_past_; last_n_ = 0;
     return lg;
 }
@@ -2408,9 +2458,9 @@ const float * Glimmer::step_embd(const float * embd) {
 void Glimmer::forward_n(const int32_t * toks, int n) {
     if (ts_fan()) { ts_run([=](Glimmer & r) { r.forward_n(toks, n); }); return; }
     if (n < 1 || n > NMAX) throw std::runtime_error("glimmer: forward_n of 1 .. 24 tokens");
-    G9_CK(hipEventSynchronize(pin_ev_));
-    embed_host(toks, n, pin_);
-    pass(pin_, n, 2, nullptr);
+    float * pr = pin_take();
+    embed_host(toks, n, pr);
+    pass(pr, n, 2, nullptr);
     last_n_ = n;
 }
 
@@ -2429,6 +2479,48 @@ void Glimmer::commit(int a) {
 
 const float * Glimmer::logits_n(int i) const { return logits_.as<float>() + (size_t) i * v_loc_; }
 
+// G9_GL_PF_WF (default 1): a layer split's prefill as a wavefront over the sides: side 0 runs chunk k+1 while side 1
+// runs chunk k and side 2 chunk k-1, so a side's cards no longer idle through another side's chunk. The sides are the
+// same kernels in the same per-side order as pass()'s loop; the hops go in two parts (hop_dn / hop_up, the cards
+// ordering the copies as hop() does with the pipeline) with one xfer_ slot a side. Needs the pass pipeline's PSU rule
+// (gl_pipe()), 2+ sides, two full GEMM chunks and no drafter taps (the taps ride the hops, one chunk at a time: a
+// pass with taps keeps the sequential chunk loop).
+static bool gl_wf_on() { static const bool v = !getenv("G9_GL_PF_WF") || atoi(getenv("G9_GL_PF_WF")) != 0; return v; }
+static int gl_wf_burst() { static const int v = getenv("G9_GL_WF_BURST") ? std::max(1, atoi(getenv("G9_GL_WF_BURST"))) : 8; return v; }
+
+bool Glimmer::pf_wf_ok(int n, int ch) {
+    const bool yes = gl_wf_on() && gl_pipe() && !cuts_.empty() && nside() >= 2 && n >= pf_min_ && ch == pm_ && n > ch &&
+                     !((n % ch) && (n % ch) <= NMAX) && !(tap_on_ && !taps_.empty() && (rank_ == 0 || tap_both_));
+    if (const char * d = getenv("G9_GL_WF_DBG")) if (*d && *d != '0' && rank_ == 0)
+        fprintf(stderr, "g9: glimmer wavefront %s: n %d ch %d sides %d cuts %zu taps %d\n", yes ? "on" : "off", n, ch,
+                nside(), cuts_.size(), (int) taps_.size());
+    return yes;
+}
+
+// layers [il0, il1) of one prefill chunk on the current side; par: the chunk's xres_ parity (it keeps it)
+void Glimmer::pass_pf_side(int il0, int il1, int nt, int p0, int par, bool pf_f16) {
+    cur_ = par;
+    for (int il = il0; il < il1; ++il) layer(il, nt, p0, true, pf_f16, false);
+}
+
+// the attn_norm a chunk's side starts with: from the uploaded rows in t_ (side 0) or from the residual a hop delivered
+// in xres_[cur_] (the next sides) - pass()'s launch_mix<0> and its cut form. Every wavefront chunk is a GEMM chunk.
+void Glimmer::pass_pf_norm(int il, int nt, bool pf_f16, bool from_rows) {
+    const GlimmerConfig & c = c_;
+    const float * src = from_rows ? t_.as<float>() : xres_[cur_].as<float>();
+    float * dst = from_rows ? xres_[cur_].as<float>() : t_.as<float>();
+    if (pf_f16) {
+        launch_mix<0, false, true, false>(nt, c.n_embd, src, nullptr, nullptr, c.eps, dst, V(il, "attn_norm.weight"), c.eps, xn_.p, nullptr, st_);
+        // the GEMMs' padding rows (pf_gemm_rows), once a chunk: every kernel that writes the two stops at row nt
+        if (from_rows) if (const size_t npad = (size_t) (pf_gemm_rows(nt) - nt); npad > 0) {
+            const size_t eb = (size_t) c.n_embd * 2, ab = (size_t) c.n_head * HD * 2;   // bytes an fp16 row
+            G9_CK(hipMemsetAsync(xn_.as<char>() + nt * eb, 0, npad * eb, st_));
+            G9_CK(hipMemsetAsync(ao_.as<char>() + nt * ab, 0, npad * ab, st_));
+        }
+    } else
+        launch_mix<0, false, false, false>(nt, c.n_embd, src, nullptr, nullptr, c.eps, dst, V(il, "attn_norm.weight"), c.eps, xn_.p, nullptr, st_);
+}
+
 // n rows (host): token ids (toks) or embedding rows (rows), in chunks; committed
 const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int n, float * all_logits) {
     if (n < 1) throw std::runtime_error("glimmer: empty prefill");
@@ -2436,13 +2528,71 @@ const float * Glimmer::prefill_any(const int32_t * toks, const float * rows, int
     const int ch = n < pf_min_ ? NMAX : pm_;
     const float * lg = nullptr;
     std::vector<float> buf;
+    if (pf_wf_ok(n, ch)) {
+        const int ns = nside(), nch = (n + ch - 1) / ch;
+        const bool pf_f16 = pf_f16_ && !Gemm::int8_path(M(0, "attn_q.weight")) &&
+                            (int64_t) (c_.n_head + c_.n_head_kv) * HD <= c_.n_ff && c_.n_embd <= 2 * c_.n_ff;
+        struct PCh { int s = 0, nt = 0, p0 = 0, lm = 0; float * host = nullptr; };   // a chunk: first token, rows, position, head
+        std::vector<PCh> pc((size_t) nch);
+        for (int ci = 0, s = 0; ci < nch; ++ci) {
+            const int nt = std::min(ch, n - s);
+            pc[(size_t) ci] = {s, nt, n_past_ + s, all_logits ? 2 : ci + 1 == nch ? 1 : 0,
+                               all_logits ? all_logits + (size_t) s * c0_.n_vocab : nullptr};
+            s += nt;
+        }
+        // xres_ parity: layer() flips cur_ twice (the attention and the FFN residual) so a layer, and a chunk, ends on
+        // the buffer it started with - the whole wavefront runs on one parity, as the sequential chunks do
+        const int par = cur_;
+        for (int b0 = 0; b0 < nch; b0 += gl_wf_burst()) {
+            const int b1 = std::min(nch, b0 + gl_wf_burst()), cnt = b1 - b0;
+            // t: a wavefront step. Chunk b0 + t starts on side 0 (rows, the layer-0 norm, its layers); chunk b0 + t - s
+            // is on side s; the last ns - 1 steps carry the burst's last chunks through the later sides.
+            for (int t = 0; t < cnt + ns - 1; ++t) {
+                if (t < cnt) {
+                    const PCh & K = pc[(size_t) (b0 + t)];
+                    cur_ = par;
+                    go_side(0);
+                    gemm_->begin();
+                    swa_ring(K.p0, K.nt);
+                    float * pr = nullptr;
+                    if (toks) { pr = pin_take(); embed_host(toks + K.s, K.nt, pr); }
+                    upload_rows(toks ? (const float *) pr : rows + (size_t) K.s * E, K.nt);
+                    pass_pf_norm(0, K.nt, pf_f16, true);
+                    pass_pf_side(0, cuts_[0], K.nt, K.p0, par, pf_f16);
+                }
+                for (int s = 1; s < ns; ++s) {
+                    const int k = b0 + t - s;
+                    if (k < b0 || k >= b1) continue;
+                    const PCh & K = pc[(size_t) k];
+                    cur_ = par;
+                    hop_up(s - 1, xres_[cur_], (size_t) K.nt * E * 4);
+                    gemm_->begin();
+                    ring_ = swa_ring_base(K.p0, K.nt);   // the chunk's own wrap (swa_ring set it for the other chunk)
+                    pass_pf_norm(cuts_[s - 1], K.nt, pf_f16, false);
+                    pass_pf_side(cuts_[s - 1], s + 1 < ns ? cuts_[s] : c_.n_layer, K.nt, K.p0, par, pf_f16);
+                    if (s == ns - 1) lg = pass_head(K.nt, K.lm, K.host, false);
+                }
+                for (int s = 0; s < ns - 1; ++s) {   // and the residual of chunk b0 + t - s on to the next side
+                    const int k = b0 + t - s;
+                    if (k < b0 || k >= b1) continue;
+                    cur_ = par;
+                    hop_dn(s, xres_[cur_], (size_t) pc[(size_t) k].nt * E * 4);
+                }
+            }
+        }
+        go_side(home_side());   // as pass(): between calls the home side is current
+        cur_ = par;
+        n_past_ += n;
+        last_n_ = 0;
+        return lg;
+    }
     for (int j0 = 0; j0 < n; j0 += ch) {
         const int nt = std::min(ch, n - j0);
         const float * r;
         if (toks) {
-            G9_CK(hipEventSynchronize(pin_ev_));
-            embed_host(toks + j0, nt, pin_);
-            r = pin_;
+            float * pr = pin_take();
+            embed_host(toks + j0, nt, pr);
+            r = pr;
         } else r = rows + (size_t) j0 * E;
         const bool lastc = j0 + nt == n;
         const bool tm = getenv("G9_GL_PF_T") != nullptr;

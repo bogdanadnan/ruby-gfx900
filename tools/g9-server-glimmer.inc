@@ -289,6 +289,23 @@ public:
             std::vector<float> rows;
             auto feed = [&](int a, int e) {
                 const int ch = m.pchunk();
+                // a span with no image rows and no taps to ingest goes in as one call: prefill() chunks it itself, and
+                // only then can its chunk wavefront (G9_GL_PF_WF) overlap the sides. Spans of 16 chunks, so the prompt's
+                // progress still moves and a wavefront burst has chunks to fill
+                const int span = std::max(1, 16 * ch), tap_from = dft_ ? std::max(a, e - dfl2::CAP) : e;
+                while (a < tap_from) {
+                    const int n = std::min(span, tap_from - a);
+                    bool img = false;
+                    for (auto & im : r.imgs) if (im.at < a + n && a < im.at + im.nx) img = true;
+                    if (img) break;   // the chunk loop below feeds the rows then
+                    m.set_tap_enabled(false);
+                    m.prefill(&T[a], n);
+                    cur_.insert(cur_.end(), T.begin() + a, T.begin() + a + n);
+                    a += n;
+                    live_.n_prompt_processed.store(std::max(0, a - (int) L), std::memory_order_relaxed);
+                    g_pf.mark(0, a);
+                    if (a < e && r.gone && r.gone->load(std::memory_order_relaxed)) throw ReadGone();
+                }
                 while (a < e) {
                     const int n = std::min(ch, e - a);
                     if (dft_) m.set_tap_enabled(a + n > e - dfl2::CAP);

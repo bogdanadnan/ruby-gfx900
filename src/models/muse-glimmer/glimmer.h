@@ -242,7 +242,8 @@ private:
         std::unique_ptr<Gemm> gemm;
         void * blas = nullptr;
         float * pin = nullptr;
-        hipEvent_t pin_ev = nullptr;
+        hipEvent_t pin_ev = nullptr, pin_ev2 = nullptr;   // the two slots' last uploads (G9_GL_PF_WF)
+        int pin_sl = 0;
         std::vector<DevBuf> reg;
     };
     std::vector<int> cuts_, sdev_, sdev_peer_;    // cuts (the first layer of sides 1 .. n-1); each side's card: this rank's, the other
@@ -252,9 +253,16 @@ private:
     int side_ = 0;
     std::vector<hipEvent_t> ev_out_, ev_in_, ev_tap_;
     float * xfer_ = nullptr;                      // pinned: a hop's rows (T_ x n_embd)
+    size_t xfer_slot_ = 0;                        // floats in one slot of xfer_ (pass_pf_wf: one a side)
     void go_side(int s);
     void hop(DevBuf & b, size_t bytes);
+    void hop_dn(int s, DevBuf & b, size_t bytes);   // pass_pf_wf: side s's residual into slot s of xfer_ (ev_out_[s])
+    void hop_up(int s, DevBuf & b, size_t bytes);   // and its upload into side s + 1's (that side becomes current)
     void hop_taps(int nt);
+    bool pf_wf_ok(int n, int ch);                   // the chunk wavefront (G9_GL_PF_WF) for this prefill
+    void pass_pf_side(int il0, int il1, int nt, int p0, int par, bool pf_f16);   // layers [il0, il1) of one chunk
+    void pass_pf_norm(int il, int nt, bool pf_f16, bool from_rows);   // a chunk's attn_norm (its side's first)
+    int swa_ring_base(int p0, int nt) const;        // where a pass's ring wraps (swa_ring sets ring_ to it)
 
     // KV: per layer K, V; SWA layers a ring of W_ rows
     std::vector<DevBuf> kc_, vc_;
@@ -269,8 +277,11 @@ private:
     DevBuf xres_[2], xn_, t_, q8_, q_, k_, v_, g_, ao_, fg_, fu_, logits_, part_;
     int nchmax_ = 128;                        // split-K attention: chunks a token at most (G9_GL_NCH)
     int cur_ = 0;
-    float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd)
-    hipEvent_t pin_ev_ = nullptr;
+    float * pin_ = nullptr;                   // pinned input rows (T_ x n_embd), 2 slots (a pass's upload may still be queued)
+    hipEvent_t pin_ev_ = nullptr, pin_ev2_ = nullptr;   // the two slots' last uploads
+    int pin_sl_ = 0;
+    size_t pin_slot_ = 0;                     // floats in one slot of pin_
+    float * pin_take();                       // the slot for the next row upload (waits for its last upload)
     DevBuf as_, ap_, aq_, ao2_;               // prefill attention scratch
     DevBuf ml_, ao_acc_, tile_w_;             // K-tiled online softmax scratch
     size_t att_budget_ = 0;
