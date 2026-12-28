@@ -459,6 +459,10 @@ private:
                                                                  // h -> hbuf_, the final mixer's output -> xn_
     bool hcp_on(int nt);                                         // qwen4_hcpf.inc: a prefill chunk's mixers split by tokens over the two cards
     void q4_body_pf(int nt, const int pos4[4], int pbase);       // q4_body's mode 2 with them
+    void q4_pdump(int il, int mode, int pbase, int nt, const float * t);   // G9_PDUMP: the block outputs of G9_PDUMP_POS
+    std::vector<int> pdump_pos_;
+    void * pdump_f_ = nullptr;
+    bool pdump_init_ = false;
     // mixer p ("blk.N.hc_attn_", "output_hc_", ..) on R -> xn_ (+ q8_), hinj_; bo (not null): first R += bo x 2 sigmoid(hinj_)
     // (the previous block's combine, fused into the mixer's norm on the decode path)
     void hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo = nullptr);

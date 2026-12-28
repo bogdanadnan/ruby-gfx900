@@ -337,6 +337,34 @@ void Qwen35::hc_post(int nt) {
     k_hc_post<<<dim3((c_.n_embd + 255) / 256, nt), 256, 0, st_>>>(hres_.as<float>(), t_.as<float>(), q4_inj(), c_.n_embd, c_.hc);
 }
 
+// G9_PDUMP=<file>: the block outputs (t_, np_embd floats) of the tokens at G9_PDUMP_POS (default 1,2,5,17,100,500) as the
+// trunk runs them, whatever the mode - decode (forward_n) and a prefill chunk write the same records, so a decoder at
+// the same positions can be compared layer by layer. Records: int32 il, mode, pos, E, then E floats.
+void Qwen35::q4_pdump(int il, int mode, int pbase, int nt, const float * t) {
+    if (!pdump_init_) {
+        pdump_init_ = true;
+        if (const char * p = getenv("G9_PDUMP")) {
+            char fn[1024];
+            snprintf(fn, sizeof fn, "%s.r%d", p, ts_rank_);   // a row-split pair runs in two processes
+            if (!(pdump_f_ = fopen(fn, "ab"))) { fprintf(stderr, "g9: G9_PDUMP=%s: cannot open\n", fn); return; }
+            if (const char * q = getenv("G9_PDUMP_POS"))
+                for (const char * s = q; *s;) { char * e = nullptr; const long v = strtol(s, &e, 10); if (e == s) break; pdump_pos_.push_back((int) v); s = e; while (*s == ',' || *s == ' ') ++s; }
+            if (pdump_pos_.empty()) pdump_pos_ = {1, 2, 5, 17, 100, 500};
+        }
+    }
+    FILE * fp = (FILE *) pdump_f_;
+    if (!fp) return;
+    const int E = c_.n_embd;
+    std::vector<float> row((size_t) E);
+    for (int pos : pdump_pos_) {
+        if (pos < pbase || pos >= pbase + nt) continue;
+        G9_CK(hipMemcpyAsync(row.data(), t + (size_t) (pos - pbase) * E, (size_t) E * 4, hipMemcpyDeviceToHost, st_));
+        G9_CK(hipStreamSynchronize(st_));
+        const int32_t hdr[4] = {il, mode, pos, E};
+        fwrite(hdr, 4, 4, fp); fwrite(row.data(), 4, (size_t) E, fp); fflush(fp);
+    }
+}
+
 void Qwen35::q4_embed(const float * rows, int nt) {
     const int E = c_.n_embd;
     float * pin = q4_stage(0, nt);
@@ -614,6 +642,7 @@ void Qwen35::q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm) {
         dbg_ph_ = il * 2 + 1;
         ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
         dbg_ph_ = -1;
+        q4_pdump(il, mode, pbase, nt, t_.as<float>());
         pend = t_.as<float>();
     }
     dbg_il_ = -1;

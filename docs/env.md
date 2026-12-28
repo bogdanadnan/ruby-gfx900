@@ -18,6 +18,7 @@ In the container, pass them through `scripts/run.sh` as `G9_ENV="-e G9_X=1 -e G9
 
 | Variable | Default | What it does | When to use it | Status |
 |---|---|---|---|---|
+| `G9_PDUMP` | unset | `G9_PDUMP=<file>`: Qwen4 dumps the trunk block outputs (`t_`, `n_embd` floats) of the tokens at `G9_PDUMP_POS` (default `1,2,5,17,100,500`) to `<file>.r<rank>`, one record per layer: int32 `il, mode, pos, n_embd` then the floats. Decode and a prefill chunk write the same records, so the two layer profiles can be compared, and against `llama-eval-callback --tensor-filter ffn_out-.*` with `G9_DEBUG_BIN`. | Localising a numerical divergence. | debug |
 | `G9_LAYOUT` | unset (per type and shape table in `pick_layout`) | `v4` forces the v4 (lane = row) layout for every matrix. `row` forces the fork's ROW layout wherever it applies. | A/B a layout against the measured table. | debug |
 | `G9_R4` | `1` | The lossless 4-bit R4 repack. `1`: IQ3_XXS / IQ3_S (not `ffn_down`). `2`: IQ2_XXS / IQ2_XS / IQ2_S too, on the shapes where it measured faster. `0`: off. | `2` on IQ2-heavy files (saves ~0.1 ms a token on GSQ IQ2_S); `0` to A/B. | default |
 | `G9_MULTI` | `0` | `1` puts every matrix on the ROW layout when an MTP head is loaded (the fork's MTP setup). The default keeps the normal layout and runs the verify with the multi-column v4 / ROW kernels. | A/B against the old MTP layout. | debug |
