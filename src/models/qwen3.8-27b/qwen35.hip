@@ -3106,9 +3106,11 @@ void Qwen35::hop(DevBuf & b, size_t bytes) {
         G9_CK(hipStreamWaitEvent(st_, ev_in_[side_ ? side_ : nside() - 1], 0));
         G9_CK(hipMemcpyAsync(xfer_, b.p, bytes, hipMemcpyDeviceToHost, st_));
         G9_CK(hipEventRecord(ev_out_[side_], st_));
-        G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
     };
     go_side(next);
+    // the next side's stream waits for this download: before go_side the wait was on the same stream and the same
+    // event, i.e. no order at all, and the upload could read xfer_ before the download had written it
+    if (!hop_host()) G9_CK(hipStreamWaitEvent(st_, ev_out_[next - 1], 0));
     if (b.n < bytes) throw std::runtime_error("qwen35: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
     G9_CK(hipMemcpyAsync(b.p, xfer_, bytes, hipMemcpyHostToDevice, st_));
     G9_CK(hipEventRecord(ev_in_[side_], st_));
