@@ -417,7 +417,8 @@ private:
         unsigned gen = 0;   // the row split: this side card's barrier generation (rs_gen_ of the active side)
     };
     std::vector<SideRes> sides_;
-    float * xfer_ = nullptr;               // pinned: the residual rows of a hop
+    float * xfer_ = nullptr;               // pinned: the residual rows of a hop (G9_PF_WF: one slot a side)
+    size_t xfer_slot_ = 0;                 // floats in one slot of xfer_
     std::vector<hipEvent_t> ev_out_, ev_in_;   // each side's: its hop device->host done / host->device done
     int nside() const { return (int) cuts_.size() + 1; }
     int side_of_layer(int il) const { int s = 0; while (s < (int) cuts_.size() && il >= cuts_[s]) ++s; return s; }
@@ -431,6 +432,8 @@ private:
     hipStream_t lst(int il) const { return side_st(side_of_layer(il)); }   // layer il's card's stream
     void sync_both() { for (int s = 0; s < nside(); ++s) G9_CK(hipStreamSynchronize(side_st(s))); }   // every side's stream
     void hop(DevBuf & b, size_t bytes);    // b's first bytes to the next side's b, that side becomes current
+    void hop_dn(int s, DevBuf & b, size_t bytes);   // q4_prefill_wf: side b's download into slot s of xfer_, ev_out_[s]
+    void hop_up(int s, DevBuf & b, size_t bytes);   // and its upload into side s + 1's b (that side becomes current)
     int hop_host_ = -1;                    // the hop's ordering: -1 not decided, 0 the cards (cross-card events), 1 the host
     bool hop_host();
     void hop_x(const float * pend, int nt); // qwen35: add the pending FFN output, hop xres_
@@ -453,6 +456,8 @@ private:
     int ple_B_ = 0;                                              // > 0: ple_gather reads ple_bat_ (B columns), else ple_all_
     void q4_forward_n(const int32_t * toks, int n);
     const float * q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits);
+    void q4_prefill_wf(const int32_t * toks, int n, int nch, bool mtp_pairs, float * all_logits);   // the layer split's prefill as a side wavefront (G9_PF_WF)
+    void q4_pf_side(int il0, int il1, int nt, const int pos4[4], int pbase);    // q4_prefill_wf: layers [il0, il1) on the current side
     const float * q4_mtp(const float * h, const int32_t * toks, int n, int pos0, bool want_logits, const float * embd);
     void q4_embed(const float * rows, int nt);                   // host embedding rows -> hres_ (hc copies)
     void q4_body(int nt, const int pos4[4], int pbase, int mode, bool lm = false); // the trunk on hres_ (mode 0 decode, 1 forward_n, 2 prefill; lm: the logits too):
@@ -467,8 +472,10 @@ private:
     // (the previous block's combine, fused into the mixer's norm on the decode path)
     void hc_pre(const std::string & p, float * R, int nt, bool inject, const float * bo = nullptr);
     float * q4_stage(int which, int n);   // pinned host rows (which 0: embedding, 1: PLE) for n <= pin_cap_ tokens, else null
-    float * pin_ = nullptr;               // 2 pin_cap_ E floats; the last upload from it is pin_ev_ (waited before a refill)
-    hipEvent_t pin_ev_ = nullptr;
+    void q4_stage_done(int which);        // the upload from the q4_stage buffer of that kind is queued: record its event
+    float * pin_ = nullptr;               // 4 pin_cap_ E floats: 2 slots each for which 0 and 1 (a slot's upload two calls ago waited)
+    hipEvent_t pin_ev_[4] = {nullptr, nullptr, nullptr, nullptr};   // which * 2 + slot: its last upload done
+    int pin_sl_[2] = {0, 0}, pin_cur_[2] = {0, 0};
     int pin_cap_ = 0;
     void hc_post(int nt);                                        // hres_ += t_ x 2 sigmoid(hinj_)
     float * q4_inj();                                            // the hinj_ half with the latest inject

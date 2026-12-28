@@ -321,17 +321,25 @@ void Qwen35::hc_pre(const std::string & p, float * R, int nt, bool inject, const
     q8_src_ = xn_.as<float>();
 }
 
+// two slots for each kind of rows (0: embeddings, 1: PLE): a slot is refilled two calls of its kind later, so a
+// pipelined prefill (G9_PF_WF) never waits for a copy still queued behind the previous chunk's layers
 float * Qwen35::q4_stage(int which, int n) {
     if (!pin_) {
         pin_cap_ = std::max<int>({(int) NMAX, (int) BMAX, pm_});
-        G9_CK(hipHostMalloc((void **) &pin_, (size_t) 2 * pin_cap_ * c_.n_embd * 4, hipHostMallocDefault));
-        G9_CK(hipEventCreateWithFlags(&pin_ev_, hipEventDisableTiming));
-        G9_CK(hipEventRecord(pin_ev_, st_));
+        G9_CK(hipHostMalloc((void **) &pin_, (size_t) 4 * pin_cap_ * c_.n_embd * 4, hipHostMallocDefault));
     }
     if (n > pin_cap_) return nullptr;
-    G9_CK(hipEventSynchronize(pin_ev_));
-    return pin_ + (size_t) which * pin_cap_ * c_.n_embd;
+    const int sl = pin_sl_[which] ^= 1, i = which * 2 + sl;
+    if (!pin_ev_[i]) {
+        G9_CK(hipEventCreateWithFlags(&pin_ev_[i], hipEventDisableTiming));
+        G9_CK(hipEventRecord(pin_ev_[i], st_));
+    }
+    G9_CK(hipEventSynchronize(pin_ev_[i]));
+    pin_cur_[which] = sl;
+    return pin_ + (size_t) i * pin_cap_ * c_.n_embd;
 }
+
+void Qwen35::q4_stage_done(int which) { G9_CK(hipEventRecord(pin_ev_[which * 2 + pin_cur_[which]], st_)); }
 
 void Qwen35::hc_post(int nt) {
     k_hc_post<<<dim3((c_.n_embd + 255) / 256, nt), 256, 0, st_>>>(hres_.as<float>(), t_.as<float>(), q4_inj(), c_.n_embd, c_.hc);
@@ -371,7 +379,7 @@ void Qwen35::q4_embed(const float * rows, int nt) {
     if (pin) {
         memcpy(pin, rows, (size_t) nt * E * 4);
         G9_CK(hipMemcpyAsync(xn_.p, pin, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
-        G9_CK(hipEventRecord(pin_ev_, st_));
+        q4_stage_done(0);
     } else G9_CK(hipMemcpyAsync(xn_.p, rows, (size_t) nt * E * 4, hipMemcpyHostToDevice, st_));
     if (q4g_on()) k_q4g_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc, q4g_->m9, q4g_->v);
     else k_hc_bcast<<<dim3((E + 255) / 256, nt), 256, 0, st_>>>(xn_.as<float>(), hres_.as<float>(), E, c_.hc);
@@ -502,7 +510,7 @@ void Qwen35::ple_gather() {
     if (pin) {
         memcpy(pin, prow_.data(), (size_t) n * E * 4);
         G9_CK(hipMemcpyAsync(pemb_.p, pin, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
-        G9_CK(hipEventRecord(pin_ev_, st_));
+        q4_stage_done(1);
     } else G9_CK(hipMemcpyAsync(pemb_.p, prow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
 }
 
@@ -759,6 +767,145 @@ void Qwen35::q4_forward_n(const int32_t * toks, int n) {
     last_n_ = n;
 }
 
+// G9_PF_WF (default 1): a layer split's prefill (mode 2 with cuts) as a wavefront over the sides: side 0 runs chunk k+1
+// while side 1 runs chunk k and side 2 chunk k-1, so a side's cards no longer idle through another side's chunk. The
+// host still orders every hop (hop_dn / hop_up: the download is waited for before its upload); the sides are the same
+// kernels in the same per-stream order as q4_body's loop. Chunks go in bursts of G9_WF_BURST (default 8) with the
+// pipeline drained at each boundary, so a pf_yield (between chunks, nothing live) stays valid.
+static bool q4_wf_on() { static const bool v = !getenv("G9_PF_WF") || atoi(getenv("G9_PF_WF")) != 0; return v; }
+static int q4_wf_burst() { static const int v = getenv("G9_WF_BURST") ? std::max(1, atoi(getenv("G9_WF_BURST"))) : 8; return v; }
+
+// layers [il0, il1) of a prefill chunk on the current side: q4_body's mode 2 loop without its cut (the wavefront hops
+// between the calls). A side's last layer ends with the combine the hop carries; the last side's end is output_hc_
+// and the MTP h (hbuf_), as q4_body's tail without lm (the caller takes a prefill chunk's logits).
+void Qwen35::q4_pf_side(int il0, int il1, int nt, const int pos4[4], int pbase) {
+    const QwenConfig & c = c_;
+    const int HW = c.hcw();
+    const float * pend = nullptr;
+    auto want = [&] {
+        const auto t0 = std::chrono::steady_clock::now();
+        q4_ple_want(c, *pemb_t_, (pf_ ? *pf_ : f_).data(*pemb_t_), ple_all_.data(), 0, g_q4_ple_due);
+        q4_table_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        g_q4_ple_due = 0;
+    };
+    part(-nt);
+    for (int il = il0; il < il1; ++il) {
+        dbg_il_ = il;
+        if (g_q4_ple_due && (il == 1 || il == c.ple_layer)) want();
+        if (il == c.ple_layer) { if (pend) hc_post(nt); pend = nullptr; ple_apply(nt); }
+        part(POTHER);
+        g_q4_yf = false;
+        hc_pre(L(il, "hc_attn_"), hres_.as<float>(), nt, true, pend);
+        dfl_tap(il, nt);
+        part(PMIX);
+        if (c.is_recr[il]) layer_gdn_pf(il, nt);
+        else {
+            attn_mv9(il, nt, pbase);
+            layer_attn(il, pos4, nt, pbase);
+            m9_att_ = 0;
+        }
+        part(c.is_recr[il] ? PGDN : PATT);
+        dbg_ph_ = il * 2;
+        ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
+        dbg_ph_ = -1;
+        hc_pre(L(il, "hc_ffn_"), hres_.as<float>(), nt, true, t_.as<float>());
+        part(PMIX);
+        layer_moe(il, nt);
+        part(PFFN);
+        dbg_ph_ = il * 2 + 1;
+        ts_sum(t_.as<float>(), (size_t) nt * c.n_embd);
+        dbg_ph_ = -1;
+        pend = t_.as<float>();
+    }
+    dbg_il_ = -1;
+    if (il1 < c.n_layer) { if (pend) hc_post(nt); return; }   // the combine first, then hres_ hops
+    hc_pre("output_hc_", hres_.as<float>(), nt, false, pend);
+    G9_CK(hipMemcpyAsync(hbuf_.p, hres_.p, (size_t) nt * HW * 4, hipMemcpyDeviceToDevice, st_));
+    part(PMIX, true);
+}
+
+void Qwen35::q4_prefill_wf(const int32_t * toks, int n, int nch, bool mtp_pairs, float * all_logits) {
+    const QwenConfig & c = c_;
+    const int E = c.n_embd, HW = c.hcw(), ns = nside();
+    const int lim = c.idx_pool > 0 ? c.idx_topk + c.idx_pool - 1 : o_.n_ctx, V = c.n_vocab;
+    auto pairs = [&](const float * hrows, int k, const int32_t * tk, int p0) {   // MTP pairs (h_{j-1}, x_j), as q4_prefill's
+        G9_CK(hipMemcpyAsync(hcat_.p, hpend_.p, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+        if (k > 1) G9_CK(hipMemcpyAsync(hcat_.as<float>() + HW, hrows, (size_t) (k - 1) * HW * 4, hipMemcpyDeviceToDevice, st_));
+        G9_CK(hipMemcpyAsync(hpend_.p, hrows + (size_t) (k - 1) * HW, (size_t) HW * 4, hipMemcpyDeviceToDevice, st_));
+        q4_mtp(hcat_.as<float>(), tk, k, p0, false, nullptr);
+    };
+    struct Ch { int s = 0, P = 0, pb = 0; };   // a chunk: its first token, its rows, its first KV row
+    std::vector<Ch> ch(nch);
+    for (int ci = 0, s = 0; ci < nch; ++ci) {
+        const int P = (n - s + nch - ci - 1) / (nch - ci);
+        ch[ci] = {s, P, n_past_ + s}; s += P;
+    }
+    PleAhead ahead;
+    const bool ask = ple_ahead(toks, n, ahead);
+    struct Need { int & v; ~Need() { v = 0; } } need{pla_need_};
+    const int burst = q4_wf_burst(), ple_s = side_of_layer(c.ple_layer);
+    // a side's layers read n_past_ for the GDN conv window (layer_gdn_pf): the chunk's first row, as q4_body had it
+    struct At { int & v; const int o; At(int & v_, int n) : v(v_), o(v_) { v = n; } ~At() { v = o; } };
+    auto epilogue = [&](int k) {   // what q4_prefill's loop does after a chunk's q4_body (less clef)
+        const Ch & K = ch[k];
+        if (all_logits)   // kld gate: the chunk's logits, as q4_prefill's all_logits block (xn_ is still this chunk's)
+            for (int r = 0; r < K.P; r += NMAX) {
+                const int kk = std::min(NMAX, K.P - r);
+                mv(q4_lm(f_), xn_.as<float>() + (size_t) r * E, E, logits_.as<float>(), kk);
+                if (rs_) for (int i = 0; i < kk; ++i) rs_row(false, (int64_t) i * V, all_logits + (size_t) (K.s + r + i) * V);
+                else if (!ts_rank_) G9_CK(hipMemcpyAsync(all_logits + (size_t) (K.s + r) * V, logits_.p, (size_t) kk * V * 4, hipMemcpyDeviceToHost, st_));
+                G9_CK(hipStreamSynchronize(st_));
+            }
+        if (!all_logits && K.s + K.P == n) mv(q4_lm(f_), xn_.as<float>() + (size_t) (K.P - 1) * E, E, logits_.as<float>(), 1);   // before the MTP pass reuses xn_
+        if (mtp_on_ && mtp_pairs) pairs(hbuf_.as<float>(), K.P, toks + K.s, K.pb);
+        if (n - K.s - K.P < 2048) dfl_feed(0, K.P, K.pb);
+        n_past_ = K.pb + K.P;
+        if (chunk_done) chunk_done();
+        kvh_flush();
+    };
+    for (int b0 = 0; b0 < nch; b0 += burst) {
+        const int b1 = std::min(nch, b0 + burst), cnt = b1 - b0;
+        if (b0) { go_home(); pla_need_ = 0; pf_yield(false); }   // a drained boundary: nothing live, as a chunk's start
+        // t: a wavefront step. Chunk b0 + t starts on side 0 (embedding, PLE); chunk b0 + t - s is on side s; the last
+        // ns - 1 steps carry the burst's last chunks through the later sides with no new chunk.
+        for (int t = 0; t < cnt + ns - 1; ++t) {
+            if (t < cnt) {
+                const Ch & K = ch[b0 + t];
+                if (K.pb + K.P > lim && !qsa_dense_ && !qsa_on_)
+                    throw std::runtime_error("qwen4: past " + std::to_string(lim) + " tokens QSA selects blocks (phase 2, not drafted; G9_QSA_DENSE=1 runs dense)");
+                go_side(0);
+                if (gemm_) gemm_->begin();
+                for (int i = 0; i < K.P; ++i) embed_row(f_, *emb_, toks[K.s + i], hrow_.data() + (size_t) i * E);
+                q4_embed(hrow_.data(), K.P);
+                if (ask) { pla_ = &ahead; pla_need_ = K.s + K.P; } else pla_ = nullptr;
+                ple_prep(toks + K.s, K.P);
+                q4_record_pool_positions(K.pb, K.P);
+                const int pos4[4] = {K.pb + pos_off_, K.pb + pos_off_, K.pb + pos_off_, K.pb + pos_off_};
+                { At at(n_past_, K.pb); q4_pf_side(0, cuts_[0], K.P, pos4, K.pb); }
+                pla_need_ = 0;
+                if (ple_s == 0) ple_commit(toks + K.s, K.P);
+            }
+            for (int s = 1; s < ns; ++s) {
+                const int k = b0 + t - s;
+                if (k < b0 || k >= b1) continue;
+                const Ch & K = ch[k];
+                hop_up(s - 1, hres_, (size_t) K.P * HW * 4);
+                if (gemm_) gemm_->begin();
+                const int pos4[4] = {K.pb + pos_off_, K.pb + pos_off_, K.pb + pos_off_, K.pb + pos_off_};
+                { At at(n_past_, K.pb); q4_pf_side(cuts_[s - 1], s < ns - 1 ? cuts_[s] : c.n_layer, K.P, pos4, K.pb); }
+                if (ple_s == s) ple_commit(toks + K.s, K.P);
+                if (s == ns - 1) epilogue(k);
+            }
+            for (int s = 0; s < ns - 1; ++s) {
+                const int k = b0 + t - s;
+                if (k < b0 || k >= b1) continue;
+                hop_dn(s, hres_, (size_t) ch[k].P * HW * 4);
+            }
+        }
+    }
+    go_home();   // the home side is the current one between calls
+}
+
 const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, float * all_logits) {
     const QwenConfig & c = c_;
     const int E = c.n_embd, V = c.n_vocab, HW = c.hcw();
@@ -789,6 +936,11 @@ const float * Qwen35::q4_prefill(const int32_t * toks, int n, bool mtp_pairs, fl
     }
     int P = 0;
     const int nch = (n + pm_ - 1) / pm_;
+    if (q4_wf_on() && !cuts_.empty() && nside() >= 2 && c.ple_layer >= 0 && side_of_layer(c.ple_layer) == 0 && !clef_dst_ && gemm_) {
+        q4_prefill_wf(toks, n, nch, mtp_pairs, all_logits);
+        last_n_ = 0;
+        return logits_.as<float>();
+    }
     PleAhead ahead;
     const bool ask = ple_ahead(toks, n, ahead);
     struct Need { int & v; ~Need() { v = 0; } } need{pla_need_};

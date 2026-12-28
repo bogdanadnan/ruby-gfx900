@@ -2949,7 +2949,8 @@ Qwen35::Qwen35(const GGUFFile & f, const QwenConfig & c0, const QwenOptions & o,
             G9_CK(hipEventCreateWithFlags(&ev_out_[s], hipEventDisableTiming));
             G9_CK(hipEventCreateWithFlags(&ev_in_[s], hipEventDisableTiming));
         }
-        G9_CK(hipHostMalloc((void **) &xfer_, NB * HW * 4, hipHostMallocDefault));
+        xfer_slot_ = (size_t) NB * HW;
+        G9_CK(hipHostMalloc((void **) &xfer_, (size_t) std::max(2, ns - 1) * xfer_slot_ * 4, hipHostMallocDefault));
         // every side but the home one (the current one, whose buffers are the members): a copy of each reg_ buffer
         for (int s = 0; s < ns - 1; ++s) {
             DevScope ds(sdev_[s]);
@@ -3116,6 +3117,30 @@ void Qwen35::hop(DevBuf & b, size_t bytes) {
     G9_CK(hipEventRecord(ev_in_[side_], st_));
 }
 
+// The wavefront's hop, in two parts (q4_prefill_wf): hop_dn queues side s's b download into slot s of xfer_ on that
+// side's stream and records ev_out_[s]; hop_up waits for it, makes side s + 1 current and queues the upload into b
+// (that side's buffer) recording ev_in_[s + 1]. One hop a cut is in flight at a time and slot s always carries side
+// s's cut, so ev_in_[s + 1] tells when the slot is free again. The host still orders every copy pair: the download
+// is waited for before its upload (as hop's), and the upload out of a slot before the slot is refilled.
+void Qwen35::hop_dn(int s, DevBuf & b, size_t bytes) {
+    if (s + 1 >= nside()) throw std::runtime_error("qwen35: hop past the last side (" + std::to_string(nside()) + ")");
+    go_side(s);
+    if (unsigned long long * kb = g9_kmark_base())
+        if (s < (int) sdev_.size() && sdev_[s] >= 0 && sdev_[s] < 16) kb[(size_t) sdev_[s] * 32 + 4] = (unsigned long long) (s * 10 + s + 1);
+    if (bytes > xfer_slot_ * 4) throw std::runtime_error("qwen35: hop: larger than a staging slot");
+    G9_CK(hipEventSynchronize(ev_in_[s + 1]));   // the last upload out of this slot
+    G9_CK(hipMemcpyAsync(xfer_ + (size_t) s * xfer_slot_, b.p, bytes, hipMemcpyDeviceToHost, st_));
+    G9_CK(hipEventRecord(ev_out_[s], st_));
+}
+
+void Qwen35::hop_up(int s, DevBuf & b, size_t bytes) {
+    G9_CK(hipEventSynchronize(ev_out_[s]));      // this hop's download (queued by hop_dn)
+    go_side(s + 1);
+    if (b.n < bytes) throw std::runtime_error("qwen35: hop: the next side's buffer is smaller (" + std::to_string(b.n) + " < " + std::to_string(bytes) + ")");
+    G9_CK(hipMemcpyAsync(b.p, xfer_ + (size_t) s * xfer_slot_, bytes, hipMemcpyHostToDevice, st_));
+    G9_CK(hipEventRecord(ev_in_[s + 1], st_));
+}
+
 void Qwen35::hop_x(const float * pend, int nt) {
     if (pend) norm_q8(pend, Vv(L(cuts_[side_] - 1, "post_attention_norm.weight")), nt);   // only its add is kept (x += pend)
     hop(xres_[cur_], (size_t) nt * c_.n_embd * 4);
@@ -3238,7 +3263,7 @@ Qwen35::~Qwen35() {
         if (gev_[g]) (void) hipEventDestroy(gev_[g]);
     }
     if (pin_) (void) hipHostFree(pin_);
-    if (pin_ev_) (void) hipEventDestroy(pin_ev_);
+    for (int i = 0; i < 4; ++i) if (pin_ev_[i]) (void) hipEventDestroy(pin_ev_[i]);
     qsa_free();
     for (auto & c : cu_st_) if (c.second != st_) (void) hipStreamDestroy(c.second);
     if (st_) { pk16_drop(st_); (void) hipStreamDestroy(st_); }
@@ -4483,7 +4508,7 @@ const float * Qwen35::decode(int token, const float * embd, const int * pos4in) 
     if (float * pin = g27 ? q4_stage(0, 1) : nullptr) {
         memcpy(pin, embd, (size_t) E * 4);
         G9_CK(hipMemcpyAsync(xres_[cur_].p, pin, E * 4, hipMemcpyHostToDevice, st_));
-        G9_CK(hipEventRecord(pin_ev_, st_));
+        q4_stage_done(0);
     } else G9_CK(hipMemcpyAsync(xres_[cur_].p, up_rows(embd, 1), E * 4, hipMemcpyHostToDevice, st_));
     int pos4[4] = {n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_, n_past_ + pos_off_};
     if (pos4in) for (int i = 0; i < 4; ++i) pos4[i] = pos4in[i];
@@ -4618,7 +4643,7 @@ void Qwen35::forward_n(const int32_t * toks, int n) {
     if (float * pin = g27 ? q4_stage(0, n) : nullptr) {
         memcpy(pin, hrow_.data(), (size_t) n * E * 4);
         G9_CK(hipMemcpyAsync(xres_[cur_].p, pin, (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
-        G9_CK(hipEventRecord(pin_ev_, st_));
+        q4_stage_done(0);
     } else G9_CK(hipMemcpyAsync(xres_[cur_].p, hrow_.data(), (size_t) n * E * 4, hipMemcpyHostToDevice, st_));
     const int pp0 = n_past_ + pos_off_;
     int pos4[4] = {pp0, pp0, pp0, pp0};
