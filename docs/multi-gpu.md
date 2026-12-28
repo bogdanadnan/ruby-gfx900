@@ -87,6 +87,12 @@ lm head on card a), and the layer split and the hybrid work on it the same way a
   and nothing syncs between passes, so without the drain the next pass's layer 0 ran on another card while that tail
   was still in flight (long prefills on four sides hung at the first cut without it; a two-card tensor split never did,
   there the tail and the next chunk share one stream).
+- The prefill GEMMs are rocBLAS fp16 with a Tensile solution per shape. A sweep of `rocblas_gemm_ex_get_solutions`
+  over the per-rank shapes at nt 1024 (NN and NT candidates, 88 + 63 solutions) showed the hard-coded 603980426 is
+  refused for all four (so the code fell back to the library's pick) and that one solution, -603980235, wins the NT
+  branch the three wide shapes take: attn q/k/v/gate 4.28 -> 4.01 ms, ffn gate+up 18.54 -> 17.33, ffn down 9.47 ->
+  9.12; Wo's own NN pick (1.90 ms) is the best (a table in `gl_nt_sol`, `gemm.hip`). `--pp 8192` on `0,1;4,5;8,9`:
+  **670 -> 721 tok/s** (+7.6 %), `--check-pf` 4804 positions PASS (mean KLD 0.001714, max 0.0979, top-1 97.9 %).
 - Prefill, `G9_SPLIT="0,1;4,5"`, `--pp 8192`: **299 -> 513 tok/s** without the drafter (2 of 2 runs), **273 -> 478**
   with DFlash-2's taps (`--pp 16384`: 490); a single 512-token chunk has nothing to overlap and is unchanged (308).
   `--check-pf` over 4804 positions of 10 chunks gives the sequential schedule's numbers exactly (mean KLD 0.001652, max

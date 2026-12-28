@@ -2101,6 +2101,17 @@ void Gemm::run_h(const DevMat & W, const void * x, void * out, int nt, bool x_tr
     run_multi_h(&w1, 1, x, out, nt, x_trans);
 }
 
+// the best Tensile solution for a Muse Glimmer prefill shape, from the sweep of rocblas_gemm_ex_get_solutions on the
+// per-rank shapes at nt 1024 (NN and NT candidates): the NT branch (opB transpose, x transposed) is where three of the
+// four run, and -603980235 wins there for all three against rocBLAS's own pick (attn q/k/v/gate 4.28 -> 4.01 ms, ffn
+// gate+up 18.54 -> 17.33, ffn down 9.47 -> 9.12); Wo's own NN pick (1.90 ms) is already the best. 0: not in the table.
+static int gl_nt_sol(int64_t N, int64_t K, int nt) {
+    if (nt != 1024) return 0;
+    if (K == 6656 && (N == 4352 || N == 19968)) return -603980235;
+    if (K == 9984 && N == 6656) return -603980235;
+    return 0;
+}
+
 void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * out, int nt, bool x_trans) {
     if (nw < 1 || nw > 4) throw std::runtime_error("gemm: 1 .. 4 matrices");
     Grp g; g.n = nw;
@@ -2127,7 +2138,8 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
         if (st_sol == rocblas_status_success) ran_nn_sol = true;
         else g_nn_refused.add(N, nt, K);   // not for this shape (or this ROCm / GPU): it falls back below, the others keep it
     }
-    const bool use_nt = !ran_nn_sol && !ch && (x_trans || wants_nt_h(N, K, nt));
+    const int gsol = gl_nt_sol(N, K, nt);
+    const bool use_nt = !ran_nn_sol && !ch && (x_trans || gsol != 0 || wants_nt_h(N, K, nt));
     if (ch) grow(oh_, (size_t) nc * ps * 2, st_);
     if (ran_nn_sol) {
         // already executed above
@@ -2138,10 +2150,25 @@ void Gemm::run_multi_h(const DevMat * const * W, int nw, const void * x, void * 
             h_trans(xh, xh_.p, nt, (int) K, st_);
             xb = xh_.p;
         }
-        G9_RB(rocblas_gemm_ex((rocblas_handle) h_, rocblas_operation_none, rocblas_operation_transpose, (rocblas_int) N, nt, (rocblas_int) K,
-            &ah, wp, rocblas_datatype_f16_r, (rocblas_int) N, xb, rocblas_datatype_f16_r, nt,
-            &bh, out, rocblas_datatype_f16_r, (rocblas_int) N, out, rocblas_datatype_f16_r, (rocblas_int) N,
-            rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0));
+        auto call_nt = [&](rocblas_gemm_algo algo, int sol) {
+            return rocblas_gemm_ex((rocblas_handle) h_, rocblas_operation_none, rocblas_operation_transpose, (rocblas_int) N, nt, (rocblas_int) K,
+                &ah, wp, rocblas_datatype_f16_r, (rocblas_int) N, xb, rocblas_datatype_f16_r, nt,
+                &bh, out, rocblas_datatype_f16_r, (rocblas_int) N, out, rocblas_datatype_f16_r, (rocblas_int) N,
+                rocblas_datatype_f16_r, algo, sol, 0);
+        };
+        bool nt_done = false;
+        if (gsol != 0) {   // the shape's solution; rocBLAS launches nothing when it does not fit it: then the library's pick
+            static std::mutex mu;
+            static std::set<std::tuple<int64_t, int, int64_t>> bad;
+            const auto key = std::make_tuple(N, nt, K);
+            bool ok;
+            { std::lock_guard<std::mutex> lk(mu); ok = !bad.count(key); }
+            if (ok) {
+                if (call_nt(rocblas_gemm_algo_solution_index, gsol) == rocblas_status_success) nt_done = true;
+                else { std::lock_guard<std::mutex> lk(mu); bad.insert(key); }
+            }
+        }
+        if (!nt_done) G9_RB(call_nt(rocblas_gemm_algo_standard, 0));
     } else if (ch && gemm_hk(N, kc)) k_gemm_hk<<<dim3((unsigned) ((N + 95) / 96), (unsigned) ((nt + 63) / 64), (unsigned) nc), 256, 0, st_>>>(wp, xh, (int) N, (int) K, nt, (int) kc, oh_.as<__half>());
     else for (int c = 0; c < nc; ++c) {
         void * o = ch ? oh_.as<__half>() + c * ps : (__half *) out;

@@ -3938,8 +3938,9 @@ int main(int argc, char ** argv) {
                 }
                 p.toks.swap(out);
                 g.enc_hits = hits;
-                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer CPU encoder, %.0f ms encoding), %zu prompt tokens\n",
-                        npatch, npatch == 1 ? "" : "s", hits, std::chrono::duration<double, std::milli>(clk::now() - te).count(), enc_ms, p.toks.size());
+                fprintf(stderr, "g9-server: %zu image%s (%d from the encoder cache) in %.0f ms (Muse Glimmer %s encoder, %.0f ms encoding), %zu prompt tokens\n",
+                        npatch, npatch == 1 ? "" : "s", hits, std::chrono::duration<double, std::milli>(clk::now() - te).count(),
+                        gvis->enc->on_gpu() ? "GPU" : "CPU", enc_ms, p.toks.size());
             }
             if (body.value("logprobs", false)) {
                 const int n = body.value("top_logprobs", 0);
