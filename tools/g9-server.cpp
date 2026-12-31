@@ -463,6 +463,7 @@ static FILE * spec_trace() {
 
 // live prompt-read gauges for /metrics (ruby_prefill_*), a state a slot: g9-server-gauge.h
 static g9gauge::Prefill g_pf;
+static g9gauge::Decode g_pd;   // the reply's live generation gauges (ruby_decode_*), one state a slot
 
 class Engine : public GenEngine {
 public:
@@ -667,6 +668,7 @@ private:
         ++out.n_gen;
         const int lsi = (int) (&S - S_.data());
         if (lsi >= 0 && lsi < (int) S_.size()) live_[lsi].n_decoded.store(out.n_gen, std::memory_order_relaxed);
+        g_pd.mark(lsi, out.n_gen);   // the live reply gauges: this slot's emitted tokens and their rate
         if (trim_new_stop(out.text, before_piece, j.r.stop, out.stop_word)) {
             out.finish = "stop"; S.done = true; return false;
         }
@@ -714,6 +716,7 @@ private:
 
     void finish(int s) {
         Slot & S = S_[s];
+        g_pd.end(s);
         if (S.job->wrap) { if (wrap_think(s)) return; S.job->out.finish = "length"; }
         Job & j = *S.job;
         j.out.t_gen = j.t_gen0 + std::chrono::duration<double>(clk::now() - S.t1).count();
@@ -941,6 +944,7 @@ private:
         const std::vector<int32_t> & T = j.T;
         Qwen35 & m = *m_;
         m.use_slot(s);
+        g_pd.begin(s, j.gen0);   // the live reply gauges: this reply's emitted tokens and their rate
         // penalties: plain sampling (the MTP paths pick from the logits without the sampler chain)
         S.mode = j.r.sp.penalties() ? 0 : mtp_d_ > 0 && j.r.sp.temp <= 0.f ? 1 : mtp_d_ > 0 && !getenv("G9_NO_SMTP") ? 2 : 0;
         if (j.resume_sampler) S.smp = std::move(j.resume_sampler);
@@ -2617,6 +2621,9 @@ public:
                 out.img_rows_reused += std::max(0, std::min((int) L, im.at + im.nx) - im.at);
             }
             if (ckpt_drop_past()) ck_->drop_after(L);
+            // the live prompt-read gauges: the tokens still to read and where they start, marked per prefill chunk
+            g_pf.begin(0, N - (int) std::min<size_t>(L, (size_t) N - 1), (int) std::min<size_t>(L, (size_t) N - 1));
+            m.chunk_done = [](int pos) { g_pf.mark(0, pos); };   // the chunk's position (the model's n_past)
             cur_imgs_.clear();   // the state's spans: below L now, the request's as the prefill goes (whole spans)
             for (auto & k : req) if ((size_t) k.at < L) cur_imgs_.push_back(k);
             std::vector<const float *> rows;   // a range's image rows (null: a text token)
@@ -2647,6 +2654,8 @@ public:
             cur_imgs_ = req;
             feed(std::max((int) L, N - 1), N);   // the prompt's last token
             ck_save(T);                          // the prompt's end: the next turn's prompt shares it
+            m.chunk_done = nullptr;
+            g_pf.end(0);
             out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
             Sampler smp(r.sp, V);
             if (r.grammar) smp.set_tool_grammar(*tx, *r.grammar);
@@ -2705,11 +2714,13 @@ public:
                 return t;
             };
             // one token out: false: the reply ends here (eog, a stop word, a cancel, the token cap)
+            g_pd.begin(0);
             auto emit = [&](int32_t y) -> bool {
                 if (tx->is_eog(y)) { out.finish = "stop"; return false; }
                 if (r.logprobs >= 0) out.lps.push_back(token_logprob(lg.data(), (int) lg.size(), y, r.logprobs));
                 out.text += tx->piece(y, std::binary_search(r.keep.begin(), r.keep.end(), y));
                 ++out.n_gen;
+                g_pd.mark(0, out.n_gen);
                 for (auto & s : r.stop) {
                     const size_t from = out.text.size() > s.size() + 64 ? out.text.size() - s.size() - 64 : 0;
                     const size_t p = s.empty() ? std::string::npos : out.text.find(s, from);
@@ -2886,8 +2897,12 @@ public:
             m.reset();   // the state is unknown after an error: the next request starts over
             cur_.clear();
             cur_imgs_.clear();
+            m.chunk_done = nullptr;
+            g_pf.end(0);
+            g_pd.end(0);
             throw;
         }
+        g_pd.end(0);
         fprintf(stderr, "g9-server: nemochonk: prompt %d (%d reused) %.2f s, prefill %.0f tok/s, %d generated (%s), decode %.1f tok/s\n",
                 out.n_prompt, out.n_reused, out.t_prompt, prefill_tps(out), out.n_gen, out.finish.c_str(), decode_tps(out));
         on_text(out.text, true);
@@ -3780,8 +3795,9 @@ int main(int argc, char ** argv) {
         const int inf = g_met.inflight.load();
         put("llamacpp:requests_processing", "gauge", "Requests running.", std::min(inf, eng.n_slots()));
         put("llamacpp:requests_deferred", "gauge", "Requests waiting for a slot.", std::max(0, inf - eng.n_slots()));
-        if (inf <= 0) g_pf.clear();   // nothing in flight: no read is running, whatever an engine missed
+        if (inf <= 0) { g_pf.clear(); g_pd.clear(); }   // nothing in flight: no read is running, whatever an engine missed
         g_pf.text(s, eng.n_slots());   // ruby_prefill_*: one HELP / TYPE a metric, unlabelled + {slot="N"} samples
+        g_pd.text(s, eng.n_slots());   // ruby_decode_*: the reply's tokens so far and their rate
         put("ruby_ctx_tokens", "gauge", "Context length of a slot.", n_ctx);
         put("ruby_slots", "gauge", "Slots.", eng.n_slots());
         put("ruby_kv_host", "gauge", "1 if the KV cache is in host RAM (--kv-host / G9_KV_HOST).", eng.kv_host() ? 1 : 0);

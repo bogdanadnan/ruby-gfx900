@@ -9,6 +9,7 @@
 #pragma once
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -140,6 +141,9 @@ public:
     // host. Returns the device logits of the last token (a pair splits the vocabulary: logits_to_host / topk_to_host
     // have the row).
     const float * prefill(const int32_t * toks, int n, float * all_logits = nullptr, bool mtp_prime = true);
+    // called after each prefill chunk commits, with the position the state has reached (the model's n_past): the
+    // server's live prompt-read gauges (g9-server-gauge.h) show a long prompt's progress from it
+    std::function<void(int pos)> chunk_done;
     // rows: host embedding rows a position (the vision encoder's output); a null entry takes the token's row (toks[i])
     const float * prefill_rows(const int32_t * toks, const float * const * rows, int n, float * all_logits = nullptr, bool mtp_prime = true);
     // the accepted prefix of forward_n's columns: the state is restored to its start and the accepted prefix's

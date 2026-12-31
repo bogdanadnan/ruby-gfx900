@@ -330,6 +330,16 @@ int main() {
         CHECK(prom_value(txt(g, 2), "ruby_prefill_progress{slot=\"1\"}") == 1, "gauge.the first chunk counts: progress reaches 1");
         g.mark(1, 12000, 3.5);
         CHECK(prom_value(txt(g, 2), "ruby_prefill_progress{slot=\"1\"}") == 1, "gauge.never past 1");
+        {   // the average is the read's own: its tokens over the time since begin, not the last chunk's rate
+            Prefill h;
+            const double t_beg = g9gauge::now_s() - 10.0;
+            h.begin(0, 1000, 0, t_beg);
+            h.mark(0, 500, t_beg + 1.0);
+            h.mark(0, 1000, t_beg + 2.0);
+            const std::string a = txt(h, 1);
+            CHECK(prom_value(a, "ruby_prefill_tok_s{slot=\"0\"}") == 500, "gauge.avg: the last chunk's rate is still the last chunk's");
+            CHECK(std::fabs(prom_value(a, "ruby_prefill_tok_s_avg{slot=\"0\"}") - 100) < 2, "gauge.avg: done over the time since begin");
+        }
         g.end(1);
         CHECK(prom_value(txt(g, 2), "ruby_prefill_slot") == -1, "gauge.both ended: idle");
         // a read nested in another's (G9_OVERLAP=0, breathe): the inner one's end leaves the outer one reading
@@ -357,6 +367,37 @@ int main() {
         CHECK(!prom_problem("# HELP a{slot=\"0\"} x\n# TYPE a{slot=\"0\"} gauge\na{slot=\"0\"} 1\n").empty(), "prom check: labels on a TYPE line refused");
         CHECK(!prom_problem("# TYPE a gauge\na 1\n# TYPE a gauge\na{slot=\"0\"} 1\n").empty(), "prom check: a second TYPE refused");
         CHECK(!prom_problem("# TYPE a gauge\na 1\n# TYPE b gauge\nb 1\na{s=\"1\"} 2\n").empty(), "prom check: a family split refused");
+    }
+    {   // /metrics reply-generation gauges (g9-server-gauge.h): the tokens emitted so far, a rate a window
+        using g9gauge::Decode;
+        auto txt = [](Decode & g, int n) { std::string o; g.text(o, n); return o; };
+        Decode g;
+        std::string o = txt(g, 2);
+        CHECK(prom_problem(o).empty(), ("decode.idle text is valid Prometheus: " + prom_problem(o)).c_str());
+        CHECK(prom_value(o, "ruby_decode_slot") == -1 && prom_value(o, "ruby_decode_tokens") == 0 && prom_value(o, "ruby_decode_tok_s{slot=\"1\"}") == 0, "decode.idle: slot -1, all 0");
+        CHECK(o.find("# TYPE ruby_decode_tok_s{") == std::string::npos, "decode.no labels on HELP / TYPE lines");
+        g.begin(1, 0, 0.0);
+        CHECK(prom_value(txt(g, 2), "ruby_decode_tok_s{slot=\"1\"}") == 0, "decode.rate 0 before the window is filled");
+        g.mark(1, 32, 0.4);
+        CHECK(prom_value(txt(g, 2), "ruby_decode_tokens{slot=\"1\"}") == 32 && prom_value(txt(g, 2), "ruby_decode_tok_s{slot=\"1\"}") == 0, "decode.tokens count at once, no rate yet");
+        g.mark(1, 64, 0.5);
+        o = txt(g, 2);
+        CHECK(std::fabs(prom_value(o, "ruby_decode_tok_s{slot=\"1\"}") - 128) < 1e-6 && prom_value(o, "ruby_decode_slot") == 1, "decode.rate over the window, unlabelled = the last slot to begin");
+        g.mark(1, 70, 0.6);
+        CHECK(prom_value(txt(g, 2), "ruby_decode_tok_s{slot=\"1\"}") < 200, "decode.rate holds until the next window");
+        g.mark(1, 192, 1.0);
+        CHECK(std::fabs(prom_value(txt(g, 2), "ruby_decode_tok_s{slot=\"1\"}") - 256) < 1e-6, "decode.rate refreshes on the next window");
+        g.begin(0, 100, 1.2);   // a second slot mid-reply (a continuation): its own count, its own window
+        g.mark(0, 110, 1.8);
+        CHECK(g.decoding() == 2 && prom_value(txt(g, 2), "ruby_decode_tokens{slot=\"0\"}") == 110 && std::fabs(prom_value(txt(g, 2), "ruby_decode_tok_s{slot=\"0\"}") - 16.6666667) < 1e-4, "decode.two slots: each its own count and rate");
+        g.end(1);
+        o = txt(g, 2);
+        CHECK(g.decoding() == 1 && prom_value(o, "ruby_decode_tokens{slot=\"1\"}") == 0 && prom_value(o, "ruby_decode_slot") == 0, "decode.ended slot reads 0, unlabelled = the one decoding");
+        g.mark(0, 50, 2.4);   // a count that goes back (a cancelled reply's retry) never lowers the gauge
+        CHECK(prom_value(txt(g, 2), "ruby_decode_tokens{slot=\"0\"}") == 110, "decode.a lower count leaves the gauge");
+        g.end(0);
+        g.begin(-1, 0); g.mark(9, 10); g.end(7);
+        CHECK(g.decoding() == 0 && prom_value(txt(g, 2), "ruby_decode_slot") == -1, "decode.unknown and negative slots ignored");
         CHECK(prom_problem("# HELP a x\n# TYPE a gauge\na 1\na{s=\"1\"} 2\n").empty(), "prom check: one family, plain and labelled samples accepted");
     }
     printf("%s: %d checks, %d failed\n", fails ? "FAIL" : "PASS", n, fails);

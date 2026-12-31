@@ -6396,6 +6396,7 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
                         if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[coff + i] != nullptr;
                         if (mtp_on_ && mtp_prime_on && !img_chunk) mtp_prime(tk, P, pos0);
                         grel();
+                        if (chunk_done) chunk_done(n_past_ + coff + P);   // the home side's chunk is the last of it: its position
                     }
                     nm_prof_pf_done(P);   // G9_NM_PROF: a side's sections of its chunk (its own thread's timeline)
                 }
@@ -6448,6 +6449,7 @@ const float * Nemochonk::prefill_rows(const int32_t * toks, const float * const 
             if (rows) for (int i = 0; i < P && !img_chunk; ++i) img_chunk = rows[s + i] != nullptr;
             if (mtp_on_ && mtp_prime_on && !img_chunk) mtp_prime(toks + s, P, n_past_);   // the draft's rows for this chunk's positions
             n_past_ += P;
+            if (chunk_done) chunk_done(n_past_);
         }
     }
     for (auto & c : comms_) c->check();
