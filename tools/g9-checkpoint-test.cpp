@@ -280,6 +280,55 @@ static void test_keep_pinned() {
 }
 #endif
 
+// G9_CKPT_EVERY: no checkpoint inside a read (a mid-read save splits the read into two prefill calls and pays a pipeline
+// fill), a state at the read's boundaries when the position has moved past the last checkpoint by more than `every`
+static void test_every_boundaries() {
+    Session s(2, 64);
+    std::vector<int32_t> tokens(9000);
+    std::iota(tokens.begin(), tokens.end(), 3);
+    uint32_t state = 0;
+    int feeds = 0, last_pos = 0;
+    auto read = [&](const std::vector<int32_t> & T, int from, int every) {
+        feeds = 0;
+        last_pos = from;
+        state = digest(0, T, 0, from);   // the state a restore at `from` would hold
+        auto feed = [&](int a, int e) {
+            check(a == last_pos && e > a, "every: skipped, repeated or empty prefill range");
+            state = digest(state, T, a, e);
+            G9_CK(hipMemcpy(s.device, &state, sizeof(state), hipMemcpyHostToDevice));
+            last_pos = e;
+            ++feeds;
+        };
+        s.store.prefill(T, from, nullptr, feed, [] {}, {}, 0, false, every);
+        feed(last_pos, (int) T.size());
+        check(state == digest(0, T, 0, T.size()), "every: the state differs from a cold read");
+        s.current = T;
+    };
+    read(tokens, 0, 1000);
+    check(feeds == 2, "every: 9000 tokens are one 8999-token read, not nine 1000-token ones");
+    check(s.store.last_length() == 8999, "every: the read's end is kept");
+    // a read that starts at the checkpoint and stays inside `every` of it: no new state
+    std::vector<int32_t> small(tokens.begin(), tokens.begin() + 9500);
+    std::iota(small.begin() + 9000, small.end(), 500);
+    read(small, 8999, 1000);
+    check(s.store.count() == 1, "every: a read that did not advance past the grid keeps nothing");
+    // one that does: kept at the new end
+    std::vector<int32_t> vsmall(tokens.begin(), tokens.end());
+    vsmall.resize(11000);
+    std::iota(vsmall.begin() + 9000, vsmall.end(), 700);
+    read(vsmall, 8999, 1000);
+    check(s.store.count() == 2 && s.store.last_length() == 10999, "every: the boundary past the grid is kept");
+    // a state restored from the archive leaves the store behind: the read's start is kept before it is fed
+    Session f(2, 64);
+    std::vector<int32_t> big(7000);
+    std::iota(big.begin(), big.end(), 11);
+    feeds = 0;
+    auto feed = [&](int a, int e) { last_pos = a; state = digest(state, big, a, e); ++feeds; };
+    f.store.prefill(big, 5000, nullptr, feed, [] {}, {}, 0, false, 1000);
+    check(f.store.count() == 2 && feeds == 1, "every: the start of a resumed read and its end are kept");
+    check(f.store.last_length() == 6999, "every: the resumed read's end is the longest state");
+}
+
 int main() {
 #ifdef G9_SHIM_COUNTS
     test_pool();
@@ -291,6 +340,7 @@ int main() {
     test_server_path(false, 2, 64);
     test_server_path(false, 0, 64);
     test_sys_cut();
+    test_every_boundaries();
     test_archive();
     test_full_host(0, 6);
     test_full_host(2, 4);

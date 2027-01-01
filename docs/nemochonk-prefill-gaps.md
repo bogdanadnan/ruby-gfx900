@@ -795,6 +795,10 @@ read (57 MB a checkpoint here: a full 256K context is 64 of them, 3.6 GB, inside
 at the end of the system prompt and tools. Without them a prompt that diverged mid-history restored nothing: the only
 checkpoints were the prompt ends, all deeper than the divergence, so the slot read from 0.
 
+The grid is no longer cut into the read (29 Dec: a cut is a prefill boundary, and a fresh 5-side pipeline takes ~1 s
+before its first chunk, so a 4096 grid cost 1.1 s of every 4096 tokens - a 52.8K cold read 1062 tok/s against 1285
+with none of the cuts). `G9_CKPT_EVERY` is now the spacing of the states a read's own boundaries keep, see `docs/env.md`.
+
 ### 7.6 The server (`NmEngine` in `g9-server`)
 
 One sequence, requests queued; Mistral v15 prompt template (reasoning in `reasoning_content`, answer in `content`),

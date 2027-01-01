@@ -237,7 +237,7 @@ serial branch passes `n_past_`. Every measurement above, `--check-pf` included, 
 position 0 in one call (`g9-gen` does not checkpoint), so the two agreed there. Anything that
 prefills **twice** wrote its rows at the wrong positions:
 
-- the server's checkpoint split (`G9_CKPT_EVERY`, default 4096): `feed(0, 4096)` right, then
+- the server's checkpoint split (the 4096 grid `G9_CKPT_EVERY` cut into a read until 29 Dec: `feed(0, 4096)` right, then
   `feed(4096, 8192)` rewrote the prompt's positions 0..4095 with tokens 4096..8191, and so on -
   the model answered from a prompt whose first half was other text (it "forgot" the tools, looped
   `tool_search_tool`, rambled, or stopped inside its `[THINK]` block);

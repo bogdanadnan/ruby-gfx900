@@ -83,9 +83,11 @@ reply, starts where the shared part ends. A slot holds one conversation at a tim
 keeps its recurrent layers, so once another chat has used the slot the earlier chat is read again from the start.
 
 A prompt that shares only the start of the slot's chat (an agent compacted its context or edited an earlier message) is
-read from the longest checkpoint that still fits: the server keeps one every 4096 tokens along a long prompt
-(`G9_CKPT_EVERY`), plus one at the prompt's end and, with `--sys-checkpoint`, where the system prompt and tools end. So the
-most a divergence costs is the last few thousand tokens, not the whole prompt.
+read from the longest checkpoint that still fits: the server keeps one at the end of a prompt when it has moved more
+than 4096 tokens past the last one (`G9_CKPT_EVERY`), and, with `--sys-checkpoint`, where the system prompt and tools
+end. Nothing is saved in the middle of a prompt: that used to split the read into two prefill calls and each call paid
+a whole pipeline fill on the GPUs. So the most a divergence costs is however far the last kept read boundary sits, and
+a chat that has only ever been read once from the start restores nothing below the divergence.
 
 Since 2.1, `--chat-resume MB` (Docker: `-e G9_CHAT_RESUME_MB=4096`) fixes that for Qwen models: when a slot moves to
 another conversation, the one it leaves is kept in up to MB of host RAM, and going back to it restores it instead of

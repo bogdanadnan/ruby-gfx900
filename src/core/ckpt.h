@@ -4,6 +4,7 @@
 // copy (positions past the prefix are simply overwritten). Checkpoints live in VRAM (0.4 ms copy) and spill to
 // pinned host RAM (~11 ms) when the VRAM slots are full; least recently used ones go first.
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <vector>
@@ -36,9 +37,12 @@ public:
     // longer match them even for the same token ids. Off (the release path), the server feeds [from, size - 1) in one range.
     // sys_cut (--sys-checkpoint, > 0): also a checkpoint at that length, the end of the system prompt and tools, so a new
     // conversation that shares them restores there. tail_cut false: no before-tail checkpoint (--edit-checkpoint off).
-    // every (> 0): also a checkpoint every `every` tokens, at absolute multiples of it (so a prompt splits the same way
-    // whether it is read cold or restored): a prompt that diverges from the slot's chat mid-history restores at the
-    // nearest one instead of reading from 0. Text prompts only (an image span is never cut).
+    // every (> 0): no checkpoint inside the read - a mid-read save splits the read into two prefill calls, and each call
+    // pays a pipeline fill before its first chunk (nemochonk: ~1 s of the 4096 tokens a point read at ~1450 tok/s). The
+    // states kept are the read's own boundaries, `from` where it starts and `end` where it ends, and only when that
+    // position is more than `every` tokens past the last checkpoint kept: the grid is the reads themselves and still
+    // reaches back through the history, so a prompt that diverges from the slot's chat mid-history restores at the nearest
+    // one instead of reading from 0.
     template<class Feed, class Prepare>
     void prefill(const std::vector<int32_t> & tokens, int from, hipStream_t s, Feed feed, Prepare prepare,
                  const std::function<std::string(size_t)> & identity = {}, int sys_cut = 0, bool tail_cut = true,
@@ -50,6 +54,11 @@ public:
             prepare();
             save({tokens.begin(), tokens.begin() + n}, s, identity ? identity(n) : std::string{}, before_tail);
         };
+        auto boundary = [&](int n) {
+            if (every <= 0 || n <= 0 || n - last_length() <= every) return;
+            snapshot(n, false);
+        };
+        boundary(from);
         if (sys_cut > from && sys_cut < end && !(tokens[sys_cut - 1] < 0 && tokens[sys_cut] < 0)) {
             feed(from, sys_cut);
             snapshot(sys_cut, false);
@@ -59,21 +68,13 @@ public:
         // turns reuse the same checkpoint
         int cut = !tail_cut ? 0 : end < 256 ? end / 2 : (end / 128 - 1) * 128;
         while (cut > from && tokens[cut - 1] < 0 && tokens[cut] < 0) --cut;   // an image is one span of negative ids: not cut
-        if (every > 0) {
-            const int stop = cut > from ? cut : end;
-            for (int p = (from / every + 1) * every; p < stop; p += every) {
-                feed(from, p);
-                snapshot(p, false);
-                from = p;
-            }
-        }
         if (cut > from) {
             feed(from, cut);
             snapshot(cut, true);
             from = cut;
         }
         feed(from, end);
-        snapshot(end, false);
+        if (every > 0) boundary(end); else snapshot(end, false);
     }
     // restore the longest checkpoint with an empty ident whose prefix is a prefix of `tokens` (strictly shorter or
     // equal); returns its length, 0 if none (state untouched then)
@@ -86,6 +87,13 @@ public:
     // restored correctly again (audit 12-16, G9_CKPT_DROP_PAST in the server)
     void drop_after(size_t n) { discard_from(n + 1); }
     size_t count() const { return items_.size(); }
+    // the length of the longest checkpoint kept (0: none): prefill's `every` keeps a state only when the position has
+    // moved past it by more than `every` tokens
+    int last_length() const {
+        size_t m = 0;
+        for (const Item & it : items_) m = std::max(m, it.prefix.size());
+        return (int) m;
+    }
     // the length restore_longest(tokens, s) would restore, without restoring (0: none)
     size_t longest(const std::vector<int32_t> & tokens) const;
     // chat resume: every checkpoint with an empty ident whose prefix is a prefix of `tokens`, longer than min_len and at

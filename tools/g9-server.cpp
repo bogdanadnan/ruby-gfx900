@@ -426,11 +426,13 @@ static size_t ckpt_host_bytes() {
 // restored correctly again: a chat that lost its slot left them holding the host budget until they were the oldest, pushing
 // out checkpoints that could still be used, and one with the same token ids came back with stale bytes. 0: kept (2.1.2).
 static bool ckpt_drop_past() { static const bool on = !getenv("G9_CKPT_DROP_PAST") || atoi(getenv("G9_CKPT_DROP_PAST")) != 0; return on; }
-// G9_CKPT_EVERY (default 4096; 0: off): a long read keeps a checkpoint every this many tokens, at absolute multiples of
-// it (so a prompt splits the same way whether it is read cold or restored), so a prompt that diverges from the slot's
-// chat mid-history (a compaction, an edited earlier message) restores at the nearest one instead of reading from 0.
-// Each costs one state copy (~66 MB for Qwen4, ~10 ms) and one buffer out of the store's budget: 4096 a point is 62
-// buffers for a full 256K context, the whole G9_CKPT_HOST_MB. G9_CKPT_EVERY 8192 halves that where host RAM is short.
+// G9_CKPT_EVERY (default 4096; 0: off): the spacing of the checkpoints a slot keeps across its reads. None is taken
+// inside a read (that split the read into two prefill calls, each paying a pipeline fill: ~1 s of the 4096 tokens a
+// point cost 28% of a long prompt's prefill): the states kept are the read boundaries, before and after the prompt, and
+// only when that position is more than this many tokens past the last checkpoint, so a prompt that diverges from the
+// slot's chat mid-history (a compaction, an edited earlier message) restores at the nearest one instead of from 0.
+// Each costs one state copy (~66 MB for Qwen4, ~10 ms) and one buffer out of the store's budget; with the boundary rule
+// the count follows the turns, not the context. G9_CKPT_EVERY 0 keeps the end of each read only.
 static int ckpt_every(size_t per, int n_ctx, int n_slots) {
     if (const char * e = getenv("G9_CKPT_EVERY")) return std::max(0, atoi(e));
     if (!per) return 0;
@@ -2640,9 +2642,9 @@ public:
                 cur_.insert(cur_.end(), T.begin() + a, T.begin() + e);
             };
             auto ck_save = [&](const std::vector<int32_t> & p) { ck_->save(p, m.stream(), img_ident(req, p.size())); };
-            // as the Qwen slots: a checkpoint every ckpt_every() tokens along a long read, and one at the end of the
-            // system prompt and tools (--sys-checkpoint), so a prompt that diverges mid-history restores at the nearest
-            // one instead of from 0
+            // as the Qwen slots: no checkpoint inside the read, a state at its boundaries when the position has moved
+            // ckpt_every() past the last one, and one at the end of the system prompt and tools (--sys-checkpoint), so a
+            // prompt that diverges mid-history restores at the nearest one instead of from 0
             const int sys_cut = sys_checkpoint ? r.sys_end : 0;
             const int every = ckpt_every(ck_->bytes_per_checkpoint(), n_ctx_, 1);
             if (edit_checkpoint || sys_cut > (int) L || (every > 0 && (int) L < N - 1))
@@ -2653,7 +2655,8 @@ public:
             }
             cur_imgs_ = req;
             feed(std::max((int) L, N - 1), N);   // the prompt's last token
-            ck_save(T);                          // the prompt's end: the next turn's prompt shares it
+            if (every <= 0 || (int) T.size() - ck_->last_length() > every)
+                ck_save(T);                      // the prompt's end: the next turn's prompt shares it
             m.chunk_done = nullptr;
             g_pf.end(0);
             out.t_prompt = std::chrono::duration<double>(clk::now() - t0).count();
